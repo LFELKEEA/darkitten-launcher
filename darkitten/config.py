@@ -15,7 +15,7 @@ APP_SHORT_NAME = "DKL"
 APP_TAGLINE = "恶魔小猫的秘密基地"
 APP_AUTHOR = "LFELKEEA"
 APP_EMAIL = "lfel278623@outlook.com"
-APP_VERSION = "1.19.0"
+APP_VERSION = "1.20.0"
 APP_ID = "DarkittenLauncher"
 DEFAULT_UPDATE_URL = "https://lfelkeea.github.io/darkitten-launcher/update.json"
 
@@ -42,15 +42,10 @@ THEME_PALETTES = {
     "forest": "森林",
     "amber": "琥珀",
     "mono": "素白",
-}
-
-# 纹路层：盖在背景图之上做质感，不改变布局。
-BACKGROUND_TEXTURES = {
-    "none": "无纹路",
-    "dots": "圆点",
-    "grid": "网格",
-    "diagonal": "斜纹",
-    "noise": "磨砂",
+    "lavender": "紫罗兰",
+    "peach": "蜜桃",
+    "mint": "薄荷",
+    "cocoa": "摩卡",
 }
 
 
@@ -79,16 +74,14 @@ class Config:
     theme_palette: str = "sakura"
     theme_accent: str = ""
     surface_opacity: int = 100
-    # 个性化：背景图路径、显示方式、缩放、位置、纹路层。
+    # 个性化：背景图路径、显示方式、缩放、位置。
     background_image: str = ""
     background_mode: str = "cover"
     background_opacity: int = 28
     background_zoom: int = 100
     background_x: int = 50
     background_y: int = 50
-    background_texture: str = "none"
-    background_texture_opacity: int = 12
-    # 游戏启动后降低优先级、限制工作集，让启动器和系统保持响应。
+    # 游戏窗口到前台时恢复正常调度，切到后台时降优先级但不动工作集。
     launch_background: bool = True
     last_version: str = ""
     player_name: str = "Steve"
@@ -360,14 +353,6 @@ class Config:
                 setattr(cfg, name, max(0, min(100, int(getattr(cfg, name)))))
             except Exception:
                 setattr(cfg, name, 50)
-        if cfg.background_texture not in BACKGROUND_TEXTURES:
-            cfg.background_texture = "none"
-        try:
-            cfg.background_texture_opacity = max(
-                0, min(100, int(cfg.background_texture_opacity))
-            )
-        except Exception:
-            cfg.background_texture_opacity = 12
         cfg.launch_background = bool(cfg.launch_background)
         return cfg
 

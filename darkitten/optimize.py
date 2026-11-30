@@ -174,17 +174,24 @@ def recommend_memory_mb(
 
 
 def recommended_jvm_args() -> str:
-    """Aikar 风格的 G1 参数，适合现代 Minecraft 服务端/客户端。"""
+    """面向客户端的 G1 参数。
+
+    这里刻意不用 Aikar 那套服务端参数：AlwaysPreTouch 会在启动时把整个
+    堆的页一次性摸一遍，堆开得越大启动越慢、常驻内存越高，低内存机器上
+    还会把别的程序挤到页面文件里去；MaxTenuringThreshold=1、SurvivorRatio=32
+    这些也是服务端长跑调优，客户端反而更容易因为年轻代过小产生频繁 GC。
+    客户端要的是"帧停顿短"和"进世界不卡"，所以压低 MaxGCPauseMillis，
+    给年轻代留够空间，其余交给 G1 自己调。
+    """
     return (
-        "-XX:+UseG1GC -XX:+ParallelRefProcEnabled -XX:MaxGCPauseMillis=200 "
+        "-XX:+UseG1GC -XX:MaxGCPauseMillis=50 -XX:+ParallelRefProcEnabled "
         "-XX:+UnlockExperimentalVMOptions -XX:+DisableExplicitGC "
-        "-XX:+AlwaysPreTouch -XX:G1NewSizePercent=30 "
-        "-XX:G1MaxNewSizePercent=40 -XX:G1HeapRegionSize=8M "
-        "-XX:G1ReservePercent=20 -XX:G1HeapWastePercent=5 "
-        "-XX:G1MixedGCCountTarget=4 -XX:InitiatingHeapOccupancyPercent=15 "
+        "-XX:G1NewSizePercent=20 -XX:G1MaxNewSizePercent=40 "
+        "-XX:G1HeapRegionSize=8M -XX:G1ReservePercent=15 "
+        "-XX:G1MixedGCCountTarget=8 -XX:InitiatingHeapOccupancyPercent=25 "
         "-XX:G1MixedGCLiveThresholdPercent=90 "
-        "-XX:G1RSetUpdatingPauseTimePercent=5 -XX:SurvivorRatio=32 "
-        "-XX:+PerfDisableSharedMem -XX:MaxTenuringThreshold=1"
+        "-XX:G1RSetUpdatingPauseTimePercent=5 -XX:SurvivorRatio=24 "
+        "-XX:+PerfDisableSharedMem"
     )
 
 

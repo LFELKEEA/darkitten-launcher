@@ -733,10 +733,6 @@ class MainWindow(QWidget):
             zoom=int(getattr(config, "background_zoom", 100) or 100),
             offset_x=int(getattr(config, "background_x", 50)),
             offset_y=int(getattr(config, "background_y", 50)),
-            texture=str(getattr(config, "background_texture", "none") or "none"),
-            texture_opacity=int(
-                getattr(config, "background_texture_opacity", 12) or 0
-            ),
         )
 
     def apply_background(self) -> None:

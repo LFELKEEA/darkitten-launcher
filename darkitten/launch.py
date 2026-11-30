@@ -354,7 +354,10 @@ def prepare_launch(
     memory_mb = cfg.memory_for(instance_id or version_id)
     jvm_args = cfg.jvm_args_for(instance_id or version_id)
     command.append(f"-Xmx{memory_mb}M")
-    command.append(f"-Xms{min(memory_mb, 2048)}M")
+    # 初始堆和最大堆取同一个值：堆在游戏中途扩大要暂停所有线程去 commit，
+    # 表现为玩着玩着突然卡一下。关闭了 AlwaysPreTouch，页面按需调入，
+    # 所以这里不会额外吃物理内存。
+    command.append(f"-Xms{memory_mb}M")
 
     default_jvm = _extract_args(resolved.default_user_jvm, placeholder)
     default_jvm = _ignore_client_jar(default_jvm, client_jar.name)
@@ -553,19 +556,56 @@ class GameProcess(QObject):
         self._finish(code)
 
     def _start_background_tune(self, pid: int) -> None:
-        """等游戏真正建好窗口后再降优先级，避免拖慢 JVM 冷启动。"""
+        """持续跟随前台状态切换优先级，而不是一次性降完就不管了。
+
+        游戏在前台时保持 NORMAL，切走才降到 BELOW_NORMAL + Low IO，切回来
+        立刻恢复。既不会拖慢 JVM 冷启动，也不会让玩家在游戏里持续跑低优先级。
+        """
+        state = {"background": False, "seen_foreground": False}
+
+        def apply(background: bool) -> None:
+            if background == state["background"]:
+                return
+            if background:
+                if proc_tune.set_background(pid):
+                    state["background"] = True
+                    self.output.emit(
+                        "[后台优化] 游戏已切到后台，已让出 CPU 与磁盘优先级"
+                    )
+            else:
+                proc_tune.restore_foreground(pid)
+                state["background"] = False
+                self.output.emit("[后台优化] 游戏回到前台，已恢复正常优先级")
+
         def run() -> None:
-            deadline = time.time() + 60
+            # 先等窗口建出来，避免对着还没起来的 JVM 反复开句柄。
+            deadline = time.time() + 300
             window = 0
             while time.time() < deadline:
                 window = proc_tune.window_handle(pid)
                 if window:
                     break
+                if not proc_tune.is_alive(pid):
+                    return
                 time.sleep(1.0)
-            # 再等一会儿：窗口出现时资源加载才刚开始，立刻降优先级不划算。
-            time.sleep(3.0)
-            proc_tune.set_background(pid)
-            self.output.emit("[后台优化] 已降低游戏进程优先级与 IO 优先级")
+            if not window:
+                return
+            # 还没进过前台就降优先级会拖慢加载世界，先等它露一次面再开始跟随。
+            grace = time.time() + 120
+            while time.time() < grace and proc_tune.is_alive(pid):
+                if proc_tune.is_foreground(pid, window):
+                    state["seen_foreground"] = True
+                    break
+                time.sleep(1.5)
+            while proc_tune.is_alive(pid):
+                current = proc_tune.window_handle(pid)
+                if current:
+                    window = current
+                foreground = proc_tune.is_foreground(pid, window)
+                if foreground:
+                    state["seen_foreground"] = True
+                apply(not foreground and state["seen_foreground"])
+                time.sleep(1.5)
 
         threading.Thread(target=run, daemon=True).start()
 

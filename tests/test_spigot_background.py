@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from darkitten import proc_tune, servers  # noqa: E402
+from darkitten import optimize, proc_tune, servers  # noqa: E402
 from darkitten.servers import ServerInfo  # noqa: E402
 
 
@@ -153,13 +153,36 @@ class ProcTuneTests(unittest.TestCase):
     def test_zero_pid_is_safe(self) -> None:
         self.assertFalse(proc_tune.set_background(0))
         self.assertFalse(proc_tune.restore_foreground(0))
-        self.assertFalse(proc_tune.trim_working_set(0))
+        self.assertFalse(proc_tune.is_alive(0))
+        self.assertFalse(proc_tune.is_foreground(0))
         self.assertEqual(proc_tune.window_handle(0), 0)
+
+    def test_working_set_purge_is_gone(self) -> None:
+        """宁可只降优先级，也不要把 JVM 的物理页换出到页面文件。"""
+        import ast
+
+        self.assertFalse(hasattr(proc_tune, "trim_working_set"))
+        tree = ast.parse(Path(proc_tune.__file__).read_text(encoding="utf-8"))
+        names = {
+            node.attr
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Attribute)
+        }
+        self.assertNotIn("SetProcessWorkingSetSizeEx", names)
+        self.assertNotIn("SetProcessWorkingSetSize", names)
 
     def test_background_tune_flag_defaults_off(self) -> None:
         from darkitten.launch import LaunchPlan
 
         self.assertFalse(LaunchPlan.__dataclass_fields__["background_tune"].default)
+
+    def test_client_jvm_args_skip_pre_touch(self) -> None:
+        args = optimize.recommended_jvm_args()
+        # AlwaysPreTouch 会把整堆物理页预先摸一遍，客户端启动变慢、常驻内存翻倍。
+        self.assertNotIn("AlwaysPreTouch", args)
+        self.assertNotIn("MaxTenuringThreshold", args)
+        self.assertIn("UseG1GC", args)
+        self.assertIn("MaxGCPauseMillis=50", args)
 
 
 if __name__ == "__main__":

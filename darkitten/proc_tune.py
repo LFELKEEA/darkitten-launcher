@@ -1,9 +1,16 @@
-"""游戏进程调度：让 Minecraft 在后台运行时不抢占前台资源。
+"""游戏进程调度：只在游戏不在前台时让出资源，切回前台立刻恢复。
 
-只做三件低风险的事：
-- 把进程优先级降到 BELOW_NORMAL；
-- 限制工作集，促使闲置内存换出到页面文件；
-- 降低 IO 优先级，避免读写存档时卡住系统。
+只做两件低风险的事：
+- 游戏窗口不在前台时把进程优先级降到 BELOW_NORMAL；
+- 同时把 IO 优先级降到 Low，避免后台写存档时抢盘。
+
+**不碰工作集**。以前这里会调 SetProcessWorkingSetSizeEx(0, 0)，那等于把
+整个 JVM 的物理页全压回页面文件；玩家一按 Alt+Tab 切回来，或者刚进世界
+需要重新加载区块时，就是一次全量缺页调入，表现为明显的长时间卡顿。这个
+调用已经从代码里移除，不要再加回来。
+
+也不在游戏处于前台时降优先级：前台降优先级会直接减少游戏能拿到的 CPU
+时间片，是"优化之后更卡"的另一个来源。
 
 全部按 pid 操作，不注入、不改游戏本体；失败时静默返回，不影响启动。
 """
@@ -14,30 +21,25 @@ import ctypes
 import sys
 from ctypes import wintypes
 
-_WIN = sys.platform == "win32"
+SUPPORTED = sys.platform == "win32"
 
 BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
 NORMAL_PRIORITY_CLASS = 0x00000020
-PROCESS_SET_QUOTA = 0x0100
 PROCESS_QUERY_INFORMATION = 0x0400
 PROCESS_SET_INFORMATION = 0x0200
-QUOTA_LIMITS_HARDWS_MIN_DISABLE = 0x00000002
-QUOTA_LIMITS_HARDWS_MAX_DISABLE = 0x00000008
+GA_ROOT = 2
 
-
-class _IO_COUNTERS(ctypes.Structure):
-    _fields_ = [
-        ("ReadOperationCount", ctypes.c_ulonglong),
-        ("WriteOperationCount", ctypes.c_ulonglong),
-        ("OtherOperationCount", ctypes.c_ulonglong),
-        ("ReadTransferCount", ctypes.c_ulonglong),
-        ("WriteTransferCount", ctypes.c_ulonglong),
-        ("OtherTransferCount", ctypes.c_ulonglong),
-    ]
+IO_PRIORITY_LOW = 1
+IO_PRIORITY_NORMAL = 2
+_PROCESS_IO_PRIORITY = 33
 
 
 def _kernel32():
     return ctypes.WinDLL("kernel32", use_last_error=True)
+
+
+def _user32():
+    return ctypes.WinDLL("user32", use_last_error=True)
 
 
 def _open_process(pid: int, access: int):
@@ -52,89 +54,76 @@ def _close(handle) -> None:
         pass
 
 
-def set_background(pid: int) -> bool:
-    """降优先级 + 限制工作集 + 降 IO 优先级，返回是否至少成功一项。"""
-    if not _WIN or not pid:
+def _set_io_priority(handle, value: int) -> bool:
+    try:
+        return bool(
+            _kernel32().SetProcessInformation(
+                handle,
+                _PROCESS_IO_PRIORITY,
+                ctypes.byref(ctypes.c_int(int(value))),
+                ctypes.sizeof(ctypes.c_int),
+            )
+        )
+    except Exception:
         return False
-    kernel = _kernel32()
-    changed = False
-    access = (
-        PROCESS_SET_QUOTA
-        | PROCESS_QUERY_INFORMATION
-        | PROCESS_SET_INFORMATION
-    )
-    handle = _open_process(pid, access)
+
+
+def _set_priority(handle, priority_class: int) -> bool:
+    try:
+        return bool(_kernel32().SetPriorityClass(handle, priority_class))
+    except Exception:
+        return False
+
+
+def set_background(pid: int) -> bool:
+    """游戏不在前台时让出 CPU 与磁盘优先级，返回是否至少成功一项。"""
+    if not SUPPORTED or not pid:
+        return False
+    handle = _open_process(pid, PROCESS_QUERY_INFORMATION | PROCESS_SET_INFORMATION)
     if not handle:
         return False
     try:
-        if kernel.SetPriorityClass(handle, BELOW_NORMAL_PRIORITY_CLASS):
+        changed = _set_priority(handle, BELOW_NORMAL_PRIORITY_CLASS)
+        if _set_io_priority(handle, IO_PRIORITY_LOW):
             changed = True
-
-        minimum = ctypes.c_size_t(0)
-        maximum = ctypes.c_size_t(0)
-        flags = ctypes.c_uint(
-            QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE
-        )
-        if kernel.SetProcessWorkingSetSizeEx(
-            handle, minimum, maximum, flags
-        ):
-            changed = True
-
-        counters = _IO_COUNTERS()
-        # 0 = Very Low，1 = Low；降到 Low 能明显减少和大文件读写抢盘。
-        if kernel.SetProcessInformation(
-            handle,
-            33,  # ProcessIoPriority
-            ctypes.byref(ctypes.c_int(1)),
-            ctypes.sizeof(ctypes.c_int),
-        ):
-            changed = True
-        del counters
-    except Exception:
         return changed
     finally:
         _close(handle)
-    return changed
 
 
 def restore_foreground(pid: int) -> bool:
-    """把优先级恢复正常，用于用户主动切回游戏前台。"""
-    if not _WIN or not pid:
+    """游戏回到前台时把优先级全部恢复正常，这是流畅度的关键一步。"""
+    if not SUPPORTED or not pid:
         return False
-    handle = _open_process(pid, PROCESS_SET_INFORMATION)
+    handle = _open_process(pid, PROCESS_QUERY_INFORMATION | PROCESS_SET_INFORMATION)
     if not handle:
         return False
     try:
-        return bool(_kernel32().SetPriorityClass(handle, NORMAL_PRIORITY_CLASS))
-    except Exception:
-        return False
+        changed = _set_priority(handle, NORMAL_PRIORITY_CLASS)
+        if _set_io_priority(handle, IO_PRIORITY_NORMAL):
+            changed = True
+        return changed
     finally:
         _close(handle)
 
 
-def trim_working_set(pid: int) -> bool:
-    """把工作集里闲置的页换出，立即释放物理内存。"""
-    if not _WIN or not pid:
+def is_alive(pid: int) -> bool:
+    """进程还在就返回 True；用来在游戏退出时结束监视循环。"""
+    if not SUPPORTED or not pid:
         return False
-    handle = _open_process(pid, PROCESS_SET_QUOTA)
+    handle = _open_process(pid, PROCESS_QUERY_INFORMATION)
     if not handle:
         return False
-    try:
-        kernel = _kernel32()
-        kernel.SetProcessWorkingSetSize(handle, ctypes.c_size_t(-1), ctypes.c_size_t(-1))
-        return True
-    except Exception:
-        return False
-    finally:
-        _close(handle)
+    _close(handle)
+    return True
 
 
 def window_handle(pid: int) -> int:
     """找到进程的主窗口句柄，用于判断游戏是否在前台。"""
-    if not _WIN or not pid:
+    if not SUPPORTED or not pid:
         return 0
     try:
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32 = _user32()
         user32.GetWindowThreadProcessId.argtypes = [
             wintypes.HWND,
             ctypes.POINTER(wintypes.DWORD),
@@ -142,9 +131,7 @@ def window_handle(pid: int) -> int:
         user32.IsWindowVisible.argtypes = [wintypes.HWND]
         found = [0]
 
-        callback_type = ctypes.WINFUNCTYPE(
-            wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
-        )
+        callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
         def enum_window(hwnd, _lparam) -> bool:
             owner = wintypes.DWORD()
@@ -158,3 +145,32 @@ def window_handle(pid: int) -> int:
         return found[0]
     except Exception:
         return 0
+
+
+def _root(hwnd: int) -> int:
+    """取顶层窗口：Minecraft 的渲染窗口有时是子窗口，直接比句柄会误判。"""
+    if not hwnd:
+        return 0
+    try:
+        user32 = _user32()
+        root = user32.GetAncestor(wintypes.HWND(hwnd), GA_ROOT)
+        return int(root or hwnd)
+    except Exception:
+        return int(hwnd)
+
+
+def is_foreground(pid: int, window: int = 0) -> bool:
+    """游戏主窗口是否就是当前前台窗口。"""
+    if not SUPPORTED or not pid:
+        return False
+    try:
+        user32 = _user32()
+        window = window or window_handle(pid)
+        if not window:
+            return False
+        front = user32.GetForegroundWindow()
+        if not front:
+            return False
+        return _root(int(front)) == _root(int(window))
+    except Exception:
+        return False

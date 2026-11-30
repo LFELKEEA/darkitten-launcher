@@ -75,114 +75,56 @@ _current_accent = ""
 _current_surface = 100
 
 
-# 个性化配色：在 LIGHT / DARK 底色上替换强调色与主视觉色，
-# 其余中性色沿用原调色板，保证对比度和可读性不跑偏。
+# 个性化配色：一套配色自带底色、卡片、文字和强调色，切换后整个界面
+# 都跟着换，不只是强调色变化。每套只写 4 个锚点，其余中性色由
+# _light_tone / _dark_tone 按明暗关系派生，避免手写 20 多个色值跑偏。
+# 樱花沿用 LIGHT / DARK 原始色（空覆盖），保证默认外观不变。
 PALETTES: dict[str, dict[str, dict[str, str] | str]] = {
     "sakura": {"name": "樱花", "light": {}, "dark": {}},
     "midnight": {
         "name": "暗夜",
-        "light": {
-            "accent": "#3B5BD9",
-            "accent_hover": "#2E4AC0",
-            "accent_soft": "#E9EEFD",
-            "accent_border": "#C3D0F8",
-            "hero_a": "#0B1030",
-            "hero_b": "#152056",
-            "hero_c": "#101A3A",
-        },
-        "dark": {
-            "accent": "#6E8CF7",
-            "accent_hover": "#8AA4FF",
-            "accent_soft": "#18213F",
-            "accent_border": "#2C3C6E",
-            "hero_a": "#0A1029",
-            "hero_b": "#14204A",
-            "hero_c": "#0C1533",
-        },
+        "light": {"bg": "#EDF0FB", "card": "#FFFFFF", "text": "#171B2E", "accent": "#3B5BD9"},
+        "dark": {"bg": "#0C1020", "card": "#161B2D", "text": "#E5E9F8", "accent": "#6E8CF7"},
     },
     "ocean": {
         "name": "深海",
-        "light": {
-            "accent": "#0E7C86",
-            "accent_hover": "#0A646D",
-            "accent_soft": "#E2F6F7",
-            "accent_border": "#B7E4E7",
-            "hero_a": "#052B33",
-            "hero_b": "#0A4C55",
-            "hero_c": "#04323C",
-        },
-        "dark": {
-            "accent": "#38C8D4",
-            "accent_hover": "#55DCE7",
-            "accent_soft": "#0D2E36",
-            "accent_border": "#1A4A56",
-            "hero_a": "#04222A",
-            "hero_b": "#073E48",
-            "hero_c": "#04303A",
-        },
+        "light": {"bg": "#E9F6F7", "card": "#FFFFFF", "text": "#0E2A2E", "accent": "#0E7C86"},
+        "dark": {"bg": "#071B20", "card": "#0E2830", "text": "#DCEEF1", "accent": "#38C8D4"},
     },
     "forest": {
         "name": "森林",
-        "light": {
-            "accent": "#2E7D46",
-            "accent_hover": "#256639",
-            "accent_soft": "#E7F5EB",
-            "accent_border": "#BFE3C9",
-            "hero_a": "#0D2415",
-            "hero_b": "#174525",
-            "hero_c": "#0E2C1A",
-        },
-        "dark": {
-            "accent": "#63C97F",
-            "accent_hover": "#7FD998",
-            "accent_soft": "#14301C",
-            "accent_border": "#265038",
-            "hero_a": "#0A1D11",
-            "hero_b": "#12381F",
-            "hero_c": "#0B2515",
-        },
+        "light": {"bg": "#EDF6EE", "card": "#FFFFFF", "text": "#14261A", "accent": "#2E7D46"},
+        "dark": {"bg": "#0A1A10", "card": "#122A1B", "text": "#E1F0E5", "accent": "#63C97F"},
     },
     "amber": {
         "name": "琥珀",
-        "light": {
-            "accent": "#B7711A",
-            "accent_hover": "#9A5C12",
-            "accent_soft": "#FDF1DF",
-            "accent_border": "#F2D8AE",
-            "hero_a": "#2B1B06",
-            "hero_b": "#4D3110",
-            "hero_c": "#2A1D0A",
-        },
-        "dark": {
-            "accent": "#F0A83C",
-            "accent_hover": "#FFBE5C",
-            "accent_soft": "#33240D",
-            "accent_border": "#5A3D17",
-            "hero_a": "#231703",
-            "hero_b": "#3E2A0C",
-            "hero_c": "#261A07",
-        },
+        "light": {"bg": "#FCF3E5", "card": "#FFFFFF", "text": "#2C1E09", "accent": "#B7711A"},
+        "dark": {"bg": "#1A1308", "card": "#29200F", "text": "#F4E8D6", "accent": "#F0A83C"},
     },
     "mono": {
         "name": "素白",
-        "light": {
-            "accent": "#3A3A3A",
-            "accent_hover": "#242424",
-            "accent_soft": "#F0F0F0",
-            "accent_border": "#D8D8D8",
-            "hero_a": "#1A1A1A",
-            "hero_b": "#2E2E2E",
-            "hero_c": "#202020",
-        },
-        "dark": {
-            "accent": "#D5D5D5",
-            "accent_hover": "#ECECEC",
-            "accent_soft": "#2A2A2A",
-            "accent_border": "#454545",
-            "hero_a": "#151515",
-            "hero_b": "#2A2A2A",
-            "hero_c": "#1C1C1C",
-        },
+        "light": {"bg": "#F4F4F5", "card": "#FFFFFF", "text": "#1C1C1E", "accent": "#3A3A3A"},
+        "dark": {"bg": "#101011", "card": "#1B1B1D", "text": "#E9E9EB", "accent": "#D5D5D5"},
+    },
+    "lavender": {
+        "name": "紫罗兰",
+        "light": {"bg": "#F3EFFB", "card": "#FFFFFF", "text": "#241B36", "accent": "#7C4DE0"},
+        "dark": {"bg": "#120E1C", "card": "#1C1729", "text": "#EDE7F8", "accent": "#A87DF5"},
+    },
+    "peach": {
+        "name": "蜜桃",
+        "light": {"bg": "#FDF1EA", "card": "#FFFFFF", "text": "#33200F", "accent": "#D2653A"},
+        "dark": {"bg": "#1B110B", "card": "#2A1C14", "text": "#F7E7DC", "accent": "#F0865C"},
+    },
+    "mint": {
+        "name": "薄荷",
+        "light": {"bg": "#EBF7F1", "card": "#FFFFFF", "text": "#10281F", "accent": "#178A66"},
+        "dark": {"bg": "#081A15", "card": "#10291F", "text": "#DDF2E8", "accent": "#3FCB9C"},
+    },
+    "cocoa": {
+        "name": "摩卡",
+        "light": {"bg": "#F5EFE8", "card": "#FFFFFF", "text": "#2A1D13", "accent": "#8A5A32"},
+        "dark": {"bg": "#150F0A", "card": "#221810", "text": "#F2E6D9", "accent": "#C48A5C"},
     },
 }
 
@@ -249,14 +191,83 @@ def derive_accent(accent: str, theme: str, base: dict[str, str]) -> dict[str, st
     }
 
 
+def _shadow(value: str, alpha: int) -> str:
+    r, g, b = _to_rgb(value)
+    return f"rgba({r}, {g}, {b}, {alpha})"
+
+
+# 中性色阶：只给 bg / card / text / accent 四个锚点，其余按明暗关系推导，
+# 保证每套配色的层次一致、文字对比度不塌。
+def _light_tone(bg: str, card: str, text: str, accent: str) -> dict[str, str]:
+    return {
+        "card2": _mix(bg, card, 0.55),
+        "input": _mix(bg, card, 0.72),
+        "hover": _mix(bg, accent, 0.07),
+        "border": _mix(bg, text, 0.12),
+        "border_strong": _mix(bg, text, 0.20),
+        "text2": _mix(text, bg, 0.30),
+        "muted": _mix(text, bg, 0.50),
+        "green": "#178A50",
+        "green_soft": _mix(card, "#178A50", 0.12),
+        "orange": "#B06A12",
+        "orange_soft": _mix(card, "#B06A12", 0.15),
+        "purple": "#7B4FD1",
+        "purple_soft": _mix(card, "#7B4FD1", 0.12),
+        "red": "#C92F45",
+        "red_soft": _mix(card, "#C92F45", 0.10),
+        "log_bg": _mix(text, "#000000", 0.55),
+        "log_text": _mix(bg, text, 0.64),
+        "log_border": _mix(bg, text, 0.28),
+        "shadow": _shadow(_mix(text, "#000000", 0.55), 40),
+        "toast": _mix(text, "#000000", 0.10),
+        "toast_text": "#FFFFFF",
+    }
+
+
+def _dark_tone(bg: str, card: str, text: str, accent: str) -> dict[str, str]:
+    return {
+        "card2": _mix(bg, text, 0.10),
+        "input": _mix(bg, text, 0.06),
+        "hover": _mix(bg, text, 0.08),
+        "border": _mix(bg, text, 0.14),
+        "border_strong": _mix(bg, text, 0.22),
+        "text2": _mix(text, bg, 0.26),
+        "muted": _mix(text, bg, 0.40),
+        "green": "#7FE0A8",
+        "green_soft": _mix(bg, "#7FE0A8", 0.16),
+        "orange": "#F2B35C",
+        "orange_soft": _mix(bg, "#F2B35C", 0.18),
+        "purple": "#C79BFF",
+        "purple_soft": _mix(bg, "#C79BFF", 0.16),
+        "red": "#FF6B81",
+        "red_soft": _mix(bg, "#FF6B81", 0.16),
+        "log_bg": _mix(bg, "#000000", 0.45),
+        "log_text": _mix(text, bg, 0.22),
+        "log_border": _mix(bg, text, 0.18),
+        "shadow": "rgba(0, 0, 0, 90)",
+        "toast": _mix(card, text, 0.10),
+        "toast_text": "#FFFFFF",
+    }
+
+
 def _with_palette(
     base: dict[str, str], theme: str, palette: str, accent: str = ""
 ) -> dict[str, str]:
     entry = PALETTES.get(str(palette or ""))
     merged = dict(base)
-    if entry:
-        overrides = entry.get(theme) or {}
+    overrides = (entry or {}).get(theme) or {}
+    if overrides:
         merged.update(overrides)  # type: ignore[arg-type]
+        tone = _dark_tone if str(theme).lower() == "dark" else _light_tone
+        merged.update(
+            tone(
+                merged["bg"],
+                merged["card"],
+                merged["text"],
+                merged["accent"],
+            )
+        )
+        merged.update(derive_accent(merged["accent"], theme, merged))
     # 自定义强调色优先级最高：用户手动挑的颜色要盖过内置方案。
     merged.update(derive_accent(accent, theme, merged))
     return merged
@@ -675,22 +686,33 @@ QProgressBar::chunk {{
     background: {c['accent']};
     border-radius: 4px;
 }}
+QSlider {{
+    min-height: 26px;
+}}
 QSlider::groove:horizontal {{
-    height: 5px;
+    height: 8px;
     background: {c['border']};
-    border-radius: 3px;
+    border-radius: 4px;
 }}
 QSlider::sub-page:horizontal {{
     background: {c['accent']};
-    border-radius: 3px;
+    border-radius: 4px;
 }}
 QSlider::handle:horizontal {{
     background: #FFFFFF;
     border: 2px solid {c['accent']};
-    width: 15px;
-    height: 15px;
-    margin: -6px 0;
-    border-radius: 9px;
+    width: 20px;
+    height: 20px;
+    margin: -8px 0;
+    border-radius: 12px;
+}}
+QSlider::handle:horizontal:hover {{
+    background: {c['accent_soft']};
+    border-color: {c['accent_hover']};
+}}
+QSlider::handle:horizontal:pressed {{
+    background: {c['accent']};
+    border-color: {c['accent_hover']};
 }}
 QPlainTextEdit, QTextEdit {{
     background: {c['log_bg']};
