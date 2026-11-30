@@ -47,7 +47,7 @@ CATEGORY_HINTS = {
 
 
 class MigrationDialog(StyledDialog):
-    """把存档、配置和 Mod 复制到另一个版本，或升级加载器后迁移。"""
+    """把存档、配置和 Mod 迁移到另一个版本，或换成同一个版本上的新加载器。"""
 
     def __init__(self, main, source_id: str = "") -> None:
         super().__init__(main, "迁移游戏版本", "package", width=720)
@@ -64,8 +64,10 @@ class MigrationDialog(StyledDialog):
         }
 
         intro = QLabel(
-            "把源版本的存档、配置、资源包和 Mod 复制到目标版本，源版本不会被修改。"
-            "迁移到另一个已安装版本，或为同一个 MC 版本安装新的加载器后迁移。"
+            "把源版本的存档、配置、资源包和 Mod 迁移到目标版本。"
+            "迁移到另一个已安装版本时源版本保持不动；升级加载器时游戏内容仍在"
+            "原本的版本目录里，只把该版本的加载器切换成新装的那个，并把 Mod "
+            "重新匹配成新加载器可用的版本。"
         )
         intro.setObjectName("DialogText")
         intro.setWordWrap(True)
@@ -118,7 +120,7 @@ class MigrationDialog(StyledDialog):
 
         note = QLabel(
             "Mod 会先通过 Modrinth 的 SHA-1 记录匹配目标加载器/MC 版本，"
-            "匹配失败时按下方选项保留原文件或跳过。"
+            "匹配成功后换成目标版本对应的 jar；匹配失败时按下方选项保留原文件或跳过。"
         )
         note.setObjectName("Tiny")
         note.setWordWrap(True)
@@ -496,6 +498,8 @@ class MigrationDialog(StyledDialog):
                 target_id,
                 categories,
                 isolated=bool(self.main.config.version_isolation),
+                content_id=self._source_mc() if loader_mode else "",
+                config=self.main.config,
             )
         except MigrationError as exc:
             self.preview.setText(str(exc))
@@ -525,14 +529,23 @@ class MigrationDialog(StyledDialog):
                 + "）"
             )
         elif loader_mode:
-            lines.append("目标：安装新加载器后创建的版本")
+            lines.append(
+                f"目标：在 MC {plan.source_mc} 上安装新加载器，"
+                "并把该版本的加载器切换过去"
+            )
         lines.append(
             f"共 {plan.total_files} 个文件 · "
             f"{plan.total_bytes / 1024 / 1024:.1f} MB"
             + (f" · {counts}" if counts else " · 没有找到内容")
         )
         if plan.same_dir:
-            lines.append("源与目标共用同一个游戏目录，只会重新匹配 Mod，不复制其他内容。")
+            if loader_mode:
+                lines.append(
+                    "存档、配置和资源包继续留在原版本目录；"
+                    "Mod 会按新加载器与 MC 版本重新匹配并替换。"
+                )
+            else:
+                lines.append("源与目标共用同一个游戏目录，只会重新匹配 Mod，不复制其他内容。")
         elif plan.conflicts:
             lines.append(
                 f"目标已有 {plan.conflicts} 个同名文件，默认跳过；"
@@ -626,6 +639,7 @@ class MigrationDialog(StyledDialog):
             java_path=java_path,
             source=self.main.config.download_source,
             threads=self.main.config.download_threads,
+            config=self.main.config,
             parent=self,
         )
         self._worker = worker
@@ -667,7 +681,9 @@ class MigrationDialog(StyledDialog):
         bar = self.log.verticalScrollBar()
         bar.setValue(bar.maximum())
 
-    def _on_finished(self, success: bool, message: str, version_id: str) -> None:
+    def _on_finished(
+        self, success: bool, message: str, version_id: str, bound_id: str = ""
+    ) -> None:
         self._busy = False
         self._worker = None
         self._set_busy(False)
@@ -679,14 +695,18 @@ class MigrationDialog(StyledDialog):
             self.progress.setValue(100)
             self.progress_text.setText("迁移完成")
             self.start_btn.setText("完成")
-            if version_id:
-                self.main.config.last_version = version_id
+            # 加载器模式里真正生效的是被绑定的原版版本，选它才看得到结果。
+            select_id = bound_id or version_id
+            if select_id:
+                self.main.config.last_version = select_id
                 self.main.config.save()
                 self.main.refresh_versions()
-                self.main.select_version(version_id)
+                self.main.select_version(select_id)
             self.main.set_status("版本迁移完成", "success")
             self.main.toast(message or "迁移完成", "success")
             self._append_log("迁移完成：" + message)
+            if bound_id:
+                self._append_log(f"{bound_id} 的加载器已切换为 {version_id}")
             self._set_busy(False)
             self.start_btn.setText("完成")
             self.start_btn.setEnabled(True)

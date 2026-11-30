@@ -7,11 +7,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from .fsops import recycle_path
 from .modrinth import (
     ModrinthError,
     download_mod_file,
     fetch_mod_versions,
     lookup_version_by_hash,
+    primary_file,
     version_supports,
 )
 from .paths import version_game_dir
@@ -91,6 +93,7 @@ class MigrationPlan:
     total_bytes: int = 0
     conflicts: int = 0
     same_dir: bool = False
+    content_id: str = ""
 
 
 @dataclass
@@ -171,12 +174,53 @@ def _mod_candidates(source_dir: Path) -> list[ModCandidate]:
     return result
 
 
+def _content_id(resolved: ResolvedVersion | None, fallback: str) -> str:
+    """内容（存档/Mod/配置）实际所在的版本 ID。"""
+    if resolved is None:
+        return fallback
+    try:
+        base = base_version(resolved)
+    except Exception:
+        base = ""
+    return base or fallback
+
+
+def _bound_loader(
+    game_dir: Path,
+    config,
+    version_id: str,
+    resolved: ResolvedVersion | None,
+) -> str:
+    """该版本实际会用的加载器名。
+
+    原版版本自身没有加载器，加载器是通过 ``version_loaders`` 绑定上去的；
+    迁移 Mod 时必须按绑定后的加载器去匹配，否则 A→B 会把源版本的 Mod
+    原样丢进目标目录，游戏一启动就崩在加载阶段。
+    """
+    if resolved is not None and resolved.loader:
+        return resolved.loader
+    if config is None:
+        return ""
+    try:
+        profile_id = config.loader_for(version_id)
+    except Exception:
+        return ""
+    if not profile_id:
+        return ""
+    try:
+        return resolve_version(game_dir, profile_id).loader
+    except Exception:
+        return ""
+
+
 def collect_migration_plan(
     game_dir: Path,
     source_id: str,
     target_id: str = "",
     categories: list[str] | tuple[str, ...] | None = None,
     isolated: bool = True,
+    content_id: str = "",
+    config=None,
 ) -> MigrationPlan:
     game_dir = Path(game_dir)
     selected = [
@@ -196,13 +240,29 @@ def collect_migration_plan(
         except Exception as exc:
             raise MigrationError(f"无法读取目标版本 {target_id}：{exc}") from exc
 
-    source_dir = version_game_dir(game_dir, source_id, isolated)
-    target_dir = (
-        version_game_dir(game_dir, target_id, isolated)
-        if target_id
-        else source_dir
+    source_content = _content_id(source_resolved, source_id)
+    if content_id:
+        target_content = content_id
+    elif target_resolved is not None:
+        target_content = _content_id(target_resolved, target_id)
+    else:
+        target_content = source_content
+
+    source_dir = version_game_dir(game_dir, source_content, isolated)
+    target_dir = version_game_dir(game_dir, target_content, isolated)
+    same_dir = bool(target_id or content_id) and (
+        source_dir.resolve() == target_dir.resolve()
     )
-    same_dir = bool(target_id) and source_dir.resolve() == target_dir.resolve()
+
+    target_mc = _mc_version(target_resolved) if target_resolved else ""
+    target_loader = (
+        _bound_loader(game_dir, config, target_id, target_resolved)
+        if target_id
+        else ""
+    )
+    if content_id and not target_mc:
+        # 加载器模式的预览阶段还没有 target_id，MC 版本取内容目录名。
+        target_mc = target_content
 
     counts: dict[str, int] = {}
     total_bytes = 0
@@ -252,9 +312,9 @@ def collect_migration_plan(
         source_id=source_id,
         target_id=target_id,
         source_mc=_mc_version(source_resolved),
-        target_mc=_mc_version(target_resolved) if target_resolved else "",
-        source_loader=source_resolved.loader,
-        target_loader=target_resolved.loader if target_resolved else "",
+        target_mc=target_mc,
+        source_loader=_bound_loader(game_dir, config, source_id, source_resolved),
+        target_loader=target_loader,
         source_dir=source_dir,
         target_dir=target_dir,
         categories=selected,
@@ -293,6 +353,27 @@ def _copy_mod(mod: ModCandidate, target: Path) -> int:
     return _copy_file(mod.path, target)
 
 
+def _same_path(left: Path, right: Path) -> bool:
+    try:
+        return left.resolve() == right.resolve()
+    except OSError:
+        return False
+
+
+def _matched_target_name(matched: dict, disabled: bool) -> str:
+    """匹配到的 Modrinth 版本在目标目录里应使用的文件名。
+
+    必须用下载件自己的文件名：Modrinth 的文件名里带具体的 MC/加载器版本
+    （例如 ``xxx-1.21.4-fabric.jar``），改回源版本的名字会让游戏目录里
+    出现一个名字与实际内容不符的 jar，用户会误以为没有迁移成功。
+    """
+    file = primary_file(matched) or {}
+    name = Path(str(file.get("filename") or "")).name
+    if not name:
+        name = f"{matched.get('id', 'mod')}.jar"
+    return name + (".disabled" if disabled else "")
+
+
 def _find_compatible_mod(
     mod: ModCandidate,
     loader: str,
@@ -328,6 +409,34 @@ def _find_compatible_mod(
     return preferred[0] if preferred else None
 
 
+def _drop_source_mod(
+    mod: ModCandidate,
+    target_mods: Path,
+    final: Path,
+    log: LogCallback,
+) -> None:
+    """在源目录就是目标目录时，把被替换掉的旧 jar 收进回收站。
+
+    不同目录迁移时源文件要保持不动（用户可能还要用原版本），所以只有
+    ``mod.path`` 和目标落在同一个 mods 目录里才处理。否则游戏会同时读到
+    带两个不同加载器标记的同一个 Mod，直接崩在加载阶段。
+    """
+    if _same_path(mod.path, final):
+        return
+    try:
+        if mod.path.parent.resolve() != final.parent.resolve():
+            return
+    except OSError:
+        return
+    if not mod.path.exists():
+        return
+    try:
+        recycle_path(mod.path)
+        log(f"{mod.filename}: 已移入回收站（被 {final.name} 取代）")
+    except Exception as exc:
+        log(f"{mod.filename}: 旧文件未能移入回收站（{exc}），请手动删除")
+
+
 def run_migration(
     plan: MigrationPlan,
     *,
@@ -361,11 +470,12 @@ def run_migration(
                         tasks.append((source, plan.target_dir / name, key))
 
     log(
-        f"迁移计划：{plan.source_id} → {plan.target_id or '（安装中）'}"
+        f"迁移计划：{plan.source_id}（MC {plan.source_mc}）→ "
+        f"{plan.target_id or '（安装新加载器）'}"
         f" · {plan.total_files} 个文件 · {plan.total_bytes / 1024 / 1024:.1f} MB"
     )
     if plan.same_dir:
-        log("源版本与目标版本共用同一个游戏目录，跳过内容复制，只处理 Mod 匹配。")
+        log("源版本与目标版本共用同一个游戏目录，只重新匹配 Mod，不复制其他内容。")
     if plan.total_files == 0:
         log("没有找到可迁移的内容。")
 
@@ -398,23 +508,24 @@ def run_migration(
         percent = 60 + int(index * 36 / mod_total)
         progress(percent, f"正在处理 Mod {index + 1}/{len(plan.mods)} · {mod.base_name}")
         target = target_mods / mod.target_name
-        base_target = target_mods / mod.base_name
-        if target.exists() and not overwrite:
-            report.skipped_mods += 1
-            continue
-        if mod.disabled and base_target.exists() and not target.exists():
-            # 目标里已有同名启用文件，不再额外放一个禁用副本。
-            report.skipped_mods += 1
-            log(f"{mod.base_name}: 目标已有启用版本，跳过禁用副本")
-            continue
 
         matched: dict | None = None
         if match_mods:
             matched = _find_compatible_mod(mod, loader_key, plan.target_mc, log)
 
         if matched is not None:
+            final_name = _matched_target_name(matched, mod.disabled)
+            final = target_mods / final_name
+            if final.exists() and not overwrite:
+                report.matched_mods += 1
+                report.skipped_mods += 1
+                log(f"{mod.base_name}: 目标目录已有 {final_name}，跳过")
+                continue
             try:
-                log(f"{mod.base_name}: 匹配到 Modrinth 目标版本")
+                log(
+                    f"{mod.base_name}: 匹配到 MC {plan.target_mc} 的对应版本 "
+                    f"{final_name}"
+                )
                 downloaded = download_mod_file(
                     matched,
                     target_mods,
@@ -424,14 +535,15 @@ def run_migration(
                     cancel_event=cancel_event,
                     threads=threads,
                 )
-                final = target
-                if mod.disabled:
-                    final = target_mods / (downloaded.name + ".disabled")
                 if downloaded != final:
-                    if final.exists() and not overwrite:
-                        report.skipped_mods += 1
+                    if _same_path(downloaded, mod.path):
+                        # 极少数情况下匹配到的文件名与源文件同名，直接置位。
+                        downloaded = downloaded.rename(final)
                     else:
-                        downloaded.replace(final)
+                        if final.exists():
+                            recycle_path(final)
+                        downloaded = downloaded.rename(final)
+                _drop_source_mod(mod, target_mods, final, log)
                 report.matched_mods += 1
                 report.copied_mods += 1
                 continue
@@ -443,6 +555,15 @@ def run_migration(
                 log(message)
 
         if copy_unmatched:
+            if target.exists() and not overwrite:
+                report.skipped_mods += 1
+                log(f"{mod.base_name}: 目标已有同名文件，跳过")
+                continue
+            if mod.disabled and (target_mods / mod.base_name).exists():
+                # 目标里已有同名启用文件，不再额外放一个禁用副本。
+                report.skipped_mods += 1
+                log(f"{mod.base_name}: 目标已有启用版本，跳过禁用副本")
+                continue
             try:
                 size = _copy_mod(mod, target)
                 report.copied_mods += 1
