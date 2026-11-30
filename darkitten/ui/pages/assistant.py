@@ -1312,8 +1312,8 @@ class AssistantPage(QWidget):
         self._card_header(
             body,
             "结构候选推算",
-            "按原版区域随机公式推算候选区块，再按距离排序；结构参数以 1.18+ 为准，"
-            "老版本请以 Chunkbase 地图确认。",
+            "按原版区域随机公式推算候选区块，再按距离排序；网格参数跟着上方种子版本走，"
+            "老版本的村庄密度、要塞判定会自动切换。",
         )
         row = QHBoxLayout()
         row.setSpacing(8)
@@ -1339,7 +1339,8 @@ class AssistantPage(QWidget):
         body.addWidget(self.structure_output)
         foot = QHBoxLayout()
         note = QLabel(
-            "候选点不等于一定生成：村庄、神殿等还要满足生物群系；要塞和矿井不在区域网格里。"
+            "候选点不等于一定生成：村庄、神殿等还要满足生物群系；要塞仍由独立的环带算法生成，"
+            "不能用区域网格推算。"
         )
         note.setObjectName("Tiny")
         note.setWordWrap(True)
@@ -1356,15 +1357,22 @@ class AssistantPage(QWidget):
             return
         structure_id = str(self.structure_combo.currentData() or "village")
         radius = int(self.structure_radius.value())
+        platform = str(self.seed_version.currentData() or "")
         try:
-            candidates = ga.structure_candidates(info.value, structure_id, radius, limit=40)
+            candidates = ga.structure_candidates(
+                info.value, structure_id, radius, limit=40, version=platform
+            )
         except ValueError as error:
             self.main.toast(str(error), "error")
             return
         spec = ga.STRUCTURE_BY_ID[structure_id]
+        spacing, separation, salt, _kind = ga._resolve_structure(
+            spec, ga._platform_version(platform)
+        )
         lines = [
             f"{spec.name} · {spec.dimension_name} · 区域半径 {radius}",
-            f"spacing={spec.spacing} separation={spec.separation} salt={spec.salt}",
+            f"版本 {self.seed_version.currentText().strip()} · "
+            f"spacing={spacing} separation={separation} salt={salt}",
             "",
         ]
         for item in candidates:
@@ -1386,8 +1394,12 @@ class AssistantPage(QWidget):
         if info is None:
             return
         structure_id = str(self.structure_combo.currentData() or "village")
+        platform = str(self.seed_version.currentData() or "")
         try:
-            candidate = ga.structure_candidates(info.value, structure_id, int(self.structure_radius.value()), 1)[0]
+            candidate = ga.structure_candidates(
+                info.value, structure_id, int(self.structure_radius.value()), 1,
+                version=platform,
+            )[0]
         except (ValueError, IndexError):
             return
         self._copy(candidate.tp_command, "最近候选的 /tp 已复制")
@@ -1764,7 +1776,7 @@ class AssistantPage(QWidget):
         return text
 
     def _pick_gen_version(self) -> None:
-        installed = [
+        known = [
             item
             for _group, items in self._version_groups
             for label, _platform in items
@@ -1773,8 +1785,9 @@ class AssistantPage(QWidget):
         dialog = VersionPickerDialog(
             self,
             self.gen_version.currentText().strip(),
-            installed,
+            known,
             "选择目标版本",
+            local_label="地图版本收录",
         )
         if dialog.exec():
             self.gen_version.setEditText(dialog.value())

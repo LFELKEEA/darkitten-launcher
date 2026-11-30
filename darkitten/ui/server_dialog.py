@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
 
 from ..java import JavaInfo, pick_java
 from ..mc_versions import release_versions
-from ..versions import resolve_version
+from ..versions import base_version, resolve_version
 from ..servers import (
     EULA_URL,
     SERVER_NAMES,
@@ -348,9 +348,9 @@ class ServerCreateDialog(StyledDialog):
 
     def _base_of(self, version_id: str) -> str:
         try:
-            chain = resolve_version(self.main.config.game_path, version_id).chain
-            if chain:
-                return chain[0]
+            return base_version(
+                resolve_version(self.main.config.game_path, version_id)
+            )
         except Exception:
             pass
         return version_id

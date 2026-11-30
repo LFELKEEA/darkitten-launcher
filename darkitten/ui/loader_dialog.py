@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
 
 from ..java import pick_java
 from ..loaders import LOADER_NAMES
-from ..versions import check_installation, resolve_version
+from ..versions import base_version, check_installation, resolve_version
 from ..workers import LoaderInstallWorker, LoaderVersionsWorker
 from .dialogs import StyledDialog
 from .widgets import SegmentedControl
@@ -161,9 +161,9 @@ class LoaderDialog(StyledDialog):
             )
             if summary and summary.loader:
                 try:
-                    base_id = resolve_version(
-                        self.main.config.game_path, summary.id
-                    ).chain[0]
+                    base_id = base_version(
+                        resolve_version(self.main.config.game_path, summary.id)
+                    )
                     index = self.base_combo.findData(base_id)
                 except Exception:
                     index = -1

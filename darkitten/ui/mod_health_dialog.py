@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 from PySide6.QtCore import Qt
@@ -8,6 +9,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QProgressDialog,
     QScrollArea,
     QVBoxLayout,
     QWidget,
@@ -19,6 +21,7 @@ from ..mod_repair import (
     apply_repair,
     build_repair_plan,
     latest_repair,
+    resolve_dependencies,
 )
 from .dialogs import ConfirmDialog, NoticeDialog, StyledDialog
 from .widgets import badge, colors
@@ -93,7 +96,11 @@ class ModHealthDialog(StyledDialog):
         self.issues = list(issues)
         self.descriptors = list(descriptors or [])
         self.mods_dir = Path(mods_dir) if mods_dir else None
+        self.game_version = str(game_version or "")
+        self.loader = str(loader or "")
         self.repair_backup = None
+        self.dependency_fixes: list = []
+        self.remaining_errors: list[str] = []
 
         scope = QHBoxLayout()
         scope.setSpacing(6)
@@ -120,7 +127,7 @@ class ModHealthDialog(StyledDialog):
         self.plan = None
         if issues and self.mods_dir is not None:
             self.plan = build_repair_plan(
-                self.mods_dir, self.descriptors, loader
+                self.mods_dir, self.descriptors, self.loader
             )
         if self.plan is not None and self.plan.actions:
             fixable = QLabel(
@@ -129,10 +136,32 @@ class ModHealthDialog(StyledDialog):
             fixable.setObjectName("Tiny")
             fixable.setStyleSheet(f"color: {colors()['text2']};")
             self.body.addWidget(fixable)
-        if self.plan is not None and self.plan.skipped:
+        if self.plan is not None and self.plan.installable:
+            names = "、".join(
+                dict.fromkeys(item.modid for item in self.plan.installable)
+            )
+            installable = QLabel(
+                f"自动补装：缺少前置 {len(self.plan.installable)} 项（{names}），"
+                "会按当前游戏版本和加载器从 Modrinth 找匹配文件，"
+                "找不到合适文件时不会乱装。"
+            )
+            installable.setObjectName("Tiny")
+            installable.setWordWrap(True)
+            installable.setStyleSheet(f"color: {colors()['text2']};")
+            self.body.addWidget(installable)
+        if self.plan is not None and self.plan.updatable:
+            updatable = QLabel(
+                f"自动更新：{len(self.plan.updatable)} 个前置版本不符，"
+                "一键解决会先检查有没有适配当前版本的更新。"
+            )
+            updatable.setObjectName("Tiny")
+            updatable.setWordWrap(True)
+            updatable.setStyleSheet(f"color: {colors()['text2']};")
+            self.body.addWidget(updatable)
+        if self.plan is not None and self.plan.manual:
             skipped = QLabel(
-                f"另有 {len(self.plan.skipped)} 项需要手动处理（缺前置、"
-                "版本更新或需要取舍的冲突），会在修复后保留提示。"
+                f"另有 {len(self.plan.manual)} 项需要手动处理（需要取舍的冲突），"
+                "会在修复后保留提示。"
             )
             skipped.setObjectName("Tiny")
             skipped.setWordWrap(True)
@@ -173,9 +202,9 @@ class ModHealthDialog(StyledDialog):
             scroll.setWidget(holder)
             self.body.addWidget(scroll, 1)
 
-        if self.plan is not None and self.plan.actions:
+        if self.plan is not None and self.plan.auto_count:
             self.add_button(
-                f"一键解决（{len(self.plan.actions)}）",
+                f"一键解决（{self.plan.auto_count}）",
                 "Primary",
                 self._repair,
             )
@@ -183,7 +212,7 @@ class ModHealthDialog(StyledDialog):
         self.add_button("关闭", "Secondary", self.reject)
 
     def _repair(self) -> None:
-        if self.plan is None or not self.plan.actions or self.mods_dir is None:
+        if self.plan is None or not self.plan.auto_count or self.mods_dir is None:
             return
         details = "\n".join(
             f"· {item.path.name}：{item.reason}"
@@ -191,47 +220,111 @@ class ModHealthDialog(StyledDialog):
         )
         if len(self.plan.actions) > 8:
             details += f"\n…另有 {len(self.plan.actions) - 8} 个文件"
-        if self.plan.skipped:
-            details += "\n\n需要手动处理：\n" + "\n".join(
-                f"· {item}" for item in self.plan.skipped[:4]
+        if self.plan.installable:
+            details += "\n\n补装前置：\n" + "\n".join(
+                f"· {item.modid}" for item in self.plan.installable[:6]
             )
-            if len(self.plan.skipped) > 4:
-                details += f"\n…另有 {len(self.plan.skipped) - 4} 项"
+        if self.plan.updatable:
+            details += "\n\n检查更新：\n" + "\n".join(
+                f"· {name}" for name in self.plan.updatable[:6]
+            )
+        if self.plan.manual:
+            details += "\n\n需要手动处理：\n" + "\n".join(
+                f"· {item.message}" for item in self.plan.manual[:4]
+            )
+            if len(self.plan.manual) > 4:
+                details += f"\n…另有 {len(self.plan.manual) - 4} 项"
         confirm = ConfirmDialog(
             self,
-            "移出冲突文件并备份",
-            "将把下面这些文件移到版本目录下的 .dkl-mod-backups，"
-            "不会直接删除。启动游戏确认正常后，再回来删除备份；"
-            "如果游戏仍然异常，可以一键还原。",
+            "一键解决环境问题",
+            "冲突文件会移到版本目录下的 .dkl-mod-backups，不会直接删除；"
+            "缺失或版本不符的前置会按当前游戏版本和加载器从 Modrinth 找匹配"
+            "文件补装。改动前请先关掉游戏。",
             primary_text="开始修复",
             icon_name="warning",
             details=details,
         )
         if not confirm.exec():
             return
-        try:
-            self.repair_backup = apply_repair(
-                self.mods_dir, self.plan.actions
-            )
-        except (RepairError, OSError) as exc:
-            NoticeDialog(
-                self,
-                "修复没有完成",
-                f"移出文件时出错：{exc}\n\n已尝试把移出的文件放回原位。",
-                button_text="知道了",
-                icon_name="warning",
-            ).exec()
-            return
+
+        if self.plan.actions:
+            try:
+                self.repair_backup = apply_repair(
+                    self.mods_dir, self.plan.actions
+                )
+            except (RepairError, OSError) as exc:
+                NoticeDialog(
+                    self,
+                    "修复没有完成",
+                    f"移出文件时出错：{exc}\n\n已尝试把移出的文件放回原位。",
+                    button_text="知道了",
+                    icon_name="warning",
+                ).exec()
+                return
+
+        if self.plan.installable or self.plan.updatable:
+            self._resolve_dependencies()
+
         NoticeDialog(
             self,
-            "已移出冲突文件",
-            f"{len(self.repair_backup.files)} 个文件已移入备份。"
-            "现在启动一次游戏；确认能正常进入游戏后，再到 Mod 页面删除备份。"
-            "如果启动失败，随时可以还原。",
+            "修复已完成",
+            self._result_text(),
             button_text="知道了",
             icon_name="check",
         ).exec()
         self.accept()
+
+    def _result_text(self) -> str:
+        lines: list[str] = []
+        if self.repair_backup is not None:
+            lines.append(
+                f"{len(self.repair_backup.files)} 个冲突文件已移入备份，"
+                "不会影响还原。"
+            )
+        if self.dependency_fixes:
+            lines.append(
+                "已处理前置：\n"
+                + "\n".join(f"· {item.message}" for item in self.dependency_fixes)
+            )
+        if self.remaining_errors:
+            lines.append(
+                "这些没能自动处理，需要手动处理：\n"
+                + "\n".join(f"· {item}" for item in self.remaining_errors)
+            )
+        lines.append(
+            "现在启动一次游戏确认；如果还有问题，可以在 Mod 页面还原备份。"
+        )
+        return "\n\n".join(lines)
+
+    def _resolve_dependencies(self) -> None:
+        progress = QProgressDialog(
+            "正在补装前置…", "取消", 0, 100, self
+        )
+        progress.setWindowTitle("补装前置")
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setAutoClose(False)
+        progress.setMinimumDuration(0)
+        cancel_event = threading.Event()
+        progress.canceled.connect(cancel_event.set)
+        progress.setValue(0)
+        try:
+            fixes, errors = resolve_dependencies(
+                self.mods_dir,
+                self.plan,
+                self.game_version,
+                self.loader,
+                progress_cb=lambda percent, message: (
+                    progress.setValue(max(0, min(100, percent))),
+                    progress.setLabelText(message),
+                ),
+                cancel_event=cancel_event,
+            )
+        except Exception as exc:
+            fixes, errors = [], [f"补装前置失败：{exc}"]
+        finally:
+            progress.close()
+        self.dependency_fixes = list(fixes)
+        self.remaining_errors = list(errors)
 
     def _copy(self) -> None:
         lines = ["Darkitten Launcher Mod 环境检查"]
@@ -242,4 +335,7 @@ class ModHealthDialog(StyledDialog):
             lines.append(f"  {issue.message}")
             if issue.filename:
                 lines.append(f"  文件：{issue.filename}")
+        if self.plan is not None:
+            for item in self.plan.blocked:
+                lines.append(f"[需处理] {item.message}")
         QApplication.clipboard().setText("\n".join(lines))

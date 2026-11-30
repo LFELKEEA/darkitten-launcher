@@ -99,6 +99,9 @@ class JavaRandom:
     def next_double(self) -> float:
         return (((self.next(26) << 27) + self.next(27)) / float(1 << 53))
 
+    def next_float(self) -> float:
+        return self.next(24) / float(1 << 24)
+
 
 # ---------------------------------------------------------------------------
 # 种子解析
@@ -271,17 +274,32 @@ def find_slime_chunks(
 
 @dataclass(frozen=True)
 class StructureSpec:
+    """单个结构的原版区域网格参数。
+
+    spacing / separation / salt 与 cubiomes 的 getStructureConfig() 一致，
+    ``kind`` 决定用哪一套区域随机算法：
+
+    * ``feature`` 线性分布，区域随机数依次取 x、z
+    * ``large``   三角分布，依次取 x1、x2、z1、z2 再各自取平均
+    * ``treasure`` 埋藏的宝藏，每区块一个候选点，1% 概率成立
+    * ``mineshaft`` 废弃矿井，每区块 0.4% 概率成立
+    * ``outpost`` / ``fortress`` / ``fortress_gate`` / ``fortress_legacy`` /
+      ``bastion`` / ``bastion_gate`` 在原版里还要额外过一道判定
+
+    ``legacy`` 是老版本的参数覆盖，格式为
+    ``(最高版本, spacing, separation, salt, kind)``，按从新到旧匹配。
+    """
+
     id: str
     name: str
     dimension: str
     spacing: int
     separation: int
     salt: int
-    triangular: bool = False
-
-    @property
-    def spread(self) -> int:
-        return max(1, self.spacing - self.separation)
+    kind: str = "feature"
+    added_in: str = ""
+    min_block_radius: int = 0
+    legacy: tuple[tuple[str, int, int, int, str], ...] = ()
 
     @property
     def dimension_name(self) -> str:
@@ -291,36 +309,61 @@ class StructureSpec:
 
 
 STRUCTURES: tuple[StructureSpec, ...] = (
-    StructureSpec("village", "村庄", "overworld", 34, 8, 10387312),
-    StructureSpec("pillager_outpost", "掠夺者前哨站", "overworld", 32, 8, 165745296),
-    StructureSpec("desert_pyramid", "沙漠神殿", "overworld", 32, 8, 14357617),
-    StructureSpec("jungle_temple", "丛林神庙", "overworld", 32, 8, 14357619),
-    StructureSpec("swamp_hut", "女巫小屋", "overworld", 32, 8, 14357620),
-    StructureSpec("igloo", "雪屋", "overworld", 32, 8, 14357618),
-    StructureSpec("ocean_monument", "海底神殿", "overworld", 32, 5, 10387313),
-    StructureSpec("woodland_mansion", "林地府邸", "overworld", 80, 20, 10387319, True),
-    StructureSpec("ocean_ruin", "海底废墟", "overworld", 20, 8, 14357621),
-    StructureSpec("shipwreck", "沉船", "overworld", 24, 4, 165745295),
-    StructureSpec("buried_treasure", "埋藏的宝藏", "overworld", 1, 0, 10387320),
-    StructureSpec("ruined_portal", "废弃传送门", "overworld", 40, 15, 34222645),
-    StructureSpec("ancient_city", "远古城市", "overworld", 24, 8, 20083232, True),
-    StructureSpec("trail_ruins", "古迹废墟", "overworld", 34, 8, 83469867),
-    StructureSpec("trial_chambers", "试炼密室", "overworld", 34, 12, 94251327),
-    StructureSpec("nether_ruined_portal", "下界废弃传送门", "the_nether", 25, 10, 34222645),
-    StructureSpec("nether_fortress", "下界要塞", "the_nether", 27, 4, 30084232),
-    StructureSpec("bastion_remnant", "堡垒遗迹", "the_nether", 27, 4, 30084232),
-    StructureSpec("nether_fossil", "下界化石", "the_nether", 2, 1, 14357921),
-    StructureSpec("end_city", "末地城", "the_end", 20, 11, 10387313, True),
+    StructureSpec("village", "村庄", "overworld", 34, 8, 10387312, "feature",
+                  "1.0", 0, (("1.17", 32, 8, 10387312, "feature"),)),
+    StructureSpec("pillager_outpost", "掠夺者前哨站", "overworld", 32, 8, 165745296,
+                  "outpost", "1.14"),
+    StructureSpec("desert_pyramid", "沙漠神殿", "overworld", 32, 8, 14357617, "feature",
+                  "1.3"),
+    StructureSpec("jungle_temple", "丛林神庙", "overworld", 32, 8, 14357619, "feature",
+                  "1.3", 0, (("1.12", 32, 8, 14357617, "feature"),)),
+    StructureSpec("swamp_hut", "女巫小屋", "overworld", 32, 8, 14357620, "feature",
+                  "1.4", 0, (("1.12", 32, 8, 14357617, "feature"),)),
+    StructureSpec("igloo", "雪屋", "overworld", 32, 8, 14357618, "feature",
+                  "1.9", 0, (("1.12", 32, 8, 14357617, "feature"),)),
+    StructureSpec("ocean_monument", "海底神殿", "overworld", 32, 5, 10387313, "large",
+                  "1.8"),
+    StructureSpec("woodland_mansion", "林地府邸", "overworld", 80, 20, 10387319, "large",
+                  "1.11"),
+    StructureSpec("ocean_ruin", "海底废墟", "overworld", 20, 8, 14357621, "feature",
+                  "1.13", 0, (("1.15", 16, 8, 14357621, "feature"),)),
+    StructureSpec("shipwreck", "沉船", "overworld", 24, 4, 165745295, "feature",
+                  "1.13", 0, (("1.15", 16, 8, 165745295, "feature"),)),
+    StructureSpec("buried_treasure", "埋藏的宝藏", "overworld", 1, 0, 10387320,
+                  "treasure", "1.13"),
+    StructureSpec("ruined_portal", "废弃传送门", "overworld", 40, 15, 34222645,
+                  "feature", "1.16.1"),
+    StructureSpec("ancient_city", "远古城市", "overworld", 24, 8, 20083232, "feature",
+                  "1.19.2"),
+    StructureSpec("trail_ruins", "古迹废墟", "overworld", 34, 8, 83469867, "feature",
+                  "1.20"),
+    StructureSpec("trial_chambers", "试炼密室", "overworld", 34, 12, 94251327,
+                  "feature", "1.21.1"),
+    StructureSpec("nether_ruined_portal", "下界废弃传送门", "the_nether", 40, 15,
+                  34222645, "feature", "1.16.1", 0,
+                  (("1.17", 25, 10, 34222645, "feature"),)),
+    StructureSpec("nether_fortress", "下界要塞", "the_nether", 27, 4, 30084232,
+                  "fortress", "1.0", 0,
+                  (("1.15", 16, 8, 0, "fortress_legacy"),
+                   ("1.17", 27, 4, 30084232, "fortress_gate"))),
+    StructureSpec("bastion_remnant", "堡垒遗迹", "the_nether", 27, 4, 30084232,
+                  "bastion", "1.16.1", 0,
+                  (("1.17", 27, 4, 30084232, "bastion_gate"),)),
+    StructureSpec("end_city", "末地城", "the_end", 20, 11, 10387313, "large",
+                  "1.9", 1008),
+    StructureSpec("mineshaft", "废弃矿井", "overworld", 1, 0, 0, "mineshaft", "1.8"),
 )
 
 STRUCTURE_BY_ID = {item.id: item for item in STRUCTURES}
 
 STRUCTURE_NOTES = {
-    "buried_treasure": "埋藏的宝藏每个区块都会先选出候选点，但只有海滩/水下地形才会真正生成，必须配合生物群系判断。",
-    "nether_fortress": "下界要塞与堡垒遗迹共用区域网格，实际生成时还会做重叠规避。",
-    "bastion_remnant": "下界要塞与堡垒遗迹共用区域网格，实际生成时还会做重叠规避。",
-    "stronghold": "要塞由独立的环带算法生成，无法用简单的区域随机公式精确定位，请使用地图工具。",
-    "mineshaft": "废弃矿井没有区域网格，按区块概率生成，无法用种子精确列出。",
+    "pillager_outpost": "前哨站只有约 1/5 的候选点会成立，而且 1.16.1 起 10 区块内不能已有村庄。",
+    "buried_treasure": "埋藏的宝藏按区块 1% 概率成立，但只有海滩/水下地形才会真正放下箱子，要配合生物群系判断。",
+    "nether_fortress": "1.18 起要塞只要生物群系允许就会生成，和堡垒遗迹共用同一张区域网格，彼此互相排他。",
+    "bastion_remnant": "堡垒遗迹只有约 3/5 的候选点会成立（原版额外判 1/5），1.18 起与下界要塞共用区域网格。",
+    "end_city": "末地城与原点直线距离不足 1008 格的位置会被原版直接丢弃。",
+    "mineshaft": "废弃矿井按区块 0.4% 概率生成，和区域网格无关，半径越大候选越多。",
+    "stronghold": "要塞由独立的环带算法生成，不能用区域网格推算，请使用地图工具。",
 }
 
 
@@ -365,13 +408,152 @@ def _structure_seed(seed: int, region_x: int, region_z: int, salt: int) -> int:
     )
 
 
+def _platform_version(platform: str) -> tuple[int, ...] | None:
+    """从 Chunkbase 平台 ID 里取出 Minecraft 版本号，例如 java_1_16 → (1, 16)。"""
+    match = re.match(r"^(?:java|bedrock)_(\d+(?:_\d+)*)", str(platform or "").strip().lower())
+    if not match:
+        return None
+    return tuple(int(part) for part in match.group(1).split("_"))
+
+
+def _version_at_most(version: tuple[int, ...], limit: str) -> bool:
+    bound = tuple(int(part) for part in re.findall(r"\d+", limit))
+    width = max(len(version), len(bound))
+    return version + (0,) * (width - len(version)) <= bound + (0,) * (width - len(bound))
+
+
+def _resolve_structure(
+    spec: "StructureSpec", version: tuple[int, ...] | None
+) -> tuple[int, int, int, str]:
+    """按版本挑出区域网格参数；老版本用 legacy 覆盖，从新到旧匹配。"""
+    if version:
+        for cap, spacing, separation, salt, kind in spec.legacy:
+            if _version_at_most(version, cap):
+                return spacing, separation, salt, kind
+    return spec.spacing, spec.separation, spec.salt, spec.kind
+
+
+def _feature_offset(random: JavaRandom, chunk_range: int) -> tuple[int, int]:
+    """getFeatureChunkInRegion：线性分布，依次取 x、z。"""
+    return random.next_int(chunk_range), random.next_int(chunk_range)
+
+
+def _large_offset(random: JavaRandom, chunk_range: int) -> tuple[int, int]:
+    """getLargeStructureChunkInRegion：三角分布，依次取 x1、x2、z1、z2 再各自折半。"""
+    x = random.next_int(chunk_range) + random.next_int(chunk_range)
+    z = random.next_int(chunk_range) + random.next_int(chunk_range)
+    return x >> 1, z >> 1
+
+
+def _attempt_value(seed: int, chunk_x: int, chunk_z: int) -> int:
+    """setAttemptSeed + nextInt(5)：前哨站、老版本要塞用的“再次尝试”随机数。"""
+    mixed = int(seed) ^ ((chunk_x >> 4) ^ ((chunk_z >> 4) << 4))
+    random = JavaRandom(mixed)
+    random.next(31)
+    return random.next_int(5)
+
+
+def _chunk_generate_rnd(seed: int, chunk_x: int, chunk_z: int) -> int:
+    """chunkGenerateRnd：1.18 起堡垒遗迹沿用的区块级随机种子。"""
+    random = JavaRandom(seed)
+    first = random.next_long() & MASK64
+    second = random.next_long() & MASK64
+    mixed = ((first * chunk_x) & MASK64) ^ ((second * chunk_z) & MASK64) ^ (int(seed) & MASK64)
+    return _to_signed64(mixed)
+
+
+def _structure_chunk(
+    seed: int,
+    region_x: int,
+    region_z: int,
+    spec: "StructureSpec",
+    spacing: int,
+    chunk_range: int,
+    salt: int,
+    kind: str,
+) -> tuple[int, int] | None:
+    """单个区域内的候选区块；返回 None 表示这道判定没过。"""
+    random = JavaRandom(_structure_seed(seed, region_x, region_z, salt))
+
+    if kind in {"feature", "outpost", "fortress", "bastion"}:
+        offset_x, offset_z = _feature_offset(random, chunk_range)
+        chunk_x = region_x * spacing + offset_x
+        chunk_z = region_z * spacing + offset_z
+        if kind == "outpost":
+            return (chunk_x, chunk_z) if _attempt_value(seed, chunk_x, chunk_z) == 0 else None
+        if kind == "bastion":
+            gate = JavaRandom(_chunk_generate_rnd(seed, chunk_x, chunk_z)).next_int(5)
+            return (chunk_x, chunk_z) if gate >= 2 else None
+        return chunk_x, chunk_z
+
+    if kind == "large":
+        offset_x, offset_z = _large_offset(random, chunk_range)
+        chunk_x = region_x * spacing + offset_x
+        chunk_z = region_z * spacing + offset_z
+        if spec.min_block_radius:
+            # 原版用的是结构起点的方块坐标，也就是区块左边缘，不是区块中心
+            block_x = chunk_x * 16
+            block_z = chunk_z * 16
+            if block_x * block_x + block_z * block_z < spec.min_block_radius**2:
+                return None
+        return chunk_x, chunk_z
+
+    if kind in {"fortress_gate", "bastion_gate"}:
+        offset_x, offset_z = _feature_offset(random, chunk_range)
+        gate = random.next_int(5)
+        passed = gate < 2 if kind == "fortress_gate" else gate >= 2
+        return (region_x * spacing + offset_x, region_z * spacing + offset_z) if passed else None
+
+    if kind == "treasure":
+        if random.next_float() >= 0.01:
+            return None
+        return region_x * 16 + 9, region_z * 16 + 9
+
+    if kind == "fortress_legacy":
+        attempt = JavaRandom(int(seed) ^ (region_x ^ (region_z << 4)))
+        attempt.next(31)
+        if attempt.next_int(3) != 0:
+            return None
+        return region_x * 16 + attempt.next_int(8) + 4, region_z * 16 + attempt.next_int(8) + 4
+
+    raise ValueError(f"未知的结构推算方式：{kind}")
+
+
+def _mineshaft_chunks(seed: int, radius: int, version: tuple[int, ...] | None) -> list[tuple[int, int]]:
+    """废弃矿井按区块 0.4% 成立，不进区域网格，所以这里 radius 就是区块半径。"""
+    random = JavaRandom(seed)
+    first = random.next_long()
+    second = random.next_long()
+    legacy = bool(version) and version < (1, 13)
+    found: list[tuple[int, int]] = []
+    for chunk_x in range(-radius, radius + 1):
+        base = (chunk_x * first) ^ int(seed)
+        for chunk_z in range(-radius, radius + 1):
+            probe = JavaRandom(base ^ (chunk_z * second))
+            if legacy:
+                probe.next(31)
+            if probe.next_double() >= 0.004:
+                continue
+            if legacy:
+                reach = max(abs(chunk_x), abs(chunk_z))
+                if reach < 80 and probe.next_int(80) >= reach:
+                    continue
+            found.append((chunk_x, chunk_z))
+    return found
+
+
 def structure_candidates(
     seed: int,
     structure_id: str,
     region_radius: int = 6,
     limit: int = 40,
+    version: str = "",
 ) -> list[StructureCandidate]:
     """推算某个结构在若干区域内的候选区块。
+
+    算法逐步对应原版（cubiomes 校验过的）区域随机公式：不同结构的网格参数、
+    三角分布取数顺序、额外的一票否决判定都不一样。``version`` 传 Chunkbase 平台
+     ID，用来切换到老版本的网格参数。
 
     这只是“区域随机数给出的候选点”。结构真正生成时还会检查生物群系、
     地形和重叠，因此结果需要配合地图工具确认。
@@ -380,31 +562,36 @@ def structure_candidates(
     if spec is None:
         raise ValueError(f"未知结构：{structure_id}")
     radius = max(0, min(int(region_radius), 32))
-    spread = spec.spread
-    found: list[StructureCandidate] = []
-    for rx in range(-radius, radius + 1):
-        for rz in range(-radius, radius + 1):
-            random = JavaRandom(_structure_seed(seed, rx, rz, spec.salt))
-            offset_x = random.next_int(spread)
-            offset_z = random.next_int(spread)
-            if spec.triangular:
-                offset_x = (offset_x + random.next_int(spread)) // 2
-                offset_z = (offset_z + random.next_int(spread)) // 2
-            chunk_x = rx * spec.spacing + offset_x
-            chunk_z = rz * spec.spacing + offset_z
-            distance = math.hypot(chunk_center(chunk_x), chunk_center(chunk_z))
-            found.append(
-                StructureCandidate(
-                    structure=spec.id,
-                    name=spec.name,
-                    dimension=spec.dimension,
-                    region_x=rx,
-                    region_z=rz,
-                    chunk_x=chunk_x,
-                    chunk_z=chunk_z,
-                    distance=distance,
+    parsed = _platform_version(version)
+    spacing, separation, salt, kind = _resolve_structure(spec, parsed)
+
+    if kind == "mineshaft":
+        raw = [(chunk_x, chunk_z, chunk_x, chunk_z) for chunk_x, chunk_z in _mineshaft_chunks(seed, radius, parsed)]
+    else:
+        chunk_range = max(1, spacing - separation)
+        raw = []
+        for region_x in range(-radius, radius + 1):
+            for region_z in range(-radius, radius + 1):
+                chunk = _structure_chunk(
+                    seed, region_x, region_z, spec, spacing, chunk_range, salt, kind
                 )
+                if chunk is not None:
+                    raw.append((chunk[0], chunk[1], region_x, region_z))
+
+    found: list[StructureCandidate] = []
+    for chunk_x, chunk_z, region_x, region_z in raw:
+        found.append(
+            StructureCandidate(
+                structure=spec.id,
+                name=spec.name,
+                dimension=spec.dimension,
+                region_x=region_x,
+                region_z=region_z,
+                chunk_x=chunk_x,
+                chunk_z=chunk_z,
+                distance=math.hypot(chunk_center(chunk_x), chunk_center(chunk_z)),
             )
+        )
     found.sort(key=lambda item: (item.distance, item.chunk_x, item.chunk_z))
     return found[: max(1, int(limit))]
 

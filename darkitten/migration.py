@@ -15,7 +15,7 @@ from .modrinth import (
     version_supports,
 )
 from .paths import version_game_dir
-from .versions import ResolvedVersion, resolve_version
+from .versions import ResolvedVersion, base_version, resolve_version
 
 ProgressCallback = Callable[[int, str], None]
 LogCallback = Callable[[str], None]
@@ -124,7 +124,7 @@ def _check_cancel(cancel_event: threading.Event | None) -> None:
 
 
 def _mc_version(resolved: ResolvedVersion) -> str:
-    return str(resolved.chain[0] if resolved.chain else resolved.id)
+    return base_version(resolved)
 
 
 def _iter_files(root: Path) -> list[Path]:

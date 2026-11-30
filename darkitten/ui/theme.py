@@ -71,6 +71,8 @@ DARK = {
 _current = "light"
 _current_colors = LIGHT
 _current_palette = "sakura"
+_current_accent = ""
+_current_surface = 100
 
 
 # 个性化配色：在 LIGHT / DARK 底色上替换强调色与主视觉色，
@@ -196,31 +198,101 @@ def palette_name(palette: str) -> str:
     return str(entry["name"])
 
 
-def _with_palette(base: dict[str, str], theme: str, palette: str) -> dict[str, str]:
+def is_hex_color(value: str) -> bool:
+    text = str(value or "").strip()
+    if len(text) not in (4, 7) or not text.startswith("#"):
+        return False
+    return all(ch in "0123456789abcdefABCDEF" for ch in text[1:])
+
+
+def _to_rgb(value: str) -> tuple[int, int, int]:
+    text = str(value or "").strip().lstrip("#")
+    if len(text) == 3:
+        text = "".join(ch * 2 for ch in text)
+    if len(text) != 6:
+        return (0, 0, 0)
+    try:
+        return (int(text[0:2], 16), int(text[2:4], 16), int(text[4:6], 16))
+    except ValueError:
+        return (0, 0, 0)
+
+
+def _to_hex(rgb: tuple[int, int, int]) -> str:
+    return "#{:02X}{:02X}{:02X}".format(*(max(0, min(255, int(v))) for v in rgb))
+
+
+def _mix(base: str, other: str, weight: float) -> str:
+    """把 other 按 weight 混进 base；weight=0 只有 base，1 只有 other。"""
+    weight = max(0.0, min(1.0, float(weight)))
+    a = _to_rgb(base)
+    b = _to_rgb(other)
+    return _to_hex(
+        tuple(a[i] + (b[i] - a[i]) * weight for i in range(3))  # type: ignore[arg-type]
+    )
+
+
+def derive_accent(accent: str, theme: str, base: dict[str, str]) -> dict[str, str]:
+    """从一个强调色派生整套强调相关色，保证 hover / soft / hero 都不跑偏。"""
+    if not is_hex_color(accent):
+        return {}
+    dark = str(theme or "").lower() == "dark"
+    card = base.get("card", "#000000")
+    black = "#000000"
+    return {
+        "accent": _to_hex(_to_rgb(accent)),
+        "accent_hover": _mix(accent, "#FFFFFF" if dark else black, 0.16),
+        "accent_soft": _mix(accent, card, 0.86 if dark else 0.90),
+        "accent_border": _mix(accent, card, 0.62 if dark else 0.74),
+        "hero_a": _mix(accent, black, 0.82),
+        "hero_b": _mix(accent, black, 0.60),
+        "hero_c": _mix(accent, black, 0.76),
+    }
+
+
+def _with_palette(
+    base: dict[str, str], theme: str, palette: str, accent: str = ""
+) -> dict[str, str]:
     entry = PALETTES.get(str(palette or ""))
-    if not entry:
-        return dict(base)
-    overrides = entry.get(theme) or {}
     merged = dict(base)
-    merged.update(overrides)  # type: ignore[arg-type]
+    if entry:
+        overrides = entry.get(theme) or {}
+        merged.update(overrides)  # type: ignore[arg-type]
+    # 自定义强调色优先级最高：用户手动挑的颜色要盖过内置方案。
+    merged.update(derive_accent(accent, theme, merged))
     return merged
 
 
-def colors(theme: str | None = None, palette: str | None = None) -> dict[str, str]:
-    if theme is None and palette is None:
+def colors(
+    theme: str | None = None,
+    palette: str | None = None,
+    accent: str | None = None,
+) -> dict[str, str]:
+    if theme is None and palette is None and accent is None:
         return _current_colors
     name = _current if theme is None else ("dark" if theme == "dark" else "light")
     base = DARK if name == "dark" else LIGHT
-    return _with_palette(base, name, palette or _current_palette)
+    return _with_palette(
+        base,
+        name,
+        palette or _current_palette,
+        _current_accent if accent is None else accent,
+    )
 
 
-def set_current(theme: str, palette: str | None = None) -> None:
-    global _current, _current_colors, _current_palette
+def set_current(
+    theme: str, palette: str | None = None, accent: str | None = None
+) -> None:
+    global _current, _current_colors, _current_palette, _current_accent
     _current = "dark" if theme == "dark" else "light"
     if palette is not None:
         _current_palette = palette if palette in PALETTES else "sakura"
+    if accent is not None:
+        _current_accent = accent if is_hex_color(accent) else ""
     _current_colors = _with_palette(
-        DARK if _current == "dark" else LIGHT, _current, _current_palette
+        DARK if _current == "dark" else LIGHT,
+        _current,
+        _current_palette,
+        _current_accent,
     )
 
 
@@ -228,9 +300,41 @@ def current_palette() -> str:
     return _current_palette
 
 
-def stylesheet(theme: str, palette: str | None = None) -> str:
-    c = colors(theme, palette)
-    set_current(theme, palette)
+def current_accent() -> str:
+    return _current_accent
+
+
+def _surface(value: str, opacity: int) -> str:
+    """把不透明的面板色换成带透明度的 rgba，让背景图透出来。"""
+    weight = max(40, min(100, int(opacity)))
+    if weight >= 100 or not str(value or "").startswith("#"):
+        return value
+    r, g, b = _to_rgb(value)
+    return f"rgba({r},{g},{b},{int(255 * weight / 100)})"
+
+
+def stylesheet(
+    theme: str, palette: str | None = None, accent: str = "", surface: int = 100
+) -> str:
+    c = colors(theme, palette, accent)
+    set_current(theme, palette, accent)
+    # 面板类颜色按不透明度转成 rgba；#Root 底色保持不透明，
+    # 否则背景图会和整个窗口一起变透明。
+    if int(surface) < 100:
+        c = dict(c)
+        for key in (
+            "card",
+            "card2",
+            "input",
+            "hover",
+            "toast",
+            "log_bg",
+            "hero_a",
+            "hero_b",
+            "hero_c",
+        ):
+            if key in c:
+                c[key] = _surface(c[key], surface)
     return f"""
 * {{
     font-family: "Microsoft YaHei UI", "Segoe UI", "PingFang SC", sans-serif;
@@ -519,7 +623,13 @@ QScrollArea {{
     border: none;
     background: transparent;
 }}
+QScrollArea > QWidget#qt_scrollarea_viewport {{
+    background: transparent;
+}}
 QScrollArea > QWidget > QWidget {{
+    background: transparent;
+}}
+QStackedWidget#Pages, QStackedWidget#Pages > QWidget {{
     background: transparent;
 }}
 QScrollBar:vertical {{

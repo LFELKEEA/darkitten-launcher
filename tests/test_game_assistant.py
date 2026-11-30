@@ -168,7 +168,67 @@ class StructureTests(unittest.TestCase):
             item for item in candidates
             if item.region_x == 0 and item.region_z == 0
         ]
-        self.assertEqual((origin[0].chunk_x, origin[0].chunk_z), (11, 19))
+        self.assertEqual((origin[0].chunk_x, origin[0].chunk_z), (9, 21))
+
+    def test_large_spread_draws_x_twice_before_z(self):
+        """三角分布的顺序是 x1、x2、z1、z2，写成 x、z、x、z 会整体错位。"""
+        candidates = ga.structure_candidates(0, "ocean_monument", region_radius=1, limit=100)
+        origin = [
+            item for item in candidates
+            if item.region_x == 0 and item.region_z == 0
+        ]
+        self.assertEqual((origin[0].chunk_x, origin[0].chunk_z), (21, 18))
+
+    def test_end_city_rejects_inner_ring(self):
+        candidates = ga.structure_candidates(-987654321, "end_city", region_radius=4, limit=1000)
+        self.assertNotIn(
+            (45, 44), {(item.chunk_x, item.chunk_z) for item in candidates}
+        )
+
+    def test_ancient_city_is_linear_not_triangular(self):
+        candidates = ga.structure_candidates(0, "ancient_city", region_radius=1, limit=100)
+        origin = [
+            item for item in candidates
+            if item.region_x == 0 and item.region_z == 0
+        ]
+        self.assertEqual((origin[0].chunk_x, origin[0].chunk_z), (9, 7))
+
+    def test_legacy_village_grid_before_118(self):
+        old = ga.structure_candidates(0, "village", region_radius=1, limit=100, version="java_1_17")
+        new = ga.structure_candidates(0, "village", region_radius=1, limit=100, version="java_1_21_9")
+        self.assertNotEqual(
+            {(item.chunk_x, item.chunk_z) for item in old},
+            {(item.chunk_x, item.chunk_z) for item in new},
+        )
+
+    def test_pre_113_temples_share_one_grid(self):
+        """1.13 之前沙漠神殿、丛林神庙、女巫小屋、雪屋共用 salt 14357617。"""
+        for structure_id in ("desert_pyramid", "jungle_temple", "swamp_hut", "igloo"):
+            old = ga.structure_candidates(0, structure_id, region_radius=1, limit=100,
+                                          version="java_1_12")
+            reference = ga.structure_candidates(0, "desert_pyramid", region_radius=1, limit=100,
+                                                version="java_1_12")
+            self.assertEqual(
+                {(item.chunk_x, item.chunk_z) for item in old},
+                {(item.chunk_x, item.chunk_z) for item in reference},
+                structure_id,
+            )
+
+    def test_fortress_before_116_1_uses_attempt_seed(self):
+        candidates = ga.structure_candidates(0, "nether_fortress", region_radius=4, limit=1000,
+                                             version="java_1_15")
+        self.assertTrue(candidates)
+        self.assertTrue(all(0 <= item.chunk_x % 16 <= 11 for item in candidates))
+
+    def test_mineshaft_legacy_draws_extra_next(self):
+        old = ga.structure_candidates(0, "mineshaft", region_radius=12, limit=1000,
+                                      version="java_1_12")
+        new = ga.structure_candidates(0, "mineshaft", region_radius=12, limit=1000,
+                                      version="java_1_21_9")
+        self.assertNotEqual(
+            {(item.chunk_x, item.chunk_z) for item in old},
+            {(item.chunk_x, item.chunk_z) for item in new},
+        )
 
     def test_unknown_structure_rejected(self):
         with self.assertRaises(ValueError):

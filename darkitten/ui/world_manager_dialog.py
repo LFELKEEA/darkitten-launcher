@@ -3,13 +3,14 @@ from __future__ import annotations
 import base64
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QPixmap
+from PySide6.QtCore import QEvent, Qt, Signal
+from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
+    QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -33,6 +34,28 @@ MODERN_NOTE = (
     "修改会直接写入 level.dat，不启动游戏即可生效；"
     "如果游戏正在运行，请先退出，否则退出游戏时可能覆盖这里的修改。"
 )
+
+
+WORLD_ICON_SIZE = 64
+
+
+def _fit_world_icon(image: QImage) -> QImage:
+    """居中裁剪成正方形并缩放到 64×64，和游戏自己生成的存档图标一致。"""
+    if image.isNull():
+        return image
+    side = min(image.width(), image.height())
+    cropped = image.copy(
+        max(0, (image.width() - side) // 2),
+        max(0, (image.height() - side) // 2),
+        side,
+        side,
+    )
+    return cropped.scaled(
+        WORLD_ICON_SIZE,
+        WORLD_ICON_SIZE,
+        Qt.IgnoreAspectRatio,
+        Qt.SmoothTransformation,
+    )
 
 
 def _pixmap_from_icon(path: Path | None, size: int = 44) -> QPixmap:
@@ -69,6 +92,7 @@ class WorldRow(QFrame):
     delete_requested = Signal(str)
     folder_requested = Signal(str)
     seed_copy_requested = Signal(str)
+    icon_requested = Signal(str)
 
     def __init__(self, info: worlds.WorldInfo, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -82,11 +106,14 @@ class WorldRow(QFrame):
         layout.setContentsMargins(12, 9, 12, 9)
         layout.setSpacing(11)
 
-        mark = QLabel()
-        mark.setFixedSize(46, 46)
-        mark.setAlignment(Qt.AlignCenter)
-        mark.setPixmap(_pixmap_from_icon(info.icon_path))
-        layout.addWidget(mark)
+        self.icon_label = QLabel()
+        self.icon_label.setFixedSize(46, 46)
+        self.icon_label.setAlignment(Qt.AlignCenter)
+        self.icon_label.setCursor(Qt.PointingHandCursor)
+        self.icon_label.setPixmap(_pixmap_from_icon(info.icon_path))
+        self.icon_label.setToolTip("点这里更换存档图标")
+        self.icon_label.installEventFilter(self)
+        layout.addWidget(self.icon_label)
 
         texts = QVBoxLayout()
         texts.setSpacing(3)
@@ -145,6 +172,13 @@ class WorldRow(QFrame):
         if event.button() == Qt.LeftButton:
             self.edit_requested.emit(str(self.info.folder))
         super().mouseDoubleClickEvent(event)
+
+    def eventFilter(self, obj, event) -> bool:
+        if obj is self.icon_label and event.type() == QEvent.MouseButtonRelease:
+            if event.button() == Qt.LeftButton:
+                self.icon_requested.emit(str(self.info.folder))
+                return True
+        return super().eventFilter(obj, event)
 
 
 class ServerRow(QFrame):
@@ -373,6 +407,7 @@ class WorldManagerDialog(StyledDialog):
             row.seed_copy_requested.connect(
                 lambda seed: self._copy(seed, "种子已复制")
             )
+            row.icon_requested.connect(self._change_world_icon)
             self.list_layout.insertWidget(self.list_layout.count() - 1, row)
 
     def _reload_servers(self) -> None:
@@ -457,6 +492,35 @@ class WorldManagerDialog(StyledDialog):
         if dialog.exec() == QDialog.Accepted:
             self._toast("存档设置已保存", "success")
             self._reload()
+
+    def _change_world_icon(self, folder: str) -> None:
+        path = Path(folder)
+        if not path.is_dir():
+            self._toast("存档目录不存在，先刷新一下列表", "error")
+            return
+        pictures = Path.home() / "Pictures"
+        start = pictures if pictures.is_dir() else Path.home()
+        source, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择存档图标",
+            str(start),
+            "图片文件 (*.png *.jpg *.jpeg *.bmp *.gif *.webp)",
+        )
+        if not source:
+            return
+        image = QImage(source)
+        if image.isNull():
+            self._toast("这个文件无法作为图片读取", "error")
+            return
+        icon = _fit_world_icon(image)
+        if not icon.save(str(path / "icon.png"), "PNG"):
+            self._toast("图标写入失败，请检查存档文件夹权限", "error")
+            return
+        self._reload()
+        if getattr(self.main, "game_running", False):
+            self._toast("存档图标已更新；游戏正在运行，退出时可能被覆盖", "warning")
+        else:
+            self._toast("存档图标已更新", "success")
 
     def _delete_world(self, folder: str) -> None:
         path = Path(folder)

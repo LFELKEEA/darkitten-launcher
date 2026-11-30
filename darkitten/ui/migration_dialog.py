@@ -22,7 +22,7 @@ from ..migration import (
     MigrationError,
     collect_migration_plan,
 )
-from ..versions import resolve_version
+from ..versions import base_version, resolve_version
 from ..workers import LoaderVersionsWorker, MigrationWorker
 from .dialogs import StyledDialog
 from .widgets import Card, SegmentedControl
@@ -350,7 +350,7 @@ class MigrationDialog(StyledDialog):
             return ""
         try:
             resolved = resolve_version(self.main.config.game_path, source_id)
-            return str(resolved.chain[0] if resolved.chain else resolved.id)
+            return base_version(resolved)
         except Exception:
             return source_id
 

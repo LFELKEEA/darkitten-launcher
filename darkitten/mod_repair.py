@@ -35,14 +35,45 @@ class RepairAction:
 
 
 @dataclass
+class RepairBlocked:
+    """无法靠移出文件解决的问题。能用 Modrinth 补的会带上 modid 与版本要求。"""
+
+    message: str
+    modid: str = ""
+    version_range: str = ""
+    owner: str = ""
+    updatable: bool = False
+    installable: bool = False
+
+
+@dataclass
 class RepairPlan:
     mods_dir: Path
     actions: list[RepairAction] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
+    blocked: list[RepairBlocked] = field(default_factory=list)
+    updatable: list[str] = field(default_factory=list)
 
     @property
     def files(self) -> list[str]:
         return [item.path.name for item in self.actions]
+
+    @property
+    def installable(self) -> list[RepairBlocked]:
+        return [item for item in self.blocked if item.installable]
+
+    @property
+    def manual(self) -> list[RepairBlocked]:
+        return [
+            item
+            for item in self.blocked
+            if not item.installable and not item.updatable
+        ]
+
+    @property
+    def auto_count(self) -> int:
+        """一键解决实际能处理的项数：移出文件 + 补装前置 + 更新前置。"""
+        return len(self.actions) + len(self.installable) + len(self.updatable)
 
 
 @dataclass
@@ -366,9 +397,19 @@ def build_repair_plan(
                 continue
             entry = provided.get(dep.modid.lower())
             if entry is None:
-                plan.skipped.append(
+                message = (
                     f"{desc.name} 缺少前置「{dep.modid}」，需要下载安装，"
                     "不能通过移出文件解决。"
+                )
+                plan.skipped.append(message)
+                plan.blocked.append(
+                    RepairBlocked(
+                        message=message,
+                        modid=dep.modid,
+                        version_range=dep.version_range,
+                        owner=desc.path.name,
+                        installable=True,
+                    )
                 )
                 continue
             provider, provider_version = entry
@@ -377,10 +418,22 @@ def build_repair_plan(
                 and provider_version
                 and not version_in_range(provider_version, dep.version_range)
             ):
-                plan.skipped.append(
+                message = (
                     f"{desc.name} 要求 {dep.modid} {dep.version_range}，"
                     f"当前是 {provider_version}；请更新前置而不是移出文件。"
                 )
+                plan.skipped.append(message)
+                plan.blocked.append(
+                    RepairBlocked(
+                        message=message,
+                        modid=dep.modid,
+                        version_range=dep.version_range,
+                        owner=provider.path.name,
+                        updatable=True,
+                    )
+                )
+                if provider.path.name not in plan.updatable:
+                    plan.updatable.append(provider.path.name)
 
     plan.actions = list(actions.values())
     plan.actions.sort(key=lambda item: item.path.name.lower())
@@ -450,6 +503,185 @@ def apply_repair(mods_dir: Path, actions: list[RepairAction]) -> RepairBackup:
         except OSError:
             pass
         raise
+
+
+@dataclass
+class DependencyFix:
+    modid: str
+    version_label: str = ""
+    path: Path | None = None
+    message: str = ""
+
+
+def resolve_dependencies(
+    mods_dir: Path,
+    plan: RepairPlan,
+    game_version: str = "",
+    loader: str = "",
+    *,
+    progress_cb=None,
+    cancel_event=None,
+) -> tuple[list[DependencyFix], list[str]]:
+    """按检查结果补齐缺失的前置、升级版本不符的前置。
+
+    只在能明确找到与当前游戏版本和加载器都匹配的文件时才下载；找不准就
+    原样保留提示，交给用户手动处理，绝不猜一个文件塞进 mods。
+    """
+    from .mod_updates import check_mod_update, apply_mod_update
+    from . import modrinth
+
+    mods_dir = Path(mods_dir)
+    progress = progress_cb or (lambda percent, message: None)
+    done: list[DependencyFix] = []
+    errors: list[str] = []
+    if cancel_event is not None and cancel_event.is_set():
+        return done, ["已取消"]
+
+    missing: dict[str, RepairBlocked] = {}
+    for item in plan.installable:
+        missing.setdefault(item.modid.lower(), item)
+    upgradable = set(plan.updatable)
+
+    # 1) 更新版本不符的前置：复用已有的更新检查，它本身就会校验加载器与版本。
+    if upgradable:
+        from .mods import list_mods
+
+        targets = [
+            mod
+            for mod in list_mods(mods_dir)
+            if mod.filename in upgradable or mod.name in upgradable
+        ]
+        total = len(targets)
+        for index, mod in enumerate(targets):
+            if cancel_event is not None and cancel_event.is_set():
+                errors.append("已取消")
+                break
+            progress(
+                int(index * 50 / max(1, total)),
+                f"检查 {mod.name} 的新版本",
+            )
+            try:
+                update = check_mod_update(mod, game_version, loader)
+            except Exception as exc:
+                errors.append(f"{mod.name}：{exc}")
+                continue
+            if update is None:
+                errors.append(
+                    f"{mod.name} 没有找到适配 {game_version} 的更新，请手动更换"
+                )
+                continue
+            try:
+                path = apply_mod_update(update, mods_dir)
+            except Exception as exc:
+                errors.append(f"{mod.name} 更新失败：{exc}")
+                continue
+            done.append(
+                DependencyFix(
+                    modid=update.mod.name,
+                    version_label=update.version_label,
+                    path=path,
+                    message=f"{update.mod.name} 已更新到 {update.version_label}",
+                )
+            )
+
+    # 2) 补装缺失的前置。
+    installed_ids = {item.lower() for item in _installed_modids(mods_dir)}
+    for index, (key, item) in enumerate(missing.items()):
+        if cancel_event is not None and cancel_event.is_set():
+            errors.append("已取消")
+            break
+        if key in installed_ids:
+            continue
+        progress(
+            50 + int(index * 50 / max(1, len(missing))),
+            f"查找前置 {item.modid}",
+        )
+        try:
+            version = _best_dependency_version(item.modid, game_version, loader)
+        except Exception as exc:
+            errors.append(f"{item.modid}：{exc}")
+            continue
+        if version is None:
+            errors.append(
+                f"没有找到适配 {game_version or '当前版本'} 的「{item.modid}」，"
+                "请在 Mod 搜索页手动安装"
+            )
+            continue
+        try:
+            path = modrinth.download_mod_file(version, mods_dir)
+        except Exception as exc:
+            errors.append(f"{item.modid} 下载失败：{exc}")
+            continue
+        done.append(
+            DependencyFix(
+                modid=item.modid,
+                version_label=str(
+                    version.get("version_number") or version.get("id") or ""
+                ),
+                path=path,
+                message=f"已安装前置「{item.modid}」",
+            )
+        )
+    progress(100, "前置处理完成")
+    return done, errors
+
+
+def _installed_modids(mods_dir: Path) -> list[str]:
+    from .mod_conflicts import scan_mod_issues
+
+    try:
+        _issues, descriptors = scan_mod_issues(mods_dir)
+    except Exception:
+        return []
+    result: list[str] = []
+    for desc in descriptors:
+        result.extend(desc.modids)
+        result.extend(desc.nested_provides)
+    return result
+
+
+def _best_dependency_version(
+    modid: str, game_version: str, loader: str
+) -> dict | None:
+    """先按 modId 反查 Modrinth 项目，再挑一个同时满足版本与加载器的文件。"""
+    from . import modrinth
+
+    key = str(loader or "").lower()
+    if key in ("paper", "spigot"):
+        return None
+    try:
+        data = modrinth.search_mods(
+            modid, loader=loader, game_version=game_version, limit=5
+        )
+    except Exception:
+        return None
+    hits = data.get("hits") if isinstance(data, dict) else None
+    if not isinstance(hits, list):
+        return None
+    exact = None
+    for hit in hits:
+        if not isinstance(hit, dict):
+            continue
+        slug = str(hit.get("slug") or "").lower()
+        title = str(hit.get("title") or "").lower()
+        if slug == modid.lower() or title == modid.lower():
+            exact = hit
+            break
+    if exact is None:
+        return None
+    project_id = str(exact.get("project_id") or exact.get("slug") or "")
+    if not project_id:
+        return None
+    try:
+        versions = modrinth.fetch_mod_versions(
+            project_id, loader, game_version
+        )
+    except Exception:
+        return None
+    for version in versions:
+        if modrinth.version_supports(version, loader, game_version):
+            return version
+    return versions[0] if versions else None
 
 
 def restore_repair(

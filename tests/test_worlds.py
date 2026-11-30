@@ -259,5 +259,42 @@ class ChunkbaseRegistryTests(unittest.TestCase):
             registry.parse_platform_options("<html></html>")
 
 
+class WorldIconTests(unittest.TestCase):
+    def test_wide_image_is_center_cropped_to_square(self) -> None:
+        import os
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtGui import QColor, QImage
+
+        from darkitten.ui.world_manager_dialog import WORLD_ICON_SIZE, _fit_world_icon
+
+        image = QImage(120, 60, QImage.Format_ARGB32)
+        image.fill(QColor("#FF0000"))
+        strip = image.copy(0, 0, 20, 60)
+        strip.fill(QColor("#00FF00"))
+        from PySide6.QtGui import QPainter
+
+        painter = QPainter(image)
+        painter.drawImage(0, 0, strip)
+        painter.end()
+
+        result = _fit_world_icon(image)
+        self.assertEqual(result.width(), WORLD_ICON_SIZE)
+        self.assertEqual(result.height(), WORLD_ICON_SIZE)
+        # 左右各裁掉 30px，最左边的绿色不应该保留下来。
+        self.assertEqual(QColor(result.pixel(0, 32)).name(), "#ff0000")
+
+    def test_null_image_is_returned_untouched(self) -> None:
+        import os
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtGui import QImage
+
+        from darkitten.ui.world_manager_dialog import _fit_world_icon
+
+        image = QImage()
+        self.assertTrue(_fit_world_icon(image).isNull())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

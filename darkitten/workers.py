@@ -1639,10 +1639,10 @@ class MigrationWorker(QObject):
                 self.finished.emit(False, str(exc), target_id)
 
     def _source_mc(self) -> str:
-        from .versions import resolve_version
+        from .versions import base_version, resolve_version
 
         resolved = resolve_version(self.game_dir, self.source_id)
-        return str(resolved.chain[0] if resolved.chain else resolved.id)
+        return base_version(resolved)
 
 
 class ModSearchWorker(QObject):

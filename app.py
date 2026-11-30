@@ -76,8 +76,19 @@ def main() -> int:
             return 0
 
     config = Config.load()
-    theme.set_current(config.theme, config.theme_palette)
-    app.setStyleSheet(theme.stylesheet(config.theme, config.theme_palette))
+    theme.set_current(
+        config.theme,
+        config.theme_palette,
+        str(getattr(config, "theme_accent", "") or ""),
+    )
+    app.setStyleSheet(
+        theme.stylesheet(
+            config.theme,
+            config.theme_palette,
+            str(getattr(config, "theme_accent", "") or ""),
+            int(getattr(config, "surface_opacity", 100) or 100),
+        )
+    )
 
     shot = _arg_value("--screenshot")
     use_splash = not shot and "--no-splash" not in sys.argv

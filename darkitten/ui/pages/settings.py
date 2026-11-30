@@ -4,9 +4,10 @@ import ctypes
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, QUrl
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QColor, QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
+    QColorDialog,
     QComboBox,
     QFileDialog,
     QHBoxLayout,
@@ -658,6 +659,61 @@ class SettingsPage(QWidget):
         )
         layout.addWidget(hline())
 
+        accent_box = QWidget()
+        accent_layout = QHBoxLayout(accent_box)
+        accent_layout.setContentsMargins(0, 0, 0, 0)
+        accent_layout.setSpacing(6)
+        self.accent_btn = QPushButton(self._accent_text())
+        self.accent_btn.setObjectName("Secondary")
+        self.accent_btn.setCursor(Qt.PointingHandCursor)
+        self.accent_btn.setMinimumWidth(132)
+        self.accent_btn.clicked.connect(self._pick_accent)
+        self.accent_swatch = QLabel()
+        self.accent_swatch.setFixedSize(18, 18)
+        self._paint_accent_swatch(str(getattr(self.main.config, "theme_accent", "") or ""))
+        self.accent_reset_btn = QPushButton("跟随配色")
+        self.accent_reset_btn.setObjectName("Ghost")
+        self.accent_reset_btn.setCursor(Qt.PointingHandCursor)
+        self.accent_reset_btn.clicked.connect(self._reset_accent)
+        accent_layout.addWidget(self.accent_swatch)
+        accent_layout.addWidget(self.accent_btn)
+        accent_layout.addWidget(self.accent_reset_btn)
+        layout.addWidget(
+            self._row(
+                "自定义强调色",
+                "挑一个颜色，按钮、进度条、选中态和主视觉渐变会一起跟着变；"
+                "留空则使用上方的内置配色。",
+                accent_box,
+            )
+        )
+        layout.addWidget(hline())
+
+        surface_box = QWidget()
+        surface_layout = QHBoxLayout(surface_box)
+        surface_layout.setContentsMargins(0, 0, 0, 0)
+        surface_layout.setSpacing(8)
+        self.surface_slider = QSlider(Qt.Horizontal)
+        self.surface_slider.setRange(40, 100)
+        self.surface_slider.setValue(
+            int(getattr(self.main.config, "surface_opacity", 100) or 100)
+        )
+        self.surface_slider.setFixedWidth(130)
+        self.surface_slider.valueChanged.connect(self._save_surface_opacity)
+        self.surface_label = QLabel(f"{self.surface_slider.value()}%")
+        self.surface_label.setObjectName("Tiny")
+        self.surface_label.setMinimumWidth(38)
+        surface_layout.addWidget(self.surface_slider)
+        surface_layout.addWidget(self.surface_label)
+        layout.addWidget(
+            self._row(
+                "面板不透明度",
+                "调低后卡片和输入框会透出背景图，窗口底色保持不透明。"
+                "没有设置背景图时几乎看不出差别。",
+                surface_box,
+            )
+        )
+        layout.addWidget(hline())
+
         wallpaper_box = QWidget()
         wallpaper_layout = QHBoxLayout(wallpaper_box)
         wallpaper_layout.setContentsMargins(0, 0, 0, 0)
@@ -696,8 +752,74 @@ class SettingsPage(QWidget):
         layout.addWidget(
             self._row(
                 "自定义背景",
-                "上传自己的图片当启动器背景（PNG / JPG / WebP）；右侧滑块控制原图可见度。",
+                "上传自己的图片当启动器背景（PNG / JPG / WebP）；"
+                "滑块控制原图可见度，显示方式决定要不要裁切。",
                 wallpaper_box,
+            )
+        )
+        layout.addWidget(hline())
+
+        bg_tune_box = QWidget()
+        bg_tune_layout = QHBoxLayout(bg_tune_box)
+        bg_tune_layout.setContentsMargins(0, 0, 0, 0)
+        bg_tune_layout.setSpacing(8)
+        self.bg_zoom_slider = self._tune_slider(
+            "background_zoom", 50, 200, 100, self._save_bg_zoom, "%"
+        )
+        self.bg_x_slider = self._tune_slider(
+            "background_x", 0, 100, 50, self._save_bg_x, None
+        )
+        self.bg_y_slider = self._tune_slider(
+            "background_y", 0, 100, 50, self._save_bg_y, None
+        )
+        reset_btn = QPushButton("复位")
+        reset_btn.setObjectName("Ghost")
+        reset_btn.setCursor(Qt.PointingHandCursor)
+        reset_btn.clicked.connect(self._reset_bg_tune)
+        bg_tune_layout.addWidget(QLabel("缩放"))
+        bg_tune_layout.addWidget(self.bg_zoom_slider)
+        bg_tune_layout.addWidget(QLabel("左右"))
+        bg_tune_layout.addWidget(self.bg_x_slider)
+        bg_tune_layout.addWidget(QLabel("上下"))
+        bg_tune_layout.addWidget(self.bg_y_slider)
+        bg_tune_layout.addWidget(reset_btn)
+        layout.addWidget(
+            self._row(
+                "背景调整",
+                "缩放控制原图放多大（50%–200%）；左右、上下用来挪动取景位置，"
+                "50 是居中。",
+                bg_tune_box,
+            )
+        )
+        layout.addWidget(hline())
+
+        texture_box = QWidget()
+        texture_layout = QHBoxLayout(texture_box)
+        texture_layout.setContentsMargins(0, 0, 0, 0)
+        texture_layout.setSpacing(6)
+        self.texture_combo = QComboBox()
+        for key, label in wallpaper.TEXTURES.items():
+            self.texture_combo.addItem(label, key)
+        texture_index = self.texture_combo.findData(
+            getattr(self.main.config, "background_texture", "none")
+        )
+        self.texture_combo.setCurrentIndex(max(0, texture_index))
+        self.texture_combo.currentIndexChanged.connect(self._save_texture)
+        self.texture_opacity = QSlider(Qt.Horizontal)
+        self.texture_opacity.setRange(0, 60)
+        self.texture_opacity.setValue(
+            int(getattr(self.main.config, "background_texture_opacity", 12) or 0)
+        )
+        self.texture_opacity.setFixedWidth(110)
+        self.texture_opacity.valueChanged.connect(self._save_texture_opacity)
+        texture_layout.addWidget(self.texture_combo)
+        texture_layout.addWidget(self.texture_opacity)
+        layout.addWidget(
+            self._row(
+                "背景纹路",
+                "在原图上再叠一层纹理，让大面积纯色背景不那么单调；"
+                "右侧滑块控制纹路浓度。",
+                texture_box,
             )
         )
         layout.addWidget(hline())
@@ -1654,15 +1776,19 @@ class SettingsPage(QWidget):
         self._sync_palette_swatches()
 
     def _sync_palette_swatches(self) -> None:
+        accent = str(getattr(self.main.config, "theme_accent", "") or "")
         for palette_id, button in getattr(self, "palette_group", []):
             swatch = theme.colors(
-                self.main.config.theme, palette_id
+                self.main.config.theme, palette_id, accent
             )["accent"]
             button.setStyleSheet(
                 f"QPushButton {{ border: 1px solid {swatch}; }}"
                 f"QPushButton:checked {{ background: {swatch}; color: #FFFFFF; }}"
             )
             button.setChecked(palette_id == self.main.config.theme_palette)
+        if hasattr(self, "accent_btn"):
+            self.accent_btn.setText(self._accent_text())
+            self._paint_accent_swatch(accent)
 
     def _save_palette(self, palette_id: str) -> None:
         if palette_id == self.main.config.theme_palette:
@@ -1673,6 +1799,126 @@ class SettingsPage(QWidget):
         self.main.apply_theme(self.main.config.theme, palette_id)
         self._sync_palette_swatches()
         self.main.toast(f"已切换到「{theme.palette_name(palette_id)}」配色", "success")
+
+    def _tune_slider(
+        self,
+        field: str,
+        low: int,
+        high: int,
+        default: int,
+        slot,
+        suffix: str | None = None,
+    ) -> QSlider:
+        slider = QSlider(Qt.Horizontal)
+        slider.setRange(low, high)
+        slider.setValue(int(getattr(self.main.config, field, default) or default))
+        slider.setFixedWidth(96)
+        slider.setToolTip(f"{slider.value()}{suffix or ''}")
+        slider.valueChanged.connect(
+            lambda value, f=field, s=suffix, w=slider: self._save_bg_tuning(
+                f, value, s, w
+            )
+        )
+        return slider
+
+    def _save_bg_tuning(
+        self, field: str, value: int, suffix: str | None, slider: QSlider
+    ) -> None:
+        slider.setToolTip(f"{int(value)}{suffix or ''}")
+        if int(getattr(self.main.config, field, value)) == int(value):
+            return
+        setattr(self.main.config, field, int(value))
+        self.main.config.save()
+        self.main.apply_background()
+
+    def _save_bg_zoom(self, value: int) -> None:
+        self._save_bg_tuning("background_zoom", value, "%", self.bg_zoom_slider)
+
+    def _save_bg_x(self, value: int) -> None:
+        self._save_bg_tuning("background_x", value, None, self.bg_x_slider)
+
+    def _save_bg_y(self, value: int) -> None:
+        self._save_bg_tuning("background_y", value, None, self.bg_y_slider)
+
+    def _reset_bg_tune(self) -> None:
+        defaults = {
+            "background_zoom": (100, self.bg_zoom_slider),
+            "background_x": (50, self.bg_x_slider),
+            "background_y": (50, self.bg_y_slider),
+        }
+        for field, (value, slider) in defaults.items():
+            slider.blockSignals(True)
+            slider.setValue(int(value))
+            slider.blockSignals(False)
+            setattr(self.main.config, field, int(value))
+        self.main.config.save()
+        self.main.apply_background()
+        self.main.toast("背景位置已复位", "info")
+
+    def _save_texture(self, _index: int = -1) -> None:
+        name = str(self.texture_combo.currentData() or "none")
+        if name == getattr(self.main.config, "background_texture", "none"):
+            return
+        self.main.config.background_texture = name
+        self.main.config.save()
+        self.main.apply_background()
+
+    def _save_texture_opacity(self, value: int) -> None:
+        if int(getattr(self.main.config, "background_texture_opacity", 12)) == int(
+            value
+        ):
+            return
+        self.main.config.background_texture_opacity = int(value)
+        self.main.config.save()
+        self.main.apply_background()
+
+    def _accent_text(self) -> str:
+        accent = str(getattr(self.main.config, "theme_accent", "") or "").strip()
+        return f"强调色 {accent.upper()}" if accent else "选择颜色"
+
+    def _paint_accent_swatch(self, accent: str) -> None:
+        if not hasattr(self, "accent_swatch"):
+            return
+        color = accent if theme.is_hex_color(accent) else colors()["accent"]
+        self.accent_swatch.setStyleSheet(
+            f"background: {color}; border-radius: 9px;"
+            f" border: 1px solid {colors()['border_strong']};"
+        )
+        self.accent_swatch.setVisible(bool(accent))
+
+    def _apply_accent(self, accent: str) -> None:
+        self.main.config.theme_accent = accent
+        self.main.config.save()
+        self.main.apply_theme(self.main.config.theme, self.main.config.theme_palette)
+        self._sync_palette_swatches()
+        self.accent_btn.setText(self._accent_text())
+        self._paint_accent_swatch(accent)
+
+    def _pick_accent(self) -> None:
+        current = str(getattr(self.main.config, "theme_accent", "") or "").strip()
+        seed = current if theme.is_hex_color(current) else colors()["accent"]
+        picked = QColorDialog.getColor(
+            QColor(seed), self, "选择强调色", QColorDialog.DontUseNativeDialog
+        )
+        if not picked.isValid():
+            return
+        self._apply_accent(picked.name().upper())
+        self.main.toast("强调色已应用", "success")
+
+    def _reset_accent(self) -> None:
+        if not str(getattr(self.main.config, "theme_accent", "") or "").strip():
+            return
+        self._apply_accent("")
+        self.main.toast("已恢复内置配色", "info")
+
+    def _save_surface_opacity(self, value: int) -> None:
+        if hasattr(self, "surface_label"):
+            self.surface_label.setText(f"{int(value)}%")
+        if int(getattr(self.main.config, "surface_opacity", 100) or 100) == int(value):
+            return
+        self.main.config.surface_opacity = int(value)
+        self.main.config.save()
+        self.main.apply_theme(self.main.config.theme, self.main.config.theme_palette)
 
     def _wallpaper_text(self) -> str:
         path = str(getattr(self.main.config, "background_image", "") or "").strip()
@@ -1706,10 +1952,21 @@ class SettingsPage(QWidget):
             self.main.toast("这张图片无法读取，请换一张", "warning")
             return
         self.main.config.background_image = path
+        softened = self._soften_surface_for_wallpaper()
         self.main.config.save()
         self.main.apply_background()
+        if softened:
+            self.main.apply_theme(self.main.config.theme, self.main.config.theme_palette)
+            self._sync_personalization()
         self._refresh_wallpaper_text()
         self.main.toast("背景已更新", "success")
+
+    def _soften_surface_for_wallpaper(self) -> bool:
+        """面板不透明时新背景图几乎看不见，选图后自动降到能透出的程度。"""
+        if int(getattr(self.main.config, "surface_opacity", 100) or 100) <= 88:
+            return False
+        self.main.config.surface_opacity = 88
+        return True
 
     def _clear_wallpaper(self) -> None:
         if not str(getattr(self.main.config, "background_image", "") or "").strip():
@@ -1790,6 +2047,40 @@ class SettingsPage(QWidget):
             "success",
         )
 
+    def _sync_personalization(self) -> None:
+        """配置可能在别处改过，回到设置页时把个性化控件重新对齐。"""
+        config = self.main.config
+        if hasattr(self, "accent_btn"):
+            self._sync_palette_swatches()
+        if hasattr(self, "surface_slider"):
+            value = int(getattr(config, "surface_opacity", 100) or 100)
+            self.surface_slider.blockSignals(True)
+            self.surface_slider.setValue(value)
+            self.surface_slider.blockSignals(False)
+            self.surface_label.setText(f"{value}%")
+        if hasattr(self, "bg_zoom_slider"):
+            for field, slider, suffix in (
+                ("background_zoom", self.bg_zoom_slider, "%"),
+                ("background_x", self.bg_x_slider, None),
+                ("background_y", self.bg_y_slider, None),
+            ):
+                slider.blockSignals(True)
+                slider.setValue(int(getattr(config, field, slider.value())))
+                slider.blockSignals(False)
+                slider.setToolTip(f"{slider.value()}{suffix or ''}")
+        if hasattr(self, "texture_combo"):
+            index = self.texture_combo.findData(
+                getattr(config, "background_texture", "none")
+            )
+            self.texture_combo.blockSignals(True)
+            self.texture_combo.setCurrentIndex(max(0, index))
+            self.texture_combo.blockSignals(False)
+            self.texture_opacity.blockSignals(True)
+            self.texture_opacity.setValue(
+                int(getattr(config, "background_texture_opacity", 12) or 0)
+            )
+            self.texture_opacity.blockSignals(False)
+
     def on_show(self) -> None:
         self.refresh_account()
         self.isolation_switch.setChecked(bool(self.main.config.version_isolation))
@@ -1807,4 +2098,5 @@ class SettingsPage(QWidget):
         self.refresh_update_state()
         self._refresh_snapshot_hint()
         self.refresh_developer_state()
+        self._sync_personalization()
         self.main.ensure_java_detected()

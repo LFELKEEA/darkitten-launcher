@@ -619,10 +619,12 @@ class MainWindow(QWidget):
     # 主题 / 窗口
 
     def apply_theme(self, theme_name: str, palette: str | None = None) -> None:
-        theme.set_current(theme_name, palette)
+        accent = str(getattr(self.config, "theme_accent", "") or "")
+        surface = int(getattr(self.config, "surface_opacity", 100) or 100)
+        theme.set_current(theme_name, palette, accent)
         app = QApplication.instance()
         if app:
-            app.setStyleSheet(theme.stylesheet(theme_name, palette))
+            app.setStyleSheet(theme.stylesheet(theme_name, palette, accent, surface))
         refresh_themed_icons()
         self._update_nav(self.current_page)
         self._update_window_icons()
@@ -728,6 +730,13 @@ class MainWindow(QWidget):
             str(getattr(config, "background_mode", "cover")),
             int(getattr(config, "background_opacity", 28)),
             QColor(colors()["bg"]),
+            zoom=int(getattr(config, "background_zoom", 100) or 100),
+            offset_x=int(getattr(config, "background_x", 50)),
+            offset_y=int(getattr(config, "background_y", 50)),
+            texture=str(getattr(config, "background_texture", "none") or "none"),
+            texture_opacity=int(
+                getattr(config, "background_texture_opacity", 12) or 0
+            ),
         )
 
     def apply_background(self) -> None:

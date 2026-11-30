@@ -150,7 +150,25 @@ class ResolvedVersion:
                 return text
             if re.fullmatch(r"\d{2}w\d{2}[a-z]", text):
                 return "1.20"
+        client = str((self.raw or {}).get("clientVersion") or "").strip()
+        if re.fullmatch(r"\d+(?:\.\d+)+", client):
+            return client
         return self.jar_id or self.id
+
+
+def base_version(resolved: ResolvedVersion) -> str:
+    """实例对应的原版版本号，取继承链最底层。
+
+    全合并导出（PCL/HMCL）只有一条链记录，此时退到 ``clientVersion``，
+    与 :func:`_base_version_of` 保持同一套判定。
+    """
+    chain = [str(item or "") for item in (resolved.chain or []) if item]
+    if len(chain) > 1:
+        return chain[0]
+    client = str((resolved.raw or {}).get("clientVersion") or "").strip()
+    if re.fullmatch(r"\d+(?:\.\d+)+", client):
+        return client
+    return chain[0] if chain else resolved.id
 
 
 # ---------------------------------------------------------------------------
@@ -437,6 +455,56 @@ def version_json_path(game_dir: Path, version_id: str) -> Path:
     return game_dir / "versions" / version_id / f"{version_id}.json"
 
 
+def _version_json_payload(path: Path) -> dict[str, Any] | None:
+    """读取并判断一个 JSON 是否像版本清单，不像就返回 None。"""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict) or not data.get("id"):
+        return None
+    markers = ("inheritsFrom", "libraries", "mainClass", "downloads",
+               "arguments", "minecraftArguments", "assetIndex")
+    if not any(key in data for key in markers):
+        return None
+    return data
+
+
+def find_version_json(game_dir: Path, version_id: str) -> Path | None:
+    """定位版本目录里的清单 JSON。
+
+    标准布局是 ``<版本目录>/<版本目录名>.json``，但玩家用 PCL、HMCL 等工具
+    「导出/合并」出来的实例，目录名和 JSON 文件名经常对不上。找不到同名
+    文件时依次退让：JSON 里 ``id`` 与目录名一致的 → 目录内唯一一份像版本
+    清单的 JSON。都不满足才返回 None。
+    """
+    folder = Path(game_dir) / "versions" / version_id
+    canonical = folder / f"{version_id}.json"
+    if canonical.is_file():
+        return canonical
+    if not folder.is_dir():
+        return None
+    matched: list[Path] = []
+    candidates: list[Path] = []
+    try:
+        entries = sorted(folder.glob("*.json"))
+    except OSError:
+        return None
+    for path in entries:
+        data = _version_json_payload(path)
+        if data is None:
+            continue
+        if str(data.get("id") or "") == version_id:
+            matched.append(path)
+        else:
+            candidates.append(path)
+    if matched:
+        return matched[0]
+    if len(candidates) == 1:
+        return candidates[0]
+    return None
+
+
 def load_chain(game_dir: Path, version_id: str) -> list[dict[str, Any]]:
     chain: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -445,15 +513,34 @@ def load_chain(game_dir: Path, version_id: str) -> list[dict[str, Any]]:
         if current in seen:
             raise VersionError("版本继承出现循环")
         seen.add(current)
-        path = version_json_path(game_dir, current)
-        if not path.exists():
-            raise VersionError(f"缺少版本文件：{path.name}")
+        path = find_version_json(game_dir, current)
+        if path is None:
+            raise VersionError(f"缺少版本文件：{current}.json")
         data = _read_json(path)
         data.setdefault("id", current)
         chain.append(data)
         current = data.get("inheritsFrom") or ""
     chain.reverse()
     return chain
+
+
+def _base_version_of(chain: list[dict[str, Any]]) -> str:
+    """推断版本链对应的原版 Minecraft 版本号。
+
+    正常继承链的最底层就是原版。但 PCL/HMCL 导出的「全合并」实例没有
+    ``inheritsFrom``，整份 JSON 只有一条记录，真实游戏版本记在
+    ``clientVersion`` 里（例如 ``1.21.4-Fabric 0.16.10`` 的 clientVersion
+    是 ``1.21.4``）。不读这个字段的话，base_id 会退化成版本自己的名字，
+    导致整合包/加载器实例认不出对应原版，Mod 兼容性判断全部走偏。
+    """
+    base = str(chain[0].get("id") or "")
+    if len(chain) > 1 and base:
+        return base
+    for data in chain:
+        client = str(data.get("clientVersion") or "").strip()
+        if re.fullmatch(r"\d+(?:\.\d+)+", client):
+            return client
+    return base
 
 
 def _merge_libraries(
@@ -573,7 +660,10 @@ def resolve_version(game_dir: Path, version_id: str) -> ResolvedVersion:
         client_download=client_download,
         chain=[str(d.get("id", "")) for d in chain],
         loader=loader,
-        json_path=str(version_json_path(game_dir, version_id)),
+        json_path=str(
+            find_version_json(game_dir, version_id)
+            or version_json_path(game_dir, version_id)
+        ),
         raw=merged_raw,
     )
 
@@ -614,7 +704,9 @@ def dependent_versions(game_dir: Path, version_id: str) -> list[str]:
     for folder in root.iterdir():
         if not folder.is_dir() or folder.name == version_id:
             continue
-        json_path = folder / f"{folder.name}.json"
+        json_path = find_version_json(game_dir, folder.name)
+        if json_path is None:
+            continue
         try:
             data = json.loads(json_path.read_text(encoding="utf-8"))
         except Exception:
@@ -648,8 +740,8 @@ def scan_versions(game_dir: Path) -> list[VersionSummary]:
     for folder in versions_root.iterdir():
         if not folder.is_dir():
             continue
-        json_path = folder / f"{folder.name}.json"
-        if not json_path.exists():
+        json_path = find_version_json(game_dir, folder.name)
+        if json_path is None:
             continue
         summary = VersionSummary(
             id=folder.name,
@@ -673,7 +765,7 @@ def scan_versions(game_dir: Path) -> list[VersionSummary]:
                 [str(d.get("id", "")) for d in chain], main_class, libs
             )
             summary.parent_id = str(child.get("inheritsFrom") or "")
-            summary.base_id = str(chain[0].get("id") or folder.name)
+            summary.base_id = _base_version_of(chain)
             if summary.loader and summary.parent_id:
                 try:
                     parent_chain = load_chain(game_dir, summary.parent_id)

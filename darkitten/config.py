@@ -15,7 +15,7 @@ APP_SHORT_NAME = "DKL"
 APP_TAGLINE = "恶魔小猫的秘密基地"
 APP_AUTHOR = "LFELKEEA"
 APP_EMAIL = "lfel278623@outlook.com"
-APP_VERSION = "1.18.0"
+APP_VERSION = "1.19.0"
 APP_ID = "DarkittenLauncher"
 DEFAULT_UPDATE_URL = "https://lfelkeea.github.io/darkitten-launcher/update.json"
 
@@ -44,6 +44,22 @@ THEME_PALETTES = {
     "mono": "素白",
 }
 
+# 纹路层：盖在背景图之上做质感，不改变布局。
+BACKGROUND_TEXTURES = {
+    "none": "无纹路",
+    "dots": "圆点",
+    "grid": "网格",
+    "diagonal": "斜纹",
+    "noise": "磨砂",
+}
+
+
+def _valid_hex_color(value: str) -> bool:
+    text = str(value or "").strip()
+    if len(text) not in (4, 7) or not text.startswith("#"):
+        return False
+    return all(ch in "0123456789abcdefABCDEF" for ch in text[1:])
+
 
 @dataclass
 class Config:
@@ -59,11 +75,19 @@ class Config:
     theme: str = "dark"
     # 模组搜索每页条数；镜像单请求限速，页越大越依赖并发分段。
     mod_page_size: int = 20
-    # 个性化：主题配色（内置方案 ID）、背景图路径与显示方式。
+    # 个性化：主题配色（内置方案 ID）、自定义强调色、面板不透明度。
     theme_palette: str = "sakura"
+    theme_accent: str = ""
+    surface_opacity: int = 100
+    # 个性化：背景图路径、显示方式、缩放、位置、纹路层。
     background_image: str = ""
     background_mode: str = "cover"
     background_opacity: int = 28
+    background_zoom: int = 100
+    background_x: int = 50
+    background_y: int = 50
+    background_texture: str = "none"
+    background_texture_opacity: int = 12
     # 游戏启动后降低优先级、限制工作集，让启动器和系统保持响应。
     launch_background: bool = True
     last_version: str = ""
@@ -312,13 +336,38 @@ class Config:
             cfg.mod_page_size = 20
         if cfg.theme_palette not in THEME_PALETTES:
             cfg.theme_palette = "sakura"
+        cfg.theme_accent = str(cfg.theme_accent or "").strip()
+        if not _valid_hex_color(cfg.theme_accent):
+            cfg.theme_accent = ""
+        try:
+            cfg.surface_opacity = max(40, min(100, int(cfg.surface_opacity)))
+        except Exception:
+            cfg.surface_opacity = 100
         cfg.background_image = str(cfg.background_image or "").strip()
-        if cfg.background_mode not in ("cover", "contain", "tile"):
+        # 平铺方式已移除；旧配置里的 tile 按铺满裁切处理。
+        if cfg.background_mode not in ("cover", "contain"):
             cfg.background_mode = "cover"
         try:
             cfg.background_opacity = max(0, min(100, int(cfg.background_opacity)))
         except Exception:
             cfg.background_opacity = 28
+        try:
+            cfg.background_zoom = max(50, min(200, int(cfg.background_zoom)))
+        except Exception:
+            cfg.background_zoom = 100
+        for name in ("background_x", "background_y"):
+            try:
+                setattr(cfg, name, max(0, min(100, int(getattr(cfg, name)))))
+            except Exception:
+                setattr(cfg, name, 50)
+        if cfg.background_texture not in BACKGROUND_TEXTURES:
+            cfg.background_texture = "none"
+        try:
+            cfg.background_texture_opacity = max(
+                0, min(100, int(cfg.background_texture_opacity))
+            )
+        except Exception:
+            cfg.background_texture_opacity = 12
         cfg.launch_background = bool(cfg.launch_background)
         return cfg
 

@@ -35,6 +35,7 @@ from .versions import (
     assets_dir,
     check_installation,
     client_jar_path,
+    find_version_json,
     libraries_dir,
     natives_dir,
     resolve_version,
@@ -390,9 +391,10 @@ class Installer:
     # 版本 JSON
 
     def _ensure_json(self, version_id: str, url: str = "") -> Path:
+        existing = find_version_json(self.game_dir, version_id)
+        if existing is not None:
+            return existing
         path = version_json_path(self.game_dir, version_id)
-        if path.exists():
-            return path
 
         sources: list[str] = []
         if self.effective_source == "bmclapi":
@@ -459,9 +461,11 @@ class Installer:
         seen: set[str] = set()
         while current_id and current_id not in seen:
             seen.add(current_id)
-            path = version_json_path(self.game_dir, current_id)
-            if not path.exists():
-                self._ensure_json(current_id, self._manifest_version_url(current_id))
+            path = find_version_json(self.game_dir, current_id)
+            if path is None:
+                path = self._ensure_json(
+                    current_id, self._manifest_version_url(current_id)
+                )
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
             except Exception as exc:

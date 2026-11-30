@@ -923,6 +923,16 @@ COMPONENTS: tuple[Entry, ...] = (
     ),
     Entry("custom_data={dkl:1}", "自定义数据", "1.20.5+", "写入自定义 NBT，供数据包读取。"),
     Entry("enchantment_glint_override=true", "强制附魔光效", "1.20.5+", "没有附魔也显示光效。"),
+    Entry(
+        'profile={name:"Notch",id:[I;-1901892891,1521746629,-1317284697,807086419],'
+        'properties:[{name:"textures",value:"eyJ0ZXh0dXJlcyI6e319"}]}',
+        "玩家头皮肤（profile）",
+        "1.20.5+",
+        "给玩家头颅设定主人。name 是显示名，id 是玩家 UUID 的四个 int 数组，"
+        "properties 里的 textures 是 Base64 皮肤数据（含 texture 与 cape 的 URL），"
+        "另有 elytra 可单独指定披风、model 可强制 slim/wide 手臂模型；"
+        "也可以直接写成 profile=\"玩家名\" 让游戏自行解析。",
+    ),
 )
 
 

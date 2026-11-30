@@ -36,7 +36,7 @@ from ..descriptions import (
     project_zh_intro,
 )
 from ..modrinth import primary_file, required_dependencies
-from ..versions import resolve_version
+from ..versions import base_version, resolve_version
 from ..workers import (
     ImageFetchWorker,
     ModProjectWorker,
@@ -1025,11 +1025,9 @@ class ModBrowserDialog(StyledDialog):
                 profile = self.main.loader_profile_for(summary.id)
                 loader = profile.loader if profile else ""
             try:
-                chain = resolve_version(
-                    self.main.config.game_path, summary.id
-                ).chain
-                if chain:
-                    base = chain[0]
+                base = base_version(
+                    resolve_version(self.main.config.game_path, summary.id)
+                )
             except Exception:
                 pass
             key = (base, loader, summary.id)
@@ -1189,24 +1187,30 @@ class ModBrowserDialog(StyledDialog):
         )
         if selected:
             try:
-                chain = resolve_version(
-                    self.main.config.game_path, selected.id
-                ).chain
-                if chain:
-                    preferred = chain[0]
+                preferred = base_version(
+                    resolve_version(self.main.config.game_path, selected.id)
+                )
             except Exception:
                 preferred = selected.id
         for base, _loader, _version_id in self._installed_versions():
-            if base not in installed:
+            if base and base not in installed:
                 installed.append(base)
-        bases = release_versions(installed)
+        official = release_versions()
+        official_set = set(official)
+        local_only = [base for base in installed if base not in official_set]
 
         self.mc_combo.blockSignals(True)
         self.mc_combo.clear()
-        self.mc_combo.addItems(bases)
-        target = preferred or current or (bases[0] if bases else "")
+        self.mc_combo.addItems(official)
+        if local_only:
+            self.mc_combo.insertSeparator(self.mc_combo.count())
+            for base in sorted(local_only):
+                self.mc_combo.addItem(f"{base}（本机）", base)
+        target = preferred or current or (official[0] if official else "")
         if target:
             index = self.mc_combo.findText(target)
+            if index < 0:
+                index = self.mc_combo.findData(target)
             if index >= 0:
                 self.mc_combo.setCurrentIndex(index)
             else:
