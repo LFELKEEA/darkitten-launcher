@@ -2311,6 +2311,7 @@ function updateAttack(dt) {
 
   /* ---- spawn ---- */
   tickDevilEye(a, dt);
+  tickPincer(a, dt);
   a.spawnT -= dt;
   if (a.spawnT <= 0 && a.t < a.dur - 0.5) {
     spawnForAttack(a);
@@ -2722,12 +2723,20 @@ function spawnBoneWall(ai, b, edge, opts) {
   const nGaps = opts.gaps != null ? opts.gaps : (brutal ? 2 : 1);
   const growSpeed = opts.growSpeed != null ? opts.growSpeed : (brutal ? 10 : 8.5);
   const gaps = [];
+  // 缺口位置指定：激光/瞄准弹要跟骨墙打配合时，缺口不能随手撒，
+  // 必须开在光束之外，玩家才会被挤成一条窄走廊而不是随便乱站。
+  const want = opts.gapAt && opts.gapAt.length ? opts.gapAt : null;
   for (let g = 0; g < nGaps; g++) {
     const minC = origin + 16 + gapW / 2;
     const maxC = origin + along - 16 - gapW / 2;
-    let c = rand(minC, maxC);
-    if (gaps.length) {
-      for (let tries = 0; tries < 24 && Math.abs(c - gaps[0]) < gapW + 24; tries++) c = rand(minC, maxC);
+    let c;
+    if (want) {
+      c = clamp(want[g] != null ? want[g] : want[0], minC, Math.max(minC, maxC));
+    } else {
+      c = rand(minC, maxC);
+      if (gaps.length) {
+        for (let tries = 0; tries < 24 && Math.abs(c - gaps[0]) < gapW + 24; tries++) c = rand(minC, maxC);
+      }
     }
     gaps.push(c);
   }
@@ -2760,17 +2769,23 @@ function spawnBoneWall(ai, b, edge, opts) {
 
 // 恶魔眼干扰：框内光束 + 框外魔瞳。只在弹幕单调的回合里当"调味"，
 // 不从场地这一头扫到那一头，否则会把主弹幕的读条完全盖掉。
-function spawnDevilEye(a, ai, b, opts) {
+function spawnDevilEye(a, ai, b, opts, horiz) {
   opts = opts || {};
   const width = a.brutal ? 42 : (a.hard ? 36 : 32);
   // 要配侧边骨墙的回合必须是竖光：横光贴着上下边缘，压侧墙没有意义
-  const vertical = (opts.center || opts.aim) ? true : (opts.edge ? Math.random() < 0.8 : Math.random() < 0.62);
+  const vertical = horiz ? false : ((opts.center || opts.aim) ? true : (opts.edge ? Math.random() < 0.8 : Math.random() < 0.62));
   const lo = vertical ? b.x + 18 : b.y + 14;
   const hi = (vertical ? b.x + b.w - 18 : b.y + b.h - 14) - width;
   // 要求"中间有激光、两边没有"的回合直接钉在场中央，别靠随机数撞运气
   let pos = (opts.center && vertical)
     ? clamp(b.x + (b.w - width) / 2, lo, Math.max(lo, hi))
     : rand(lo, Math.max(lo, hi));
+  // 横光配上下骨墙时，光要压在一侧而不是中央，另一侧才留得出走廊
+  if (horiz) {
+    pos = Math.random() < 0.5
+      ? clamp(lo + rand(0, (hi - lo) * 0.28), lo, Math.max(lo, hi))
+      : clamp(hi - rand(0, (hi - lo) * 0.28), lo, Math.max(lo, hi));
+  }
   // 瞄准光：直接压在灵魂当前所在的那一条上，逼它换位。
   // 不配骨墙，所以换位距离短，适合螺旋球、坠落这种已经在跑的回合。
   if (opts.aim && !opts.center) {
@@ -2791,16 +2806,31 @@ function spawnDevilEye(a, ai, b, opts) {
   });
   Sound.blaster();
 
-  // 竖光正好钉在场地中间、左右两侧都空着的时候，再从一侧压一排骨墙：
-  // 中间不能站着看戏，必须斜着往缺口挪
-  if (!opts.edge || !vertical) return;
-  const center = pos + width / 2;
-  if (Math.abs(center - (b.x + b.w / 2)) > b.w * 0.18) return;
-  const side = Math.random() < 0.5 ? 'left' : 'right';
+  // 竖光压一侧骨墙（人往上下跑），横光压上下骨墙（人往左右跑）。
+  // 两条轴都要有，否则玩家总能找到一条不挨打的边。
+  if (!opts.edge) return;
+  const gapW = a.brutal ? 66 : (a.hard ? 76 : 88);
+  let side, gapAt;
+  if (vertical) {
+    // 正中光束必须随机选边，否则每波压的都是同一侧，等于只封锁一条边
+    const center = pos + width / 2;
+    side = Math.abs(center - (b.x + b.w / 2)) < 12
+      ? (Math.random() < 0.5 ? 'left' : 'right')
+      : (center < b.x + b.w / 2 ? 'right' : 'left');
+    // 缺口开在离光束最远的那一端，把灵魂挤进一条窄走廊
+    gapAt = [side === 'left' ? b.y + gapW / 2 + 20 : b.y + b.h - gapW / 2 - 20];
+  } else {
+    const center = pos + width / 2;
+    side = Math.abs(center - (b.y + b.h / 2)) < 12
+      ? (Math.random() < 0.5 ? 'top' : 'bottom')
+      : (center < b.y + b.h / 2 ? 'bottom' : 'top');
+    gapAt = [side === 'top' ? b.x + gapW / 2 + 20 : b.x + b.w - gapW / 2 - 20];
+  }
   spawnBoneWall(ai, b, side, {
     gaps: 1,
     depth: a.brutal ? 54 : (a.hard ? 46 : 38),
-    gapW: a.brutal ? 66 : (a.hard ? 76 : 88),
+    gapW,
+    gapAt,
     delay: a.brutal ? 0.4 : (a.hard ? 0.5 : 0.62),
     holdMax: a.brutal ? 0.5 : 0.6
   });
@@ -2812,17 +2842,62 @@ function spawnDevilEye(a, ai, b, opts) {
 const DEVIL_EYE_ROUNDS = {
   bones:    { first: 2.6, cd: 3.2, edge: false },
   claw:     { first: 3.0, cd: 3.8, edge: false },
-  rain:     { first: 2.2, cd: 3.0, edge: true, center: true },
-  shards:   { first: 3.0, cd: 4.0, edge: true },
-  ricochet: { first: 3.2, cd: 4.4, edge: false },
-  bisect:   { first: 3.0, cd: 4.2, edge: true },
-  requiem:  { first: 3.4, cd: 4.6, edge: true },
+  rain:     { first: 2.2, cd: 3.0, edge: true, center: true, hybridH: true, hybridB: true },
+  shards:   { first: 3.0, cd: 4.0, edge: true, hybridH: true, hybridB: true },
+  ricochet: { first: 3.2, cd: 4.4, edge: true, hybridH: true, hybridB: true },
+  bisect:   { first: 3.0, cd: 4.2, edge: true, hybridH: true, hybridB: true },
+  requiem:  { first: 3.4, cd: 4.6, edge: true, hybridH: true, hybridB: true },
   blueorange:{ first: 1.8, cd: 2.0, aim: true, warn: 0.98 },
   whip:     { first: 1.8, cd: 1.9, cdH: 2.6, aim: true, warn: 0.98 },
   spiral:   { first: 2.4, cd: 3.0, cdH: 5.2, aim: true, warn: 1.05 },
   fall:     { first: 3.2, cd: 3.8, cdH: 6.4, aim: true, warn: 1.15 },
   final:    { first: 2.0, cd: 2.2, aim: true, warn: 0.95 }
 };
+// 激光 + 侧边栏的组合夹击：一条光束封住一条轴，另一轴的骨墙把空间压成一条走廊。
+// 抽成原语，让本来只有单向弹幕的回合也能拿到"激光 + 侧边栏"的配合，
+// 而不必改动它们自身的分级与生成节奏。
+// axis='v' 竖光配左右骨墙；axis='h' 横光配上下骨墙。
+function spawnLaserPincer(a, ai, b, axis, opts) {
+  opts = opts || {};
+  const brutal = opts.brutal != null ? opts.brutal : a.brutal;
+  const hard = opts.hard != null ? opts.hard : a.hard;
+  const width = brutal ? 52 : (hard ? 46 : 40);
+  const vertical = axis !== 'h';
+  const lo = vertical ? b.x + 16 : b.y + 12;
+  const hi = (vertical ? b.x + b.w - 16 : b.y + b.h - 12) - width;
+  // 光束压在一侧：这样另一侧才留得出走廊，也能和骨墙缺口形成组合
+  const left = Math.random() < 0.5;
+  const pos = left
+    ? clamp(lo + rand(0, Math.max(0, hi - lo) * 0.3), lo, Math.max(lo, hi))
+    : clamp(hi - rand(0, Math.max(0, hi - lo) * 0.3), lo, Math.max(lo, hi));
+  beams.push({
+    dir: vertical
+      ? (Math.random() < 0.5 ? 'top' : 'bottom')
+      : (Math.random() < 0.5 ? 'left' : 'right'),
+    pos, width, arena: ai,
+    warn: opts.warn != null ? opts.warn : (brutal ? 0.5 : (hard ? 0.66 : 0.86)),
+    fire: brutal ? 0.32 : 0.26, t: 0, hit: false
+  });
+  Sound.blaster();
+
+  // 骨墙从光束的对侧压进来，缺口开在光束这一侧 —— 中间那条走廊就是活路
+  const gapW = brutal ? 66 : (hard ? 76 : 86);
+  const along = vertical ? b.h : b.w;
+  const gapAt = left
+    ? (vertical ? b.y + b.h - gapW / 2 - 18 : b.x + b.w - gapW / 2 - 18)
+    : (vertical ? b.y + gapW / 2 + 18 : b.x + gapW / 2 + 18);
+  const edge = vertical
+    ? (left ? 'right' : 'left')
+    : (left ? 'bottom' : 'top');
+  spawnBoneWall(ai, b, edge, {
+    gaps: 1, gapW, gapAt,
+    depth: brutal ? 52 : (hard ? 44 : 38),
+    delay: brutal ? 0.42 : (hard ? 0.52 : 0.64),
+    holdMax: brutal ? 0.5 : 0.6
+  });
+  Sound.boneWall();
+  return along;
+}
 
 function tickDevilEye(a, dt) {
   const cfg = DEVIL_EYE_ROUNDS[a.id];
@@ -2833,7 +2908,47 @@ function tickDevilEye(a, dt) {
   a.eyeT = a.brutal ? (cfg.cdB || cfg.cd * 0.62)
     : (a.hard ? (cfg.cdH || cfg.cd * 0.82) : cfg.cd);
   for (let ai = 0; ai < arenaBoxes.length; ai++) {
-    spawnDevilEye(a, ai, arenaBoxes[ai], cfg);
+    // 每两波换成横光配上下骨墙，让封锁在两条轴之间轮换
+    const horiz = cfg.edge && ((cfg.hybridH && a.hard) || (cfg.hybridB && a.brutal))
+      ? (a.eyeN = (a.eyeN || 0) + 1) % 2 === 0
+      : false;
+    spawnDevilEye(a, ai, arenaBoxes[ai], cfg, horiz);
+  }
+}
+
+// 哪些回合额外叠"激光 + 侧边栏"夹击。原本就有激光/骨墙的回合不在此列，
+// 免得同类弹幕堆叠把读条盖掉。
+const PINCER_ROUNDS = {
+  bones:    { first: 4.2, cd: 6.4, cdH: 5.2, axis: 'vh' },
+  claw:     { first: 5.0, cd: 7.0, cdH: 5.6, axis: 'h' },
+  blasters: { first: 4.0, cd: 6.0, cdH: 5.0, axis: 'v' },
+  spiral:   { first: 5.4, cd: 7.4, cdH: 6.0, axis: 'h' },
+  fall:     { first: 5.0, cd: 7.0, cdH: 5.8, axis: 'v' },
+  drift:    { first: 4.4, cd: 6.6, cdH: 5.4, axis: 'vh' },
+  gravity:  { first: 4.6, cd: 6.8, cdH: 5.6, axis: 'h' },
+  dual:     { first: 4.0, cd: 6.2, cdH: 5.0, axis: 'h' },
+  orange:   { first: 4.0, cd: 6.0, cdH: 4.8, axis: 'h' },
+  yellow:   { first: 4.0, cd: 6.0, cdH: 4.8, axis: 'h' },
+  whip:     { first: 6.2, cd: 8.4, cdH: 7.2, axis: 'v' },
+  ricochet: { first: 5.2, cd: 7.6, cdH: 6.4, axis: 'vh' },
+  blueorange:{ first: 6.0, cd: 8.2, cdH: 7.0, axis: 'h' },
+  green:    { first: 5.6, cd: 7.8, cdH: 6.6, axis: 'vh' },
+  // 本身就是骨墙/烙印的回合，缺的是激光那一条轴
+  palisade: { first: 3.4, cd: 5.4, cdH: 4.4, axis: 'vh' },
+  carousel: { first: 3.6, cd: 5.6, cdH: 4.6, axis: 'vh' },
+  final:    { first: 3.0, cd: 5.0, cdH: 4.2, axis: 'v' }
+};
+
+function tickPincer(a, dt) {
+  const cfg = PINCER_ROUNDS[a.id];
+  if (!cfg) return;
+  if (a.pinT == null) a.pinT = cfg.first;
+  a.pinT -= dt;
+  if (a.pinT > 0) return;
+  a.pinT = a.brutal ? (cfg.cd * 0.7) : (a.hard ? (cfg.cdH || cfg.cd * 0.85) : cfg.cd);
+  const flip = cfg.axis === 'vh' ? ((a.pinN = (a.pinN || 0) + 1) % 2 === 0) : cfg.axis === 'h';
+  for (let ai = 0; ai < arenaBoxes.length; ai++) {
+    spawnLaserPincer(a, ai, arenaBoxes[ai], flip ? 'h' : 'v');
   }
 }
 
@@ -2869,12 +2984,15 @@ function spawnOne(a, b, ai) {
     // 站在正中间必然被扫到，只能跟着缺口上下跑。
     // 换位距离是两个缺口中心的间隔（约 b.h-gap），灵魂要 (b.h-gap)/speed 秒才跑得过去；
     // 所以墙间隔必须留够这个时间，否则玩家再准也来不及，等于必死。
-    const gap = Math.min(brutal ? 44 : (hard ? 62 : 52), b.h - 24);
-    const speed = brutal ? 300 : (hard ? 235 : 190);
+    // 上下两个缺口必须严格不重叠。一旦重叠，重叠区就是站着不动的安全区，
+    // 所以中间留一条 18px 的墙带：站中线时两道墙都命中，只能跟着缺口跑。
+    const pad = Math.min(18, b.h * 0.13);
+    const gap = Math.max(30, Math.min(brutal ? 40 : (hard ? 46 : 52), (b.h - pad * 2 - 18) / 2));
+    const speed = brutal ? 400 : (hard ? 318 : 288);
     const top = (Math.floor(a.next++ / 2) % 2) === 0;
     const gy = top
-      ? b.y + 8 + rand(0, 2)
-      : b.y + b.h - 8 - gap - rand(0, 2);
+      ? b.y + pad + rand(0, 2)
+      : b.y + b.h - pad - gap - rand(0, 2);
     bullets.push({ kind: 'bone', arena: ai, x: b.x + b.w + 12, y: b.y, w: 15, h: gy - b.y, vx: -speed, vy: 0, color: 'white' });
     bullets.push({ kind: 'bone', arena: ai, x: b.x + b.w + 12, y: gy + gap, w: 15, h: b.y + b.h - (gy + gap), vx: -speed, vy: 0, color: 'white' });
     if (hard) {
@@ -2885,7 +3003,7 @@ function spawnOne(a, b, ai) {
       bullets.push({ kind: 'bone', arena: ai, x: b.x + b.w + 132, y: b.y, w: 12, h: gy2 - b.y, vx: -speed, vy: 0, color: 'white' });
       bullets.push({ kind: 'bone', arena: ai, x: b.x + b.w + 132, y: gy2 + gap, w: 12, h: b.y + b.h - (gy2 + gap), vx: -speed, vy: 0, color: 'white' });
     }
-    a.spawnT = brutal ? 0.28 : (hard ? 0.58 : 0.55);
+    a.spawnT = brutal ? 0.25 : (hard ? 0.52 : 0.5);
     Sound.menu();
   }
 
@@ -3132,19 +3250,26 @@ function spawnOne(a, b, ai) {
   }
 
   else if (a.id === 'laser') {
+    // 光束方向决定骨墙怎么配：竖光配左右骨墙（把人往上下赶），
+    // 横光配上下骨墙（把人往左右赶）。两边都上，才不会出现"贴着某条边就安全"的角落。
     const vertical = Math.random() < 0.55;
     const width = brutal ? 56 : (hard ? 46 : 38);
     const fire = 0.34;
     const warn = brutal ? 0.6 : (hard ? 0.8 : 1.0);
+    const laserPos = [];
     const mkLaser = () => {
       if (vertical) {
+        const px = rand(b.x + 26, b.x + b.w - 26 - width);
+        laserPos.push({ vertical: true, lo: px, hi: px + width });
         beams.push({
-          full: true, dir: 'top', pos: rand(b.x + 26, b.x + b.w - 26 - width),
+          full: true, dir: 'top', pos: px,
           width, arena: ai, warn, fire, t: 0, hit: false
         });
       } else {
+        const py = rand(b.y + 12, b.y + b.h - 12 - width);
+        laserPos.push({ vertical: false, lo: py, hi: py + width });
         beams.push({
-          full: true, dir: 'left', pos: rand(b.y + 12, b.y + b.h - 12 - width),
+          full: true, dir: 'left', pos: py,
           width, arena: ai, warn, fire, t: 0, hit: false
         });
       }
@@ -3152,14 +3277,37 @@ function spawnOne(a, b, ai) {
     mkLaser();
     if (brutal && Math.random() < 0.8) mkLaser();
     else if (hard && Math.random() < 0.4) mkLaser();
-    // 激光为主时，隔一波从框侧压进一排骨栅：只靠躲光束会被逼到边上
+    // 只靠躲光束会被逼到边上：每波都压一排骨墙，
+    // 光束是竖的就从框侧压，光束是横的就从上下压 —— 两轴交替封锁。
     a.next = (a.next || 0) + 1;
-    if (a.next % 2 === 0) {
-      const side = (a.next % 4 === 0) ? 'left' : 'right';
-      spawnBoneWall(ai, b, side, {
+    {
+      const wallEdge = vertical
+        ? ((a.next % 4 === 0) ? 'left' : 'right')
+        : ((a.next % 4 === 0) ? 'top' : 'bottom');
+      // 缺口避开光束所在的那一段，否则缺口直接压在光里等于没活路
+      const gapW = brutal ? 62 : (hard ? 70 : 82);
+      const along = (wallEdge === 'top' || wallEdge === 'bottom') ? b.w : b.h;
+      const origin = (wallEdge === 'top' || wallEdge === 'bottom') ? b.x : b.y;
+      const blocked = laserPos.filter((L) => L.vertical !== (wallEdge === 'top' || wallEdge === 'bottom'));
+      let gapAt = [];
+      if (blocked.length) {
+        // 在未被光束覆盖的区间里挑最长的一段，把缺口放中间
+        const spans = [];
+        let cur = origin;
+        for (const L of blocked.slice().sort((p, q) => p.lo - q.lo)) {
+          if (L.lo > cur) spans.push([cur, L.lo]);
+          cur = Math.max(cur, L.hi);
+        }
+        if (origin + along > cur) spans.push([cur, origin + along]);
+        spans.sort((p, q) => (q[1] - q[0]) - (p[1] - p[0]));
+        const best = spans.find((sp) => sp[1] - sp[0] >= gapW + 24);
+        if (best) gapAt = [(best[0] + best[1]) / 2];
+      }
+      spawnBoneWall(ai, b, wallEdge, {
         gaps: 1,
         depth: brutal ? 50 : (hard ? 42 : 36),
-        gapW: brutal ? 62 : (hard ? 70 : 82),
+        gapW,
+        gapAt,
         delay: brutal ? 0.42 : (hard ? 0.5 : 0.6),
         holdMax: brutal ? 0.5 : 0.62
       });

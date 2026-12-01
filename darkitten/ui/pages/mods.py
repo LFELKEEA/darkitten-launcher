@@ -437,7 +437,7 @@ class ModsPage(QWidget):
         self.select_btn.setObjectName("Ghost")
         self.select_btn.setCursor(Qt.PointingHandCursor)
         self.select_btn.setToolTip("勾选多个 Mod 后一次性移入回收站")
-        self.select_btn.clicked.connect(self._toggle_select_mode)
+        self.select_btn.clicked.connect(lambda _=False: self._toggle_select_mode())
         action_layout.addWidget(self.select_btn)
 
         actions_row.addWidget(self._actions_host)
