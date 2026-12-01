@@ -312,6 +312,33 @@ class DeleteWorker(QObject):
             self.finished.emit(True, "")
 
 
+class BatchDeleteWorker(QObject):
+    """逐个移入回收站，单个失败不打断整批。"""
+
+    finished = Signal(object, object)
+
+    def __init__(self, paths: list[Path], parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.paths = [Path(p) for p in paths]
+
+    def start(self) -> None:
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self) -> None:
+        done: list[Path] = []
+        failed: list[tuple[Path, str]] = []
+        for path in self.paths:
+            if not path.exists():
+                continue
+            try:
+                recycle_path(path)
+            except Exception as exc:
+                failed.append((path, str(exc)))
+            else:
+                done.append(path)
+        self.finished.emit(done, failed)
+
+
 class CleanupWorker(QObject):
     finished = Signal(int, int)
 
@@ -1666,12 +1693,14 @@ class MigrationWorker(QObject):
 
     def _content_version(self, loader_id: str) -> str:
         """新加载器对应的原版版本 ID，也就是内容所在的目录名。"""
-        from .versions import base_version, resolve_version
+        from .migration import content_version_id
+        from .versions import resolve_version
 
         try:
-            return base_version(resolve_version(self.game_dir, loader_id))
+            resolved = resolve_version(self.game_dir, loader_id)
         except Exception:
             return ""
+        return content_version_id(self.game_dir, resolved, loader_id)
 
     def _bind_loader(self, game_id: str, loader_id: str) -> str:
         """把新加载器绑定到原版版本上，写盘失败也不影响迁移本身。"""

@@ -66,6 +66,12 @@ class FakeMain(QObject):
     def display_name(self) -> str:
         return "Tester"
 
+    def version_display(self, version_id: str) -> str:
+        return self.config.version_name(version_id) or version_id
+
+    def version_label(self, summary) -> str:
+        return f"{summary.id} · {summary.loader}" if summary.loader else summary.id
+
     def game_version_summaries(self):
         return [
             SimpleNamespace(

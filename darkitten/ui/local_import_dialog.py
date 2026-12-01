@@ -328,9 +328,7 @@ class LocalImportDialog(StyledDialog):
         self.version_combo.clear()
         chosen = -1
         for index, summary in enumerate(self.main.game_version_summaries()):
-            profile = self.main.loader_profile_for(summary.id)
-            suffix = f" · {profile.loader}" if profile else ""
-            self.version_combo.addItem(f"{summary.id}{suffix}", summary.id)
+            self.version_combo.addItem(self.main.version_label(summary), summary.id)
             if summary.id == (current or preferred):
                 chosen = index
         if chosen < 0 and self.version_combo.count():

@@ -1375,6 +1375,29 @@ class MainWindow(QWidget):
     def game_version_summaries(self):
         return list_game_versions(self.versions)
 
+    def version_display(self, version_id: str) -> str:
+        """自定义名称优先，没设置过就退回内部版本 ID。"""
+        version_id = str(version_id or "")
+        if not version_id:
+            return ""
+        return self.config.version_name(version_id) or version_id
+
+    def version_label(self, summary) -> str:
+        """下拉框统一标签：自定义名称 + 实际生效的加载器（含配置里的绑定）。"""
+        display = self.version_display(summary.id)
+        profile = self.loader_profile_for(summary.id)
+        kind = ""
+        if profile:
+            kind = profile.loader or ""
+        else:
+            kind = summary.loader or summary.type_name or ""
+        label = f"{display} · {kind}" if kind else display
+        if display != summary.id:
+            label += f"（{summary.id}）"
+        if summary.error:
+            label += "（文件异常）"
+        return label
+
     def loader_profile_for(self, version_id: str):
         """返回游戏版本当前绑定的纯加载器配置；无效时返回 None。"""
         summary = next((v for v in self.versions if v.id == version_id), None)
@@ -1561,8 +1584,9 @@ class MainWindow(QWidget):
     def _update_status_version(self) -> None:
         if hasattr(self, "mc_label"):
             version_id = self.selected_version
-            display = self.config.version_name(version_id) if version_id else ""
-            text = f"MC: {display or version_id}" if version_id else "MC: —"
+            text = (
+                f"MC: {self.version_display(version_id)}" if version_id else "MC: —"
+            )
             self.mc_label.setText(text)
             self.mc_label.setToolTip(version_id)
         self._update_java_label()

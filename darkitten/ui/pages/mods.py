@@ -6,6 +6,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QImage, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import (
+    QCheckBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -27,6 +28,7 @@ from ...mod_repair import (
     restore_repair,
 )
 from ...workers import (
+    BatchDeleteWorker,
     DeleteWorker,
     ModConflictCheckWorker,
     ModUpdateApplyWorker,
@@ -111,6 +113,7 @@ class ModRow(QFrame):
     delete_requested = Signal(object)
     update_requested = Signal(object, object)
     details_requested = Signal(object)
+    selection_changed = Signal(object, bool)
 
     def __init__(
         self, mod: ModInfo, parent=None, update: ModUpdate | None = None
@@ -124,6 +127,15 @@ class ModRow(QFrame):
         layout = QHBoxLayout(self)
         layout.setContentsMargins(13, 7, 13, 7)
         layout.setSpacing(11)
+
+        self.check = QCheckBox()
+        self.check.setFixedWidth(18)
+        self.check.setToolTip("选中这个 Mod 以便批量操作")
+        self.check.setVisible(False)
+        self.check.toggled.connect(
+            lambda checked: self.selection_changed.emit(self.mod, checked)
+        )
+        layout.addWidget(self.check)
 
         icon_box = QLabel()
         icon_box.setFixedSize(40, 40)
@@ -214,11 +226,20 @@ class ModRow(QFrame):
         layout.addWidget(switch)
         layout.addWidget(delete_btn)
         transparent_children(self)
+        self.check.setAttribute(Qt.WA_TransparentForMouseEvents, False)
         switch.setAttribute(Qt.WA_TransparentForMouseEvents, False)
         info_btn.setAttribute(Qt.WA_TransparentForMouseEvents, False)
         delete_btn.setAttribute(Qt.WA_TransparentForMouseEvents, False)
         if update_btn is not None:
             update_btn.setAttribute(Qt.WA_TransparentForMouseEvents, False)
+
+    def set_selectable(self, selectable: bool) -> None:
+        self.check.setVisible(selectable)
+        if not selectable:
+            self.check.setChecked(False)
+
+    def set_selected(self, selected: bool) -> None:
+        self.check.setChecked(selected)
 
 
 class ModsPage(QWidget):
@@ -235,6 +256,10 @@ class ModsPage(QWidget):
         self._health_auto = False
         self._repair_backup = None
         self._filter = "all"
+        self._rows: list[ModRow] = []
+        self._selected: set[str] = set()
+        self._select_mode = False
+        self._batch_worker: BatchDeleteWorker | None = None
         self._build()
         self.main.versions_changed.connect(self._update_version_label)
         self.main.selection_changed.connect(self._on_selection_changed)
@@ -408,6 +433,13 @@ class ModsPage(QWidget):
         refresh_btn.clicked.connect(self.refresh_mods)
         action_layout.addWidget(refresh_btn)
 
+        self.select_btn = QPushButton("批量选择")
+        self.select_btn.setObjectName("Ghost")
+        self.select_btn.setCursor(Qt.PointingHandCursor)
+        self.select_btn.setToolTip("勾选多个 Mod 后一次性移入回收站")
+        self.select_btn.clicked.connect(self._toggle_select_mode)
+        action_layout.addWidget(self.select_btn)
+
         actions_row.addWidget(self._actions_host)
         toolbar_layout.addLayout(top_row)
         toolbar_layout.addWidget(self._toolbar_actions_row)
@@ -439,6 +471,49 @@ class ModsPage(QWidget):
         card_layout = QVBoxLayout(card)
         card_layout.setContentsMargins(14, 12, 14, 12)
         card_layout.setSpacing(8)
+
+        self.batch_bar = QFrame()
+        self.batch_bar.setObjectName("SegmentBox")
+        self.batch_bar.setAttribute(Qt.WA_StyledBackground, True)
+        self.batch_bar.setStyleSheet(
+            f"QFrame#SegmentBox {{ background: {colors()['accent_soft']};"
+            f" border: 1px solid {colors()['accent_border']}; border-radius: 9px; }}"
+        )
+        batch_layout = QHBoxLayout(self.batch_bar)
+        batch_layout.setContentsMargins(11, 7, 11, 7)
+        batch_layout.setSpacing(9)
+        self.batch_label = QLabel("已选 0 个 Mod")
+        self.batch_label.setObjectName("Tiny")
+        self.batch_label.setStyleSheet("font-weight: 700;")
+        batch_layout.addWidget(self.batch_label, 1)
+        self.batch_all_btn = QPushButton("全选")
+        self.batch_all_btn.setObjectName("Ghost")
+        self.batch_all_btn.setCursor(Qt.PointingHandCursor)
+        self.batch_all_btn.setMinimumHeight(28)
+        self.batch_all_btn.clicked.connect(self._select_all_visible)
+        batch_layout.addWidget(self.batch_all_btn)
+        self.batch_disable_btn = QPushButton("批量禁用")
+        self.batch_disable_btn.setObjectName("Ghost")
+        self.batch_disable_btn.setCursor(Qt.PointingHandCursor)
+        self.batch_disable_btn.setMinimumHeight(28)
+        self.batch_disable_btn.setToolTip("把选中的 Mod 全部禁用（保留文件）")
+        self.batch_disable_btn.clicked.connect(lambda: self._batch_toggle(False))
+        batch_layout.addWidget(self.batch_disable_btn)
+        self.batch_delete_btn = QPushButton("删除所选")
+        self.batch_delete_btn.setObjectName("Danger")
+        self.batch_delete_btn.setCursor(Qt.PointingHandCursor)
+        self.batch_delete_btn.setMinimumHeight(28)
+        self.batch_delete_btn.setToolTip("把选中的 Mod 移入系统回收站")
+        self.batch_delete_btn.clicked.connect(self._delete_selected)
+        batch_layout.addWidget(self.batch_delete_btn)
+        self.batch_cancel_btn = QPushButton("退出批量")
+        self.batch_cancel_btn.setObjectName("Ghost")
+        self.batch_cancel_btn.setCursor(Qt.PointingHandCursor)
+        self.batch_cancel_btn.setMinimumHeight(28)
+        self.batch_cancel_btn.clicked.connect(lambda: self._toggle_select_mode(False))
+        batch_layout.addWidget(self.batch_cancel_btn)
+        self.batch_bar.setVisible(False)
+        card_layout.addWidget(self.batch_bar)
 
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
@@ -487,7 +562,7 @@ class ModsPage(QWidget):
         return self.main.config.mods_path(self.main.selected_version)
 
     def _update_version_label(self) -> None:
-        version = self.main.selected_version or "未选择版本"
+        version = self.main.version_display(self.main.selected_version) or "未选择版本"
         isolated = bool(
             self.main.selected_version and self.main.config.version_isolation
         )
@@ -509,7 +584,9 @@ class ModsPage(QWidget):
             f"{'独立目录' if isolated else '公共目录'}"
         )
         if self.main.selected_version:
-            self.empty_title.setText(f"{self.main.selected_version} 的 mods 文件夹是空的")
+            self.empty_title.setText(
+                f"{self.main.version_display(self.main.selected_version)} 的 mods 文件夹是空的"
+            )
         else:
             self.empty_title.setText("抽屉里还没有 Mod")
         self.sub.setText(
@@ -549,6 +626,7 @@ class ModsPage(QWidget):
 
         self.count_label.setText(f"{len(visible)} / {len(self._mods)}")
         self._reflow_toolbar()
+        self._rows = []
         while self.list_layout.count() > 1:
             item = self.list_layout.takeAt(0)
             widget = item.widget()
@@ -558,6 +636,7 @@ class ModsPage(QWidget):
         if not self._mods:
             self.empty.setVisible(True)
             self.scroll.setVisible(False)
+            self._sync_batch_bar()
             return
         self.empty.setVisible(False)
         self.scroll.setVisible(True)
@@ -567,6 +646,7 @@ class ModsPage(QWidget):
             hint.setObjectName("Muted")
             hint.setAlignment(Qt.AlignCenter)
             self.list_layout.insertWidget(0, hint)
+            self._sync_batch_bar()
             return
 
         for mod in visible:
@@ -576,11 +656,151 @@ class ModsPage(QWidget):
             row.delete_requested.connect(self._delete_mod)
             row.update_requested.connect(self._update_one)
             row.details_requested.connect(self.main.open_mod_info)
+            row.selection_changed.connect(self._on_row_selected)
+            row.set_selectable(self._select_mode)
+            if mod.filename in self._selected:
+                row.set_selected(True)
+            self._rows.append(row)
             self.list_layout.insertWidget(self.list_layout.count() - 1, row)
         self.update_all_btn.setVisible(bool(self._updates))
         if self._updates:
             self.update_all_btn.setText(f"全部更新 ({len(self._updates)})")
         self._reflow_toolbar()
+        self._sync_batch_bar()
+
+    # ------------------------------------------------------------------
+    # 批量选择
+    # ------------------------------------------------------------------
+    def _toggle_select_mode(self, enabled: bool | None = None) -> None:
+        self._select_mode = (not self._select_mode) if enabled is None else bool(enabled)
+        if not self._select_mode:
+            self._selected.clear()
+        self.select_btn.setText("退出批量" if self._select_mode else "批量选择")
+        self.select_btn.setObjectName("Primary" if self._select_mode else "Ghost")
+        repolish(self.select_btn)
+        for row in self._rows:
+            row.set_selectable(self._select_mode)
+        self._sync_batch_bar()
+
+    def _on_row_selected(self, mod: ModInfo, selected: bool) -> None:
+        if selected:
+            self._selected.add(mod.filename)
+        else:
+            self._selected.discard(mod.filename)
+        self._sync_batch_bar()
+
+    def _select_all_visible(self) -> None:
+        if not self._rows:
+            return
+        target = {row.mod.filename for row in self._rows}
+        if self._selected >= target:
+            self._selected -= target
+            for row in self._rows:
+                row.set_selected(False)
+        else:
+            self._selected |= target
+            for row in self._rows:
+                row.set_selected(True)
+        self._sync_batch_bar()
+
+    def _sync_batch_bar(self) -> None:
+        count = len(self._selected)
+        self.batch_bar.setVisible(self._select_mode)
+        self.select_btn.setEnabled(bool(self._mods) or self._select_mode)
+        self.batch_label.setText(f"已选 {count} 个 Mod")
+        total = len(self._rows)
+        self.batch_all_btn.setText(
+            "取消全选" if total and self._selected >= {r.mod.filename for r in self._rows} else "全选"
+        )
+        for btn in (self.batch_delete_btn, self.batch_disable_btn):
+            btn.setEnabled(bool(count))
+
+    def _selected_mods(self) -> list[ModInfo]:
+        return [mod for mod in self._mods if mod.filename in self._selected]
+
+    def _batch_toggle(self, enabled: bool) -> None:
+        mods = self._selected_mods()
+        if not mods:
+            return
+        if (
+            self.main.game_running
+            and self.main._running_version == self.main.selected_version
+        ):
+            self.main.toast("游戏正在运行，请先关闭游戏再修改 Mod", "error")
+            return
+        changed = 0
+        failed = 0
+        for mod in mods:
+            if mod.enabled == enabled:
+                continue
+            try:
+                toggle_mod(mod)
+            except (OSError, ValueError):
+                failed += 1
+            else:
+                changed += 1
+        self._selected.clear()
+        self.refresh_mods()
+        verb = "启用" if enabled else "禁用"
+        if failed:
+            self.main.toast(f"已{verb} {changed} 个，{failed} 个失败", "error")
+        else:
+            self.main.toast(f"已{verb} {changed} 个 Mod", "success")
+
+    def _delete_selected(self) -> None:
+        if self._batch_worker is not None:
+            self.main.toast("已有删除任务正在进行", "info")
+            return
+        mods = self._selected_mods()
+        if not mods:
+            return
+        if (
+            self.main.game_running
+            and self.main._running_version == self.main.selected_version
+        ):
+            self.main.toast("游戏正在运行，请先关闭游戏再删除 Mod", "error")
+            return
+        names = "\n".join(mod.filename for mod in mods[:12])
+        if len(mods) > 12:
+            names += f"\n… 等共 {len(mods)} 个文件"
+        dialog = ConfirmDialog(
+            self,
+            "删除所选 Mod",
+            f"确定删除选中的 {len(mods)} 个 Mod 吗？"
+            "文件会移入系统回收站，可在回收站恢复。",
+            primary_text=f"移入回收站（{len(mods)}）",
+            secondary_text="取消",
+            icon_name="trash",
+            icon_color=colors()["red"],
+            details=names,
+        )
+        if not dialog.exec():
+            return
+        worker = BatchDeleteWorker([mod.path for mod in mods], self)
+        self._batch_worker = worker
+        worker.finished.connect(self._on_batch_deleted)
+        self.main.set_status(f"正在删除 {len(mods)} 个 Mod…", "busy")
+        worker.start()
+
+    def _on_batch_deleted(self, done: list, failed: list) -> None:
+        self._batch_worker = None
+        parent_dir = None
+        for path in done:
+            parent_dir = Path(path).parent
+            forget_mod_meta(Path(path).parent, Path(path).name)
+            self._updates.pop(Path(path).name, None)
+        self._selected.clear()
+        self.refresh_mods()
+        if failed:
+            self.main.set_status(f"删除完成：{len(done)} 成功，{len(failed)} 失败", "error")
+            self.main.toast(
+                f"已删除 {len(done)} 个，{len(failed)} 个失败：{failed[0][1]}", "error"
+            )
+        else:
+            self.main.set_status(f"已删除 {len(done)} 个 Mod", "success")
+            self.main.toast(f"{len(done)} 个 Mod 已移入回收站", "success")
+        if parent_dir is not None:
+            self._check_health(auto=True)
 
     def _game_context(self) -> tuple[str, str]:
         version_id = self.main.selected_version or ""

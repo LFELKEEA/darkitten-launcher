@@ -375,8 +375,24 @@ def sync_site_version(version: str) -> None:
     except (OSError, ValueError):
         pass
     if previous and previous != version:
-        # 精确替换上一版版本号，避免误伤页面里的 Minecraft 版本号。
-        text = text.replace(previous, version)
+        # 只改被版本号上下文包住的那些位置，避免把「Forge 1.20.1 可接管游戏」
+        # 或「适合 1.20.1 及更早版本的更新器」这类 Minecraft 版本说明一起换掉。
+        def _swap(match: re.Match[str]) -> str:
+            return match.group(1) + version + match.group(2)
+
+        for pattern in (
+            r"(data-version>)" + re.escape(previous) + r"(<)",
+            r"(DarkittenLauncher-)" + re.escape(previous) + r"(-source\.)",
+            r"(DKL-)" + re.escape(previous) + r"(-update\.)",
+            r"(name=\"version\" value=\")" + re.escape(previous) + r"(\")",
+        ):
+            text = re.sub(pattern, _swap, text)
+        # 发布标题里的版本号形如「v1.20.1」，只认紧跟在 v 后面的那一个。
+        text = re.sub(
+            r"(<span class=\"release-v\">v)" + re.escape(previous) + r"(<)",
+            _swap,
+            text,
+        )
     else:
         text = re.sub(r"1\.(?:9|10)\.\d+", version, text)
     index.write_text(text, encoding="utf-8")

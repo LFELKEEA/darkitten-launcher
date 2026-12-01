@@ -174,15 +174,39 @@ def _mod_candidates(source_dir: Path) -> list[ModCandidate]:
     return result
 
 
-def _content_id(resolved: ResolvedVersion | None, fallback: str) -> str:
-    """内容（存档/Mod/配置）实际所在的版本 ID。"""
+def _is_loader_profile(game_dir: Path, resolved: ResolvedVersion) -> bool:
+    """该版本是否只描述加载器，自身没有游戏目录。"""
+    if not resolved.loader:
+        return False
+    parent_id = str((resolved.raw or {}).get("inheritsFrom") or "")
+    if not parent_id:
+        return False
+    try:
+        parent = resolve_version(game_dir, parent_id)
+    except Exception:
+        return False
+    return not parent.loader
+
+
+def content_version_id(
+    game_dir: Path, resolved: ResolvedVersion | None, fallback: str = ""
+) -> str:
+    """内容（存档/Mod/配置）实际所在的版本目录名。
+
+    与 ``MainWindow.launch_profile`` 的 ``instance_id`` 同一套规则：纯加载器
+    profile 自身不带游戏目录，内容在它继承的原版版本目录里；其余版本——包括
+    PCL/HMCL 导出的全合并实例——游戏就跑在自己的目录里。用 ``base_version``
+    反推会把全合并实例指向不存在的 ``versions/1.21.4``，迁移时扫到 0 个文件。
+    """
     if resolved is None:
         return fallback
-    try:
-        base = base_version(resolved)
-    except Exception:
-        base = ""
-    return base or fallback
+    if _is_loader_profile(game_dir, resolved):
+        try:
+            base = base_version(resolved)
+        except Exception:
+            base = ""
+        return base or fallback
+    return resolved.id or fallback
 
 
 def _bound_loader(
@@ -240,11 +264,11 @@ def collect_migration_plan(
         except Exception as exc:
             raise MigrationError(f"无法读取目标版本 {target_id}：{exc}") from exc
 
-    source_content = _content_id(source_resolved, source_id)
+    source_content = content_version_id(game_dir, source_resolved, source_id)
     if content_id:
         target_content = content_id
     elif target_resolved is not None:
-        target_content = _content_id(target_resolved, target_id)
+        target_content = content_version_id(game_dir, target_resolved, target_id)
     else:
         target_content = source_content
 

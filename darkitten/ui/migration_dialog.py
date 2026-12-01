@@ -60,7 +60,7 @@ class MigrationDialog(StyledDialog):
         self._plan = None
         self._loader_error = ""
         self._summaries = {
-            v.id: v for v in main.versions if not v.error
+            v.id: v for v in main.versions
         }
 
         intro = QLabel(
@@ -273,15 +273,10 @@ class MigrationDialog(StyledDialog):
     # ------------------------------------------------------------------
     def _populate_sources(self, preferred: str) -> None:
         self.source_combo.blockSignals(True)
-        for summary in self.main.versions:
+        for summary in self.main.game_version_summaries():
             if summary.error:
                 continue
-            label = summary.id
-            if summary.loader:
-                label += f" · {summary.loader}"
-            elif summary.type_name:
-                label += f" · {summary.type_name}"
-            self.source_combo.addItem(label, summary.id)
+            self.source_combo.addItem(self.main.version_label(summary), summary.id)
         if not self.source_combo.count():
             self.source_combo.addItem("没有可迁移的版本", "")
         index = self.source_combo.findData(preferred)
@@ -292,7 +287,7 @@ class MigrationDialog(StyledDialog):
         self.source_combo.setCurrentIndex(index)
         self.source_combo.blockSignals(False)
         self._populate_targets()
-        if not self.main.versions:
+        if not self.main.game_version_summaries():
             self.empty_label.setText(
                 "还没有安装版本。先到“下载”页面安装游戏，再回来迁移。"
             )
@@ -304,16 +299,14 @@ class MigrationDialog(StyledDialog):
         self.target_combo.blockSignals(True)
         self.target_combo.clear()
         candidates = [
-            v for v in self.main.versions if not v.error and v.id != source
+            v
+            for v in self.main.game_version_summaries()
+            if not v.error and v.id != source
         ]
         for summary in candidates:
-            label = summary.id
-            if summary.loader:
-                label += f" · {summary.loader}"
-            elif summary.type_name:
-                label += f" · {summary.type_name}"
+            label = self.main.version_label(summary)
             if summary.id == self.main.selected_version:
-                label += "  ·  当前选中"
+                label += " · 当前选中"
             self.target_combo.addItem(label, summary.id)
         if not candidates:
             self.target_combo.addItem("没有其他已安装版本", "")
@@ -518,13 +511,13 @@ class MigrationDialog(StyledDialog):
             if count
         )
         lines = [
-            f"源：{plan.source_id}（MC {plan.source_mc}"
+            f"源：{self.main.version_display(plan.source_id)}（MC {plan.source_mc}"
             + (f" · {plan.source_loader}" if plan.source_loader else "")
             + "）"
         ]
         if target_id:
             lines.append(
-                f"目标：{plan.target_id}（MC {plan.target_mc}"
+                f"目标：{self.main.version_display(plan.target_id)}（MC {plan.target_mc}"
                 + (f" · {plan.target_loader}" if plan.target_loader else "")
                 + "）"
             )

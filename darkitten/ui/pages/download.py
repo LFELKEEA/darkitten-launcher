@@ -14,8 +14,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ...packs import PackError, unique_version_id
+from ...versions import VersionError, clone_version_folder
 from ...workers import ManifestWorker
 from .. import icons
+from ..dialogs import TextInputDialog
 from ..widgets import (
     Card,
     ChibiCompanion,
@@ -113,6 +116,7 @@ class DownloadPage(QWidget):
         self._entries: list[dict] = []
         self._rows: dict[str, DownloadVersionRow] = {}
         self._selected = ""
+        self._duplicate_target = ""
         self._filter = "all"
         self._limit = 70
         self._worker: ManifestWorker | None = None
@@ -357,6 +361,17 @@ class DownloadPage(QWidget):
         self.cancel_btn.setVisible(False)
         self.cancel_btn.clicked.connect(self._cancel_install)
         actions.addWidget(self.cancel_btn)
+        self.duplicate_btn = QPushButton("新建副本")
+        self.duplicate_btn.setObjectName("Secondary")
+        self.duplicate_btn.setCursor(Qt.PointingHandCursor)
+        self.duplicate_btn.setMinimumSize(124, 42)
+        self.duplicate_btn.setToolTip(
+            "再装一个同样的版本，可以各自绑定加载器、各自保存存档和 Mod"
+        )
+        self.duplicate_btn.setIcon(icons.icon("copy", colors()["accent"], 16))
+        self.duplicate_btn.setVisible(False)
+        self.duplicate_btn.clicked.connect(self._duplicate_selected)
+        actions.addWidget(self.duplicate_btn)
         self.install_btn = QPushButton("安装此版本")
         self.install_btn.setObjectName("Primary")
         self.install_btn.setCursor(Qt.PointingHandCursor)
@@ -574,6 +589,8 @@ class DownloadPage(QWidget):
         repolish(self.install_state)
         self.install_btn.setText("补全 / 校验文件" if installed else "安装此版本")
         self.install_btn.setEnabled(not self.main.install_active)
+        self.duplicate_btn.setVisible(installed)
+        self.duplicate_btn.setEnabled(not self.main.install_active)
         self._update_cancel_button()
         self.progress_box.setVisible(False)
         self.log.clear()
@@ -600,12 +617,64 @@ class DownloadPage(QWidget):
             verify=installed,
         )
 
+    def _duplicate_selected(self) -> None:
+        if not self._selected:
+            return
+        if self.main.install_active:
+            self.main.toast("已有安装任务正在进行", "info")
+            return
+        source_id = self._selected
+        if source_id not in {v.id for v in self.main.versions}:
+            self.main.toast("请先安装这个版本，再创建副本", "info")
+            return
+        game_dir = self.main.config.game_path
+        default_id = unique_version_id(game_dir, f"{source_id}-副本")
+        dialog = TextInputDialog(
+            self.main,
+            "新建版本副本",
+            f"以 {self.main.version_display(source_id)} 为模板再建一个独立实例。"
+            "两个实例各自绑定加载器、各自保存存档和 Mod，已下载的文件不会重复下载。",
+            default_id,
+            button_text="创建副本",
+            max_length=64,
+            placeholder="新版本名称",
+            player_name=False,
+        )
+        if not dialog.exec():
+            return
+        new_id = dialog.value().strip()
+        if not new_id:
+            return
+        try:
+            clone_version_folder(game_dir, source_id, new_id)
+        except (VersionError, PackError) as exc:
+            self.main.toast(f"创建副本失败：{exc}", "error")
+            return
+        try:
+            self.main.config.bind_loader(new_id, self.main.config.loader_for(source_id))
+            self.main.config.save()
+        except Exception:
+            pass
+        self.main.refresh_versions()
+        self.main.select_version(new_id)
+        self._duplicate_target = new_id
+        self.progress.setValue(0)
+        self.progress_text.setText("正在准备副本…")
+        self.progress_box.setVisible(True)
+        self.log.clear()
+        self.main.begin_install(
+            new_id,
+            verify=True,
+            success_callback=lambda: self.main.toast(f"副本 {new_id} 已就绪", "success"),
+        )
+
     def _on_install_started(self, version_id: str) -> None:
-        if version_id == self._selected:
+        if version_id == self._selected or version_id == self._duplicate_target:
             self.progress_box.setVisible(True)
             self.progress.setValue(0)
             self.progress_text.setText("准备安装…")
             self.install_btn.setEnabled(False)
+            self.duplicate_btn.setEnabled(False)
         self._update_cancel_button()
 
     def _update_cancel_button(self) -> None:

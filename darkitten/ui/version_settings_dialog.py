@@ -25,7 +25,7 @@ class VersionSettingsDialog(StyledDialog):
         summary = next((v for v in main.versions if v.id == version_id), None)
         super().__init__(
             main,
-            f"版本设置 · {version_id or '未选择版本'}",
+            f"版本设置 · {main.version_display(version_id) or '未选择版本'}",
             "settings",
             width=580,
         )
@@ -87,12 +87,23 @@ class VersionSettingsDialog(StyledDialog):
         info_layout.setSpacing(6)
         head = QHBoxLayout()
         head.setSpacing(7)
-        title = QLabel(summary.id)
+        display = main.version_display(summary.id)
+        title = QLabel(display or summary.id)
         title.setStyleSheet("font-weight: 700; font-size: 14px;")
         head.addWidget(title)
-        head.addWidget(badge(summary.type_name, "green" if summary.type == "release" else "orange"))
-        if summary.loader:
-            head.addWidget(badge(summary.loader, "purple"))
+        bound = main.loader_profile_for(summary.id)
+        kind = (bound.loader if bound else "") or summary.loader
+        if kind:
+            head.addWidget(badge(kind, "purple"))
+        else:
+            head.addWidget(
+                badge(
+                    summary.type_name,
+                    "green" if summary.type == "release" else "orange",
+                )
+            )
+        if display and display != summary.id:
+            head.addWidget(badge(summary.id, "gray"))
         head.addStretch(1)
         info_layout.addLayout(head)
         meta = QLabel(

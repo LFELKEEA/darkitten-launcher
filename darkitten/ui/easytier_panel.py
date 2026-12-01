@@ -525,11 +525,7 @@ class EasyTierPanel(QWidget):
         self.version_combo.blockSignals(True)
         self.version_combo.clear()
         for summary in versions:
-            kind = summary.loader or summary.type_name or ""
-            label = f"{summary.id} · {kind}" if kind else summary.id
-            if summary.error:
-                label += "（文件异常）"
-            self.version_combo.addItem(label, summary.id)
+            self.version_combo.addItem(self.main.version_label(summary), summary.id)
         if versions:
             index = self.version_combo.findData(preferred)
             if index < 0:
@@ -554,11 +550,9 @@ class EasyTierPanel(QWidget):
         self.host_version_combo.blockSignals(True)
         self.host_version_combo.clear()
         for summary in versions:
-            kind = summary.loader or summary.type_name or ""
-            display = self.main.config.version_name(summary.id) or summary.id
-            label = f"{display} · {kind}" if kind else display
+            label = self.main.version_label(summary)
             self.host_version_combo.addItem(label, summary.id)
-            if display != summary.id:
+            if self.main.version_display(summary.id) != summary.id:
                 index = self.host_version_combo.count() - 1
                 self.host_version_combo.setItemData(
                     index, f"内部版本：{summary.id}", Qt.ToolTipRole

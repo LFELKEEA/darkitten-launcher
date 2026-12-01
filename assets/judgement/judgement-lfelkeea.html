@@ -2265,6 +2265,8 @@ function updateAttack(dt) {
       } else if (p.invuln <= 0) {
         b.hit = true;
         hurt(a.brutal ? 3 : (difficulty === 1 ? 2 : 1), false, p);
+        // 致死时 die() 会把 beams 换成新数组，循环里的 i 立刻失效
+        if (state !== 'attack') return;
       }
     }
   }
@@ -2308,6 +2310,7 @@ function updateAttack(dt) {
   }
 
   /* ---- spawn ---- */
+  tickDevilEye(a, dt);
   a.spawnT -= dt;
   if (a.spawnT <= 0 && a.t < a.dur - 0.5) {
     spawnForAttack(a);
@@ -2595,7 +2598,12 @@ function updateWheels(dt) {
         const ang = w.ang + k * Math.PI * 2 / w.arms;
         const arm = wheelArm(w, ang);
         const endD = (arm.len + 8) * grow;
-        const startD = Math.min(22, endD * 0.55);
+        // 判定要从毂心一路覆盖到骨尖：留出 22px 的内圈会让站在正中的红心
+        // 完全免疫，风车就退化成站桩关，与"别停下"的设计相反。
+        // 毂心安全区只要小于红心宽度（12px）就够，8px 既不能站桩免疫，
+        // 也留了一点容错，不至于四臂全封变成必死。
+        const hub = w.hubR != null ? w.hubR : 0;
+        const startD = Math.min(hub, endD * 0.55);
         const steps = Math.max(3, Math.ceil((endD - startD) / 5));
         for (let j = 0; j <= steps; j++) {
           const d = startD + (endD - startD) * (j / steps);
@@ -2750,6 +2758,85 @@ function spawnBoneWall(ai, b, edge, opts) {
   return { edge, gaps, gapW, depth };
 }
 
+// 恶魔眼干扰：框内光束 + 框外魔瞳。只在弹幕单调的回合里当"调味"，
+// 不从场地这一头扫到那一头，否则会把主弹幕的读条完全盖掉。
+function spawnDevilEye(a, ai, b, opts) {
+  opts = opts || {};
+  const width = a.brutal ? 42 : (a.hard ? 36 : 32);
+  // 要配侧边骨墙的回合必须是竖光：横光贴着上下边缘，压侧墙没有意义
+  const vertical = (opts.center || opts.aim) ? true : (opts.edge ? Math.random() < 0.8 : Math.random() < 0.62);
+  const lo = vertical ? b.x + 18 : b.y + 14;
+  const hi = (vertical ? b.x + b.w - 18 : b.y + b.h - 14) - width;
+  // 要求"中间有激光、两边没有"的回合直接钉在场中央，别靠随机数撞运气
+  let pos = (opts.center && vertical)
+    ? clamp(b.x + (b.w - width) / 2, lo, Math.max(lo, hi))
+    : rand(lo, Math.max(lo, hi));
+  // 瞄准光：直接压在灵魂当前所在的那一条上，逼它换位。
+  // 不配骨墙，所以换位距离短，适合螺旋球、坠落这种已经在跑的回合。
+  if (opts.aim && !opts.center) {
+    const p = soulForArena(ai);
+    if (p) {
+      const s = soulPos(p);
+      pos = clamp((vertical ? s.x : s.y) - width / 2, lo, Math.max(lo, hi));
+    }
+  }
+  beams.push({
+    dir: vertical
+      ? (Math.random() < 0.5 ? 'top' : 'bottom')
+      : (Math.random() < 0.5 ? 'left' : 'right'),
+    pos, width, arena: ai,
+    warn: opts.warn != null ? opts.warn : (a.brutal ? 0.5 : (a.hard ? 0.66 : 0.86)),
+    fire: a.brutal ? 0.32 : 0.26,
+    t: 0, hit: false
+  });
+  Sound.blaster();
+
+  // 竖光正好钉在场地中间、左右两侧都空着的时候，再从一侧压一排骨墙：
+  // 中间不能站着看戏，必须斜着往缺口挪
+  if (!opts.edge || !vertical) return;
+  const center = pos + width / 2;
+  if (Math.abs(center - (b.x + b.w / 2)) > b.w * 0.18) return;
+  const side = Math.random() < 0.5 ? 'left' : 'right';
+  spawnBoneWall(ai, b, side, {
+    gaps: 1,
+    depth: a.brutal ? 54 : (a.hard ? 46 : 38),
+    gapW: a.brutal ? 66 : (a.hard ? 76 : 88),
+    delay: a.brutal ? 0.4 : (a.hard ? 0.5 : 0.62),
+    holdMax: a.brutal ? 0.5 : 0.6
+  });
+  Sound.boneWall();
+}
+
+// 这些回合本身只有单向弹幕，靠固定节奏补一道恶魔眼，逼玩家横竖换位。
+// edge 为真时追加"中间竖光 + 单侧骨墙"的组合（第三回合那种白区）。
+const DEVIL_EYE_ROUNDS = {
+  bones:    { first: 2.6, cd: 3.2, edge: false },
+  claw:     { first: 3.0, cd: 3.8, edge: false },
+  rain:     { first: 2.2, cd: 3.0, edge: true, center: true },
+  shards:   { first: 3.0, cd: 4.0, edge: true },
+  ricochet: { first: 3.2, cd: 4.4, edge: false },
+  bisect:   { first: 3.0, cd: 4.2, edge: true },
+  requiem:  { first: 3.4, cd: 4.6, edge: true },
+  blueorange:{ first: 1.8, cd: 2.0, aim: true, warn: 0.98 },
+  whip:     { first: 1.8, cd: 1.9, cdH: 2.6, aim: true, warn: 0.98 },
+  spiral:   { first: 2.4, cd: 3.0, cdH: 5.2, aim: true, warn: 1.05 },
+  fall:     { first: 3.2, cd: 3.8, cdH: 6.4, aim: true, warn: 1.15 },
+  final:    { first: 2.0, cd: 2.2, aim: true, warn: 0.95 }
+};
+
+function tickDevilEye(a, dt) {
+  const cfg = DEVIL_EYE_ROUNDS[a.id];
+  if (!cfg) return;
+  if (a.eyeT == null) a.eyeT = cfg.first;
+  a.eyeT -= dt;
+  if (a.eyeT > 0) return;
+  a.eyeT = a.brutal ? (cfg.cdB || cfg.cd * 0.62)
+    : (a.hard ? (cfg.cdH || cfg.cd * 0.82) : cfg.cd);
+  for (let ai = 0; ai < arenaBoxes.length; ai++) {
+    spawnDevilEye(a, ai, arenaBoxes[ai], cfg);
+  }
+}
+
 function spawnForAttack(a) {
   for (let ai = 0; ai < arenaBoxes.length; ai++) {
     spawnOne(a, arenaBoxes[ai], ai);
@@ -2778,9 +2865,16 @@ function spawnOne(a, b, ai) {
   const brutal = a.brutal;
 
   if (a.id === 'bones') {
-    const gap = Math.min(brutal ? 52 : (hard ? 62 : 82), b.h - 58);
-    const speed = brutal ? 300 : (hard ? 220 : 165);
-    const gy = b.y + 20 + Math.random() * Math.max(8, b.h - gap - 38);
+    // 缺口贴着场地最上端和最下端交替，两道墙都实打实压过中线：
+    // 站在正中间必然被扫到，只能跟着缺口上下跑。
+    // 换位距离是两个缺口中心的间隔（约 b.h-gap），灵魂要 (b.h-gap)/speed 秒才跑得过去；
+    // 所以墙间隔必须留够这个时间，否则玩家再准也来不及，等于必死。
+    const gap = Math.min(brutal ? 44 : (hard ? 62 : 52), b.h - 24);
+    const speed = brutal ? 300 : (hard ? 235 : 190);
+    const top = (Math.floor(a.next++ / 2) % 2) === 0;
+    const gy = top
+      ? b.y + 8 + rand(0, 2)
+      : b.y + b.h - 8 - gap - rand(0, 2);
     bullets.push({ kind: 'bone', arena: ai, x: b.x + b.w + 12, y: b.y, w: 15, h: gy - b.y, vx: -speed, vy: 0, color: 'white' });
     bullets.push({ kind: 'bone', arena: ai, x: b.x + b.w + 12, y: gy + gap, w: 15, h: b.y + b.h - (gy + gap), vx: -speed, vy: 0, color: 'white' });
     if (hard) {
@@ -2791,7 +2885,7 @@ function spawnOne(a, b, ai) {
       bullets.push({ kind: 'bone', arena: ai, x: b.x + b.w + 132, y: b.y, w: 12, h: gy2 - b.y, vx: -speed, vy: 0, color: 'white' });
       bullets.push({ kind: 'bone', arena: ai, x: b.x + b.w + 132, y: gy2 + gap, w: 12, h: b.y + b.h - (gy2 + gap), vx: -speed, vy: 0, color: 'white' });
     }
-    a.spawnT = brutal ? 0.28 : (hard ? 0.36 : 0.55);
+    a.spawnT = brutal ? 0.28 : (hard ? 0.58 : 0.55);
     Sound.menu();
   }
 
@@ -3344,6 +3438,9 @@ function spawnOne(a, b, ai) {
       // 8 根骨臂把外圈缝隙压到 45°（间隔 0.5s），灵魂速度根本追不上，
       // 只能缩在毂心那个不到 12px 的核里——那不是可玩的路子。
       life: brutal ? 4.6 : (hard ? 2.85 : 4.0),
+      // 毂心判定半径：原来的 22px 内圈比红心还大，站在正中完全免疫，
+      // 风车就只是"站着看"。压到 8px 之后骨臂能扫到中心，站桩必中。
+      hubR: 8,
       flash: 0
     });
     if (brutal && Math.random() < 0.5) {
@@ -3352,6 +3449,7 @@ function spawnOne(a, b, ai) {
         hw: b.w * 0.3, hh: b.h * 0.55,
         arms: 3, ang: rand(0, Math.PI * 2),
         speed: -dir * 2.1, thick: 7,
+        hubR: 8,
         t: 0, life: 3.6, flash: 0
       });
     }

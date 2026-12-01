@@ -174,11 +174,7 @@ class ModSyncDialog(StyledDialog):
         self.version_combo.blockSignals(True)
         self.version_combo.clear()
         for summary in versions:
-            kind = summary.loader or summary.type_name or ""
-            label = f"{summary.id} · {kind}" if kind else summary.id
-            if summary.error:
-                label += "（文件异常）"
-            self.version_combo.addItem(label, summary.id)
+            self.version_combo.addItem(self.main.version_label(summary), summary.id)
         if not versions:
             self.version_combo.addItem("未安装游戏版本", "")
         target = str(preferred or "")

@@ -113,6 +113,25 @@ class PlanDirTests(unittest.TestCase):
         self.assertFalse(plan.same_dir)
         self.assertEqual(plan.target_mc, "1.21.4")
 
+    def test_merged_export_uses_its_own_dir(self):
+        """PCL/HMCL 导出的全合并实例没有 inheritsFrom，游戏跑在自己的目录里。"""
+        merged = "1.21.4-Fabric 0.16.10"
+        _write_version(
+            self.game,
+            merged,
+            {
+                "id": merged,
+                "clientVersion": "1.21.4",
+                "mainClass": "net.fabricmc.loader.impl.launch.knot.KnotClient",
+                "libraries": [{"name": "net.fabricmc:fabric-loader:0.16.10"}],
+            },
+        )
+        (self.game / "versions" / merged / "mods").mkdir(parents=True, exist_ok=True)
+        plan = migration.collect_migration_plan(self.game, merged, "1.21.4", ["mods"])
+        self.assertEqual(plan.source_dir, self.game / "versions" / merged)
+        self.assertEqual(plan.source_mc, "1.21.4")
+        self.assertFalse(plan.same_dir)
+
 
 class ModMigrationTests(unittest.TestCase):
     def setUp(self) -> None:

@@ -35,7 +35,9 @@ class LoaderDialog(StyledDialog):
         self._install_worker: LoaderInstallWorker | None = None
         self._task = None
         self._bases = [
-            v for v in main.versions if not v.loader and not v.error
+            v
+            for v in main.game_version_summaries()
+            if not v.loader and not v.error
         ]
 
         intro = QLabel(
@@ -150,7 +152,9 @@ class LoaderDialog(StyledDialog):
         self.base_combo.blockSignals(True)
         for summary in self._bases:
             label = summary.id
-            if summary.type_name:
+            if summary.loader:
+                label += f" · {summary.loader}"
+            elif summary.type_name:
                 label += f" · {summary.type_name}"
             self.base_combo.addItem(label, summary.id)
         preferred = self.main.selected_version

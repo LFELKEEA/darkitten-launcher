@@ -455,6 +455,78 @@ def version_json_path(game_dir: Path, version_id: str) -> Path:
     return game_dir / "versions" / version_id / f"{version_id}.json"
 
 
+def clone_version_folder(
+    game_dir: Path, source_id: str, new_id: str
+) -> Path:
+    """以 source_id 为模板新建一个版本实例目录，不下载任何文件。
+
+    新实例写成原版风格的清单（``id`` + ``inheritsFrom``），这样
+    ``scan_versions`` 不会把它当成加载器配置，两个实例可以各自绑定
+    不同加载器、各自独立保存存档与 Mod。
+    """
+    game_dir = Path(game_dir)
+    source_id = str(source_id or "").strip()
+    new_id = str(new_id or "").strip()
+    if not source_id or not new_id:
+        raise VersionError("缺少版本名称")
+    if source_id == new_id:
+        raise VersionError("新版本名称不能和原版本相同")
+    target = game_dir / "versions" / new_id
+    if target.exists() or find_version_json(game_dir, new_id) is not None:
+        raise VersionError(f"版本 {new_id} 已存在")
+
+    resolved = resolve_version(game_dir, source_id)
+    base = base_version(resolved)
+    # 只有「纯官方清单」才让副本继承父版本。全合并实例（PCL / HMCL
+    # 导出）自带 mainClass 与加载器库，写成 inheritsFrom 会把这些内容
+    # 丢掉，副本直接启动不了。
+    raw = resolved.raw
+    self_contained = bool(str(raw.get("inheritsFrom") or "").strip()) or any(
+        isinstance(lib.get("name"), str) and ":" in str(lib.get("name"))
+        for lib in (raw.get("libraries") or [])
+        if isinstance(lib, dict)
+    )
+    parent_exists = (
+        not self_contained
+        and bool(base)
+        and find_version_json(game_dir, base) is not None
+    )
+
+    payload: dict[str, Any] = {
+        "id": new_id,
+        "type": resolved.type or "release",
+        "releaseTime": resolved.release_time or "",
+    }
+    if parent_exists:
+        payload["inheritsFrom"] = base
+        payload["clientVersion"] = base
+    else:
+        # 自包含实例（PCL/HMCL 合并导出）没有父级可继承，把源实例的
+        # 启动要素原样搬过来，只换 id。
+        for key in (
+            "clientVersion",
+            "assets",
+            "assetIndex",
+            "downloads",
+            "libraries",
+            "arguments",
+            "minecraftArguments",
+            "mainClass",
+            "javaVersion",
+            "logging",
+        ):
+            value = resolved.raw.get(key)
+            if value not in (None, "", [], {}):
+                payload[key] = value
+
+    target.mkdir(parents=True, exist_ok=True)
+    json_path = version_json_path(game_dir, new_id)
+    json_path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    return target
+
+
 def _version_json_payload(path: Path) -> dict[str, Any] | None:
     """读取并判断一个 JSON 是否像版本清单，不像就返回 None。"""
     try:
