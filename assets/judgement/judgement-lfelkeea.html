@@ -666,6 +666,7 @@ let box = { ...BOX };
 let arenaBoxes = [box];
 let bullets = [];
 let beams = [];
+let aimLines = [];
 let lashes = [];
 let wheels = [];
 let effects = [];
@@ -812,6 +813,7 @@ function spareReady() {
 function clearBattleField() {
   bullets = [];
   beams = [];
+  aimLines = [];
   lashes = [];
   wheels = [];
   shots = [];
@@ -1693,6 +1695,13 @@ function shieldBlock(p, b) {
   let side;
   if (b.kind === 'beam') {
     side = b.dir === 'top' ? 0 : b.dir === 'bottom' ? 2 : b.dir === 'left' ? 3 : 1;
+    // 光束是一条贯穿整场的光带，没有"接近"这回事：朝向对了就整条挡下。
+    // 原来这里靠 b.x/b.y 是 undefined 让 dist 变 NaN 才侥幸通过距离检查，
+    // 现在写明白，免得以后改动一不小心把绿魂变成"必吃激光"。
+    if (side !== p.gdir) return false;
+    p.shieldFlash = 0.3;
+    Sound.block();
+    return true;
   } else {
     const cx = b.kind === 'bone' ? b.x + b.w / 2 : b.x;
     const cy = b.kind === 'bone' ? b.y + b.h / 2 : b.y;
@@ -1722,6 +1731,11 @@ function bulletHits(b, p) {
     const sp = soulPos(p);
     const nx = clamp(sp.x, b.x - r, b.x + r);
     const ny = clamp(sp.y, b.y - r, b.y + r);
+    // 绿魂只有 12x10 的判定盒而弹速最快 262px/s，一帧就走 4.3px，
+    // 原判定允许"贴着身后 6px"也算命中，等于把穿过判定拉成一条 12px 长的胶带。
+    // 绿魂不能移动躲不了，所以这里改成严格穿过：圆心到灵魂中心的距离
+    // 必须真的小于半径，穿过之后不再追认。
+    if (p.mode === 'green') return dist(sp.x, sp.y, b.x, b.y) < r + 3;
     return dist(sp.x, sp.y, nx, ny) < 6;
   }
   return false;
@@ -2038,7 +2052,7 @@ const ATTACK_META = {
   blasters:   { dur: 16,   spawn: 0.62, hint: '恶魔之眼正在凝视——离开光束', heavy: true },
   spiral:     { dur: 16,   spawn: 0.07, hint: '毛线球在绕圈——跟着缝隙走' },
   dual:       { dur: 17.5, spawn: 0.66, hint: 'WASD 控制左心　方向键 / 小键盘 控制右心' },
-  green:      { dur: 17.5, spawn: 0.62, hint: '↑↓←→ 转动猫爪护盾，挡住四面射来的弹幕' },
+  green:      { dur: 17.5, spawn: 0.62, hint: '↑↓←→ 转动猫爪护盾　绿色箭头指哪边，就把盾转到哪边', nomix: true },
   claw:       { dur: 16.5, spawn: 0.55, hint: '猫爪会从框外扑进来，别停下' },
   whip:       { dur: 17.5, spawn: 0.92, hint: '恶魔尾巴从场外甩进来' },
   laser:      { dur: 19,   spawn: 1.35, hint: '屏幕外的魔瞳盯上你了——找到空隙', heavy: true },
@@ -2098,6 +2112,7 @@ function beginAttack(id, noSwitch) {
 
   bullets = [];
   beams = [];
+  aimLines = [];
   lashes = [];
   wheels = [];
   shots = [];
@@ -2210,7 +2225,7 @@ function setupThirdMix(a) {
 const SWITCH_TO = {
   bones: 'blasters', claw: 'laser', rain: 'palisade', blueorange: 'rain',
   blasters: 'bones', dual: 'laser', whip: 'palisade', ricochet: 'blasters',
-  palisade: 'laser', spiral: 'laser', green: 'rain', fall: 'blasters',
+  palisade: 'laser', spiral: 'laser', fall: 'blasters',
   shards: 'claw', drift: 'laser', gravity: 'palisade',
   orange: 'blueorange', yellow: 'rain', laser: 'palisade', requiem: 'laser',
   bisect: 'blasters', carousel: 'laser', final: 'palisade'
@@ -2245,6 +2260,8 @@ function updateAttack(dt) {
   for (let i = beams.length - 1; i >= 0; i--) {
     const b = beams[i];
     b.t += dt;
+    // 绿魂光柱会横向滑到灵魂身上再停住（见 greenSlide）
+    if (b.from != null) greenSlide(b);
     if (b.t > b.warn + b.fire + 0.2) { beams.splice(i, 1); continue; }
     if (b.t >= b.warn && b.t < b.warn + b.fire && !b.hit) {
       const p = soulForArena(b.arena || 0);
@@ -2315,6 +2332,10 @@ function updateAttack(dt) {
   a.spawnT -= dt;
   if (a.spawnT <= 0 && a.t < a.dur - 0.5) {
     spawnForAttack(a);
+  }
+  for (let i = aimLines.length - 1; i >= 0; i--) {
+    aimLines[i].t -= dt;
+    if (aimLines[i].t <= 0) aimLines.splice(i, 1);
   }
   if (a.mix && a.t < a.dur - 1.2) {
     a.mixT -= dt;
@@ -2932,7 +2953,9 @@ const PINCER_ROUNDS = {
   whip:     { first: 6.2, cd: 8.4, cdH: 7.2, axis: 'v' },
   ricochet: { first: 5.2, cd: 7.6, cdH: 6.4, axis: 'vh' },
   blueorange:{ first: 6.0, cd: 8.2, cdH: 7.0, axis: 'h' },
-  green:    { first: 5.6, cd: 7.8, cdH: 6.6, axis: 'vh' },
+  // green 刻意不在此列：绿魂不能移动，横向贯穿光束会把整个灵魂包在光带里，
+  // 而光束的 dir 决定只认左或只认右一面盾，玩家在画面上根本分不出该按哪个方向，
+  // 再加上对侧骨墙逼人横移，这个回合就变成了纯运气。绿魂的威胁全部走 green 自己的生成器。
   // 本身就是骨墙/烙印的回合，缺的是激光那一条轴
   palisade: { first: 3.4, cd: 5.4, cdH: 4.4, axis: 'vh' },
   carousel: { first: 3.6, cd: 5.6, cdH: 4.6, axis: 'vh' },
@@ -2952,7 +2975,99 @@ function tickPincer(a, dt) {
   }
 }
 
+/* ---- 绿魂：单向波 + 定点光束 ---- */
+// 绿魂不能移动，只能转盾，所以这个回合的威胁必须同时满足两条硬约束，
+// 否则就是玩家在抱怨的两种东西：
+//   1. 每一发都必须真的穿过灵魂 —— 打得到、也挡得住；
+//      偏移超过 34px 的弹幕连护盾都摸不到，纯粹是装饰。
+//   2. 同一时刻只许有一个方向，并且方向要提前画出来 ——
+//      盾只有一面，"四面同时来"就等于必死。
+// 弹幕与光束都从 side 那一面压过来，玩家把盾转到那一面就行，不用预判落点。
+const GREEN_SIDES = [0, 1, 2, 3];
+const GREEN_PLAN = {
+  1: { speed: 175, lead: 0.90, stagger: 0.30, count: 2, gap: 0.42, laserEvery: 3, warn: 1.05, fire: 0.95 },
+  2: { speed: 245, lead: 0.72, stagger: 0.24, count: 2, gap: 0.34, laserEvery: 2, warn: 0.88, fire: 0.85 },
+  3: { speed: 262, lead: 0.64, stagger: 0.20, count: 3, gap: 0.28, laserEvery: 2, warn: 0.80, fire: 0.78 }
+};
+
+function greenScript(a) {
+  const cfg = GREEN_PLAN[a.brutal ? 3 : (a.hard ? 2 : 1)];
+  const beat = a.next++;
+  // side 是"这一拍的威胁从哪一面来"，也是玩家该把盾转到的方向。
+  // 相邻两拍换轴，但不是简单轮流——按 0,1,0,2,1,0,3 ... 走，
+  // 玩家记不住顺序，只能读车道德线。
+  const side = GREEN_SIDES[(beat + (beat >> 1)) % 4];
+  const laser = beat % cfg.laserEvery === cfg.laserEvery - 1;
+  let wait = cfg.lead;
+  for (let ai = 0; ai < arenaBoxes.length; ai++) {
+    const b = arenaBoxes[ai];
+    const p = soulForArena(ai);
+    const t = p ? soulPos(p) : { x: b.x + b.w / 2, y: b.y + b.h / 2 };
+    wait = laser
+      ? greenLaser(a, ai, b, side, t, cfg, beat)
+      : greenWave(a, ai, b, side, t, cfg);
+  }
+  a.spawnT = Math.max(0.12, wait + cfg.gap);
+}
+
+// 一波球：起点钉在 side 那一面的框外，整列严格穿过灵魂。
+// 先延迟 lead 秒（期间只亮车道德线），再以统一速度直线飞来；
+// 四个方向同速是刻意的——旧版纵向慢、横向快，差 2.7 倍，
+// 玩家没法用同一套节奏去挡。
+function greenWave(a, ai, b, side, t, cfg) {
+  const dx = side === 1 ? -1 : side === 3 ? 1 : 0;
+  const dy = side === 0 ? 1 : side === 2 ? -1 : 0;
+  const half = dx ? b.w / 2 : b.h / 2;
+  const far = half + 46;
+  const flight = far / cfg.speed;
+  // 车道亮到最后一发飞完为止
+  const lane = cfg.lead + (cfg.count - 1) * cfg.stagger + flight + 0.06;
+  if (dx) aimLines.push({ arena: ai, axis: 'h', at: t.y, side, t: lane });
+  else aimLines.push({ arena: ai, axis: 'v', at: t.x, side, t: lane });
+  for (let k = 0; k < cfg.count; k++) {
+    bullets.push({
+      kind: 'orb', arena: ai, outer: true, green: true,
+      x: t.x - dx * far, y: t.y - dy * far, r: 7,
+      vx: dx * cfg.speed, vy: dy * cfg.speed,
+      color: C.white, delay: cfg.lead + k * cfg.stagger
+    });
+  }
+  return cfg.lead + (cfg.count - 1) * cfg.stagger + flight;
+}
+
+// 一道光：从 side 那一面压进来的有限宽光柱，沿垂直轴滑到灵魂所在的那一列，
+// 抵达后停住。光柱不是全屏也不是全宽，玩家一眼能看出边界；
+// 挡它只认 b.dir（光从哪面来），所以预告里那只魔瞳就画在那一面。
+function greenLaser(a, ai, b, side, t, cfg, beat) {
+  const vertical = side === 0 || side === 2;
+  const width = a.brutal ? 46 : (a.hard ? 40 : 34);
+  const lo = vertical ? b.x - width : b.y - width;
+  const hi = vertical ? b.x + b.w : b.y + b.h;
+  const s0 = vertical ? t.x : t.y;
+  const fromLow = beat % 4 < 2;
+  const from = fromLow ? lo : hi;
+  const to = s0 - width / 2;
+  beams.push({
+    dir: side === 0 ? 'top' : side === 1 ? 'right' : side === 2 ? 'bottom' : 'left',
+    pos: from, width, arena: ai,
+    warn: cfg.warn, fire: cfg.fire, t: 0, hit: false,
+    green: true, from, to
+  });
+  Sound.blaster();
+  return cfg.warn + cfg.fire;
+}
+
+// 光柱滑动：在 fire 的前 72% 里走完全程，之后停在灵魂身上，
+// 所以"抵达之后还能挡住"这件事有足够长的判定窗口，不是一帧抽奖。
+function greenSlide(beam) {
+  if (beam.from == null) return;
+  const k = clamp((beam.t - beam.warn) / Math.max(0.01, beam.fire * 0.72), 0, 1);
+  const e = k * k * (3 - 2 * k);
+  beam.pos = beam.from + (beam.to - beam.from) * e;
+}
+
 function spawnForAttack(a) {
+  if (a.id === 'green') { greenScript(a); return; }
   for (let ai = 0; ai < arenaBoxes.length; ai++) {
     spawnOne(a, arenaBoxes[ai], ai);
   }
@@ -3162,31 +3277,6 @@ function spawnOne(a, b, ai) {
     }
     a.next++;
     a.spawnT = brutal ? 0.42 : (hard ? 0.55 : 0.76);
-  }
-
-  else if (a.id === 'green') {
-    // 回到原来的手感：从随机一条边、随机位置瞄准灵魂射来，每次只来一个方向
-    const side = a.next++ % 4;
-    const p = soulForArena(ai);
-    const t = p ? soulPos(p) : { x: b.x + b.w / 2, y: b.y + b.h / 2 };
-    let sx, sy;
-    if (side === 0) { sx = rand(b.x + 18, b.x + b.w - 18); sy = b.y - 72; }
-    else if (side === 2) { sx = rand(b.x + 18, b.x + b.w - 18); sy = b.y + b.h + 72; }
-    else if (side === 3) { sx = b.x - 72; sy = rand(b.y + 18, b.y + b.h - 18); }
-    else { sx = b.x + b.w + 72; sy = rand(b.y + 18, b.y + b.h - 18); }
-    const count = brutal ? 3 : (hard ? 2 : 1);
-    const speed = brutal ? 225 : (hard ? 185 : 148);
-    const base = Math.atan2(t.y - sy, t.x - sx);
-    for (let k = 0; k < count; k++) {
-      const ang = base + (k - (count - 1) / 2) * 0.16 + rand(-0.03, 0.03);
-      bullets.push({
-        kind: 'orb', arena: ai, outer: true,
-        x: sx + Math.cos(ang) * 8, y: sy + Math.sin(ang) * 8, r: 7,
-        vx: Math.cos(ang) * speed, vy: Math.sin(ang) * speed,
-        color: C.white
-      });
-    }
-    a.spawnT = brutal ? 0.46 : (hard ? 0.58 : 0.82);
   }
 
   else if (a.id === 'claw') {
@@ -3911,6 +4001,7 @@ function endAttack() {
   attack = null;
   bullets = [];
   beams = [];
+  aimLines = [];
   lashes = [];
   wheels = [];
   shots = [];
@@ -5255,6 +5346,9 @@ function drawAttackScene() {
     ctx.rect(b.x + 4, b.y + 4, b.w - 8, b.h - 8);
     ctx.clip();
 
+    for (const al of aimLines) {
+      if (al.arena === ai) drawGreenLane(al, b);
+    }
     for (const beam of beams) {
       if (beam.full) continue;
       if ((beam.arena || 0) === ai) drawBeam(beam);
@@ -5906,6 +6000,34 @@ function drawShard(b) {
 }
 
 
+// 绿魂车道德线：一根沿来袭轴穿过灵魂的虚线 + 来向箭头。
+// 画在场次裁剪里，所以不会糊到战斗框外；箭头指向"盾该转的那一面"。
+function drawGreenLane(al, b) {
+  const vertical = al.axis === 'v';
+  const pulse = 0.55 + 0.45 * Math.sin(time * 14);
+  ctx.save();
+  const p0 = vertical ? { x: Math.round(al.at), y: b.y + 4 } : { x: b.x + 4, y: Math.round(al.at) };
+  const p1 = vertical ? { x: Math.round(al.at), y: b.y + b.h - 4 } : { x: b.x + b.w - 4, y: Math.round(al.at) };
+  pixDashPolyline([p0, p1], 'rgba(47,191,90,0.95)', 0.35 + 0.3 * pulse, 5, 6, -time * 70, 1);
+  // 来向箭头：贴着框边往场内指，指出"盾该转的那一面"
+  const d = FACE_DIRS[al.side];
+  const mx = vertical
+    ? clamp(al.at, b.x + 12, b.x + b.w - 12)
+    : (al.side === 1 ? b.x + b.w - 14 : b.x + 14);
+  const my = vertical
+    ? (al.side === 0 ? b.y + 14 : b.y + b.h - 14)
+    : clamp(al.at, b.y + 12, b.y + b.h - 12);
+  ctx.fillStyle = `rgba(47,191,90,${(0.55 + 0.35 * pulse).toFixed(3)})`;
+  for (let k = 0; k < 3; k++) {
+    const off = 3 + k * 4 + Math.sin(time * 12 + k) * 1.2;
+    const px = Math.round(mx - d[0] * off);
+    const py = Math.round(my - d[1] * off);
+    if (d[0]) ctx.fillRect(px, py - 2, 3, 5);
+    else ctx.fillRect(px - 2, py, 5, 3);
+  }
+  ctx.restore();
+}
+
 // 框内审判光束：矩形白芯 + 像素红边 + 扫描线，不发光晕
 function drawBeam(b) {
   const rr = beamRect(b);
@@ -5924,6 +6046,14 @@ function drawBeam(b) {
     for (let p = off; p < span; p += 24) {
       if (vertical) ctx.fillRect(x, y + p, w, 1);
       else ctx.fillRect(x + p, y, 1, h);
+    }
+    // 绿魂：预告阶段把光柱要滑到的那一列画成虚线靶框，
+    // 玩家提前就知道"它最后会停在我脚下"，不用猜。
+    if (b.green && b.to != null) {
+      const ty = vertical ? 0 : Math.round(b.to);
+      const tx = vertical ? Math.round(b.to) : 0;
+      pixDashRect(tx, ty, vertical ? w : W, vertical ? H : h,
+        'rgba(47,191,90,0.9)', 0.55 + 0.35 * pulse, 4, 6, time * 30);
     }
   } else if (b.t < b.warn + b.fire) {
     const k = clamp((b.t - b.warn) / b.fire, 0, 1);
