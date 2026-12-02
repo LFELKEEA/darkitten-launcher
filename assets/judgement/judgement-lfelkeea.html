@@ -2947,7 +2947,10 @@ const PINCER_ROUNDS = {
   fall:     { first: 5.0, cd: 7.0, cdH: 5.8, axis: 'v' },
   drift:    { first: 4.4, cd: 6.6, cdH: 5.4, axis: 'vh' },
   gravity:  { first: 4.6, cd: 6.8, cdH: 5.6, axis: 'h' },
-  dual:     { first: 4.0, cd: 6.2, cdH: 5.0, axis: 'h' },
+  // 双心场地只有 128px 高，52px 的横向光束会吃掉 40% 的高度；警告窗口横跨三条骨栅，
+  // 只要其中一条缺口压在下半区，缺口与光束的交集就是空集——那是必中，不是难度。
+  // 改成纵向光束：横向 280px 自由走位，纵向完整留给骨栅缺口。
+  dual:     { first: 4.0, cd: 6.2, cdH: 5.0, axis: 'v' },
   orange:   { first: 4.0, cd: 6.0, cdH: 4.8, axis: 'h' },
   yellow:   { first: 4.0, cd: 6.0, cdH: 4.8, axis: 'h' },
   whip:     { first: 6.2, cd: 8.4, cdH: 7.2, axis: 'v' },
@@ -3347,26 +3350,31 @@ function spawnOne(a, b, ai) {
     const fire = 0.34;
     const warn = brutal ? 0.6 : (hard ? 0.8 : 1.0);
     const laserPos = [];
-    const mkLaser = () => {
+    const mkLaser = (delayWarn) => {
+      const w = warn + (delayWarn || 0);
       if (vertical) {
         const px = rand(b.x + 26, b.x + b.w - 26 - width);
         laserPos.push({ vertical: true, lo: px, hi: px + width });
         beams.push({
           full: true, dir: 'top', pos: px,
-          width, arena: ai, warn, fire, t: 0, hit: false
+          width, arena: ai, warn: w, fire, t: 0, hit: false
         });
       } else {
         const py = rand(b.y + 12, b.y + b.h - 12 - width);
         laserPos.push({ vertical: false, lo: py, hi: py + width });
         beams.push({
           full: true, dir: 'left', pos: py,
-          width, arena: ai, warn, fire, t: 0, hit: false
+          width, arena: ai, warn: w, fire, t: 0, hit: false
         });
       }
     };
     mkLaser();
-    if (brutal && Math.random() < 0.8) mkLaser();
-    else if (hard && Math.random() < 0.4) mkLaser();
+    // 横框只有 140px 高：两道 56px 光带打完，全框只剩 28px 净空（还要减去上下各 12px 安全边），
+    // 再叠一条骨墙就是像素级走位。横向的第二道必须错峰——第一道熄灭后才轮到它变致命，
+    // 场上任何时刻只有一条横扫光带；纵向场地宽 576px，两道光可以并存。
+    const staggerWarn = warn + fire + 0.55;
+    if (brutal && Math.random() < 0.8) mkLaser(vertical ? 0 : staggerWarn);
+    else if (hard && Math.random() < 0.4) mkLaser(vertical ? 0 : staggerWarn);
     // 只靠躲光束会被逼到边上：每波都压一排骨墙，
     // 光束是竖的就从框侧压，光束是横的就从上下压 —— 两轴交替封锁。
     a.next = (a.next || 0) + 1;
@@ -3374,25 +3382,26 @@ function spawnOne(a, b, ai) {
       const wallEdge = vertical
         ? ((a.next % 4 === 0) ? 'left' : 'right')
         : ((a.next % 4 === 0) ? 'top' : 'bottom');
-      // 缺口避开光束所在的那一段，否则缺口直接压在光里等于没活路
+      // 缺口开在玩家脚下：骨墙是逼位，不是让玩家横穿半张图去追一个随机缺口。
+      // 同轴光束与墙平行，不占缺口轴；会封死缺口的是垂直方向的光束。
       const gapW = brutal ? 62 : (hard ? 70 : 82);
-      const along = (wallEdge === 'top' || wallEdge === 'bottom') ? b.w : b.h;
-      const origin = (wallEdge === 'top' || wallEdge === 'bottom') ? b.x : b.y;
-      const blocked = laserPos.filter((L) => L.vertical !== (wallEdge === 'top' || wallEdge === 'bottom'));
-      let gapAt = [];
-      if (blocked.length) {
-        // 在未被光束覆盖的区间里挑最长的一段，把缺口放中间
-        const spans = [];
-        let cur = origin;
-        for (const L of blocked.slice().sort((p, q) => p.lo - q.lo)) {
-          if (L.lo > cur) spans.push([cur, L.lo]);
-          cur = Math.max(cur, L.hi);
+      const alongIsX = (wallEdge === 'top' || wallEdge === 'bottom');
+      const along = alongIsX ? b.w : b.h;
+      const origin = alongIsX ? b.x : b.y;
+      const pl = soulForArena(ai);
+      const ps = pl ? soulPos(pl) : { x: b.x + b.w / 2, y: b.y + b.h / 2 };
+      const minC = origin + 16 + gapW / 2;
+      const maxC = origin + along - 16 - gapW / 2;
+      let gc = clamp(alongIsX ? ps.x : ps.y, minC, Math.max(minC, maxC));
+      for (const L of laserPos.filter((q) => q.vertical === alongIsX)) {
+        if (gc + gapW / 2 > L.lo && gc - gapW / 2 < L.hi) {
+          const leftC = L.lo - gapW / 2 - 4;
+          const rightC = L.hi + gapW / 2 + 4;
+          const okL = leftC >= minC, okR = rightC <= maxC;
+          gc = okL && (!okR || Math.abs(leftC - gc) <= Math.abs(rightC - gc)) ? leftC : (okR ? rightC : gc);
         }
-        if (origin + along > cur) spans.push([cur, origin + along]);
-        spans.sort((p, q) => (q[1] - q[0]) - (p[1] - p[0]));
-        const best = spans.find((sp) => sp[1] - sp[0] >= gapW + 24);
-        if (best) gapAt = [(best[0] + best[1]) / 2];
       }
+      const gapAt = [gc];
       spawnBoneWall(ai, b, wallEdge, {
         gaps: 1,
         depth: brutal ? 50 : (hard ? 42 : 36),
@@ -3672,25 +3681,16 @@ function spawnOne(a, b, ai) {
       speed: dir * (brutal ? 1.85 : (hard ? 1.55 : 1.25)),
       thick: hard ? 9 : 8,
       t: 0,
-      // 困难：风车存活时间必须短于刷新间隔，否则两个同心风车叠在一起，
-      // 8 根骨臂把外圈缝隙压到 45°（间隔 0.5s），灵魂速度根本追不上，
-      // 只能缩在毂心那个不到 12px 的核里——那不是可玩的路子。
-      life: brutal ? 4.6 : (hard ? 2.85 : 4.0),
+      // 困难：风车存活时间必须短于刷新间隔，否则两个风车叠在一起，
+      // 8 根骨臂把外圈缝隙压到 45°，灵魂速度根本追不上——那不是可玩的路子。
+      // 1.21.3：暴走/第三阶段不再额外生成同心小轮（8 臂零伤无解），
+      // 主轮寿命压到 2.45s，短于 2.6s 的刷新间隔。
+      life: brutal ? 2.45 : (hard ? 2.85 : 4.0),
       // 毂心判定半径：原来的 22px 内圈比红心还大，站在正中完全免疫，
       // 风车就只是"站着看"。压到 8px 之后骨臂能扫到中心，站桩必中。
       hubR: 8,
       flash: 0
     });
-    if (brutal && Math.random() < 0.5) {
-      wheels.push({
-        arena: ai, cx, cy,
-        hw: b.w * 0.3, hh: b.h * 0.55,
-        arms: 3, ang: rand(0, Math.PI * 2),
-        speed: -dir * 2.1, thick: 7,
-        hubR: 8,
-        t: 0, life: 3.6, flash: 0
-      });
-    }
     // 每第三轮风车：框内同时亮起审判烙印，转与炸一起逼位
     if (a.next % 3 === 1) {
       const m = brutal ? 3 : 1;
