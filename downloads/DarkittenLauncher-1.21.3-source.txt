@@ -1,5 +1,5 @@
 ﻿Darkitten Launcher 1.21.3 完整源代码
-生成时间：2026-12-02 13:37:36
+生成时间：2026-12-02 13:54:08
 文本文件：154
 ================================================================================
 目录
@@ -3747,7 +3747,9 @@ function spawnOne(a, b, ai) {
       const wallEdge = vertical
         ? ((a.next % 4 === 0) ? 'left' : 'right')
         : ((a.next % 4 === 0) ? 'top' : 'bottom');
-      // 缺口开在玩家脚下：骨墙是逼位，不是让玩家横穿半张图去追一个随机缺口。
+      // 缺口贴着站位偏开半步：正中对着灵魂的话，蹲着不动就永远安全，
+      // 骨墙等于白压。向外偏约半个缺口 + 14px，站桩必被压到，
+      // 往旁边挪一小步（约 20px）就能进缺口；方向优先朝场地中央。
       // 同轴光束与墙平行，不占缺口轴；会封死缺口的是垂直方向的光束。
       const gapW = brutal ? 62 : (hard ? 70 : 82);
       const alongIsX = (wallEdge === 'top' || wallEdge === 'bottom');
@@ -3757,16 +3759,29 @@ function spawnOne(a, b, ai) {
       const ps = pl ? soulPos(pl) : { x: b.x + b.w / 2, y: b.y + b.h / 2 };
       const minC = origin + 16 + gapW / 2;
       const maxC = origin + along - 16 - gapW / 2;
-      let gc = clamp(alongIsX ? ps.x : ps.y, minC, Math.max(minC, maxC));
-      for (const L of laserPos.filter((q) => q.vertical === alongIsX)) {
-        if (gc + gapW / 2 > L.lo && gc - gapW / 2 < L.hi) {
-          const leftC = L.lo - gapW / 2 - 4;
-          const rightC = L.hi + gapW / 2 + 4;
-          const okL = leftC >= minC, okR = rightC <= maxC;
-          gc = okL && (!okR || Math.abs(leftC - gc) <= Math.abs(rightC - gc)) ? leftC : (okR ? rightC : gc);
+      const base = clamp(alongIsX ? ps.x : ps.y, minC, Math.max(minC, maxC));
+      const avoidLasers = (c) => {
+        for (const L of laserPos.filter((q) => q.vertical === alongIsX)) {
+          if (c + gapW / 2 > L.lo && c - gapW / 2 < L.hi) {
+            const leftC = L.lo - gapW / 2 - 4;
+            const rightC = L.hi + gapW / 2 + 4;
+            const okL = leftC >= minC, okR = rightC <= maxC;
+            c = okL && (!okR || Math.abs(leftC - c) <= Math.abs(rightC - c)) ? leftC : (okR ? rightC : c);
+          }
         }
+        return c;
+      };
+      const push = gapW / 2 + 14;
+      const toCenter = (origin + along / 2) - base;
+      const dir = Math.abs(toCenter) > 4 ? Math.sign(toCenter) : ((a.next % 2) ? 1 : -1);
+      let bestGap = null;
+      for (const d of [dir, -dir]) {
+        const c = avoidLasers(clamp(base + d * push, minC, Math.max(minC, maxC)));
+        const blocked = laserPos.some((L) => L.vertical === alongIsX && c + gapW / 2 > L.lo && c - gapW / 2 < L.hi);
+        const score = (blocked ? 1e4 : 0) + Math.abs(c - base);
+        if (!bestGap || score < bestGap.score) bestGap = { c, score };
       }
-      const gapAt = [gc];
+      const gapAt = [bestGap.c];
       spawnBoneWall(ai, b, wallEdge, {
         gaps: 1,
         depth: brutal ? 50 : (hard ? 42 : 36),
