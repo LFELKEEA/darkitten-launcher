@@ -777,7 +777,10 @@ function makeSoul(arena, mode, b) {
     vy: 0,
     moving: 0,
     gdir: 0,
+    gAng: -Math.PI / 2,
+    gVel: 0,
     shieldFlash: 0,
+    shieldHitAng: null,
     upWas: false,
     face: 2,
     shootT: 0,
@@ -1564,6 +1567,23 @@ function updateSoul(p, input, dt) {
   if (p.mode === 'green') {
     p.moving = 0;
     p.upWas = input.u;
+    // 盾不是瞬移，而是按最短路径匀速扫过去：从"上"切到"左"会真的扫过左上方，
+    // 斜着来的弹幕可以在转动途中被挡下。这正是这个回合的操作手感来源。
+    if (p.gAng == null) p.gAng = GREEN_SIDE_ANG[p.gdir] || -Math.PI / 2;
+    const target = GREEN_SIDE_ANG[p.gdir] || 0;
+    let d = target - p.gAng;
+    while (d > Math.PI) d -= Math.PI * 2;
+    while (d < -Math.PI) d += Math.PI * 2;
+    const step = GREEN_TURN_RATE * dt;
+    if (Math.abs(d) <= step) {
+      p.gVel = dt > 0 ? d / dt : 0;
+      p.gAng = target;
+    } else {
+      p.gVel = d > 0 ? GREEN_TURN_RATE : -GREEN_TURN_RATE;
+      p.gAng += p.gVel * dt;
+    }
+    if (p.gAng > Math.PI) p.gAng -= Math.PI * 2;
+    if (p.gAng <= -Math.PI) p.gAng += Math.PI * 2;
     return;
   }
 
@@ -1689,31 +1709,32 @@ function scatterSparks(s, n, color) {
   }
 }
 
+function angDiff(a, b) {
+  let d = (a - b) % (Math.PI * 2);
+  if (d > Math.PI) d -= Math.PI * 2;
+  if (d < -Math.PI) d += Math.PI * 2;
+  return d;
+}
+
 function shieldBlock(p, b) {
   if (!p || p.mode !== 'green') return false;
   const s = soulPos(p);
-  let side;
+  const shieldAng = p.gAng == null ? -Math.PI / 2 : p.gAng;
+  let ang;
   if (b.kind === 'beam') {
-    side = b.dir === 'top' ? 0 : b.dir === 'bottom' ? 2 : b.dir === 'left' ? 3 : 1;
-    // 光束是一条贯穿整场的光带，没有"接近"这回事：朝向对了就整条挡下。
-    // 原来这里靠 b.x/b.y 是 undefined 让 dist 变 NaN 才侥幸通过距离检查，
-    // 现在写明白，免得以后改动一不小心把绿魂变成"必吃激光"。
-    if (side !== p.gdir) return false;
-    p.shieldFlash = 0.3;
-    Sound.block();
-    return true;
+    // 光束是一条贯穿整场的光带，没有"接近"这回事：盾弧扫到了就整条挡下。
+    // 判定用盾面的真实角度，不再拿四个离散方向硬匹配——
+    // 否则斜着扫过去的盾会在视觉上盖住光束、判定上却漏掉。
+    ang = GREEN_SIDE_ANG[b.dir === 'top' ? 0 : b.dir === 'bottom' ? 2 : b.dir === 'left' ? 3 : 1];
   } else {
-    const cx = b.kind === 'bone' ? b.x + b.w / 2 : b.x;
-    const cy = b.kind === 'bone' ? b.y + b.h / 2 : b.y;
-    const vx = cx - s.x;
-    const vy = cy - s.y;
-    side = Math.abs(vx) > Math.abs(vy) ? (vx > 0 ? 1 : 3) : (vy > 0 ? 2 : 0);
+    const cx = b.kind === 'bone' ? clamp(s.x, b.x, b.x + b.w) : b.x;
+    const cy = b.kind === 'bone' ? clamp(s.y, b.y, b.y + b.h) : b.y;
+    if (dist(s.x, s.y, cx, cy) > 34) return false;
+    ang = Math.atan2(cy - s.y, cx - s.x);
   }
-  if (side !== p.gdir) return false;
-  const cx = b.kind === 'bone' ? clamp(s.x, b.x, b.x + b.w) : b.x;
-  const cy = b.kind === 'bone' ? clamp(s.y, b.y, b.y + b.h) : b.y;
-  if (dist(s.x, s.y, cx, cy) > 34) return false;
+  if (Math.abs(angDiff(ang, shieldAng)) > GREEN_SHIELD_ARC) return false;
   p.shieldFlash = 0.3;
+  p.shieldHitAng = ang;
   Sound.block();
   return true;
 }
@@ -2052,7 +2073,7 @@ const ATTACK_META = {
   blasters:   { dur: 16,   spawn: 0.62, hint: '恶魔之眼正在凝视——离开光束', heavy: true },
   spiral:     { dur: 16,   spawn: 0.07, hint: '毛线球在绕圈——跟着缝隙走' },
   dual:       { dur: 17.5, spawn: 0.66, hint: 'WASD 控制左心　方向键 / 小键盘 控制右心' },
-  green:      { dur: 17.5, spawn: 0.62, hint: '↑↓←→ 转动猫爪护盾　绿色箭头指哪边，就把盾转到哪边', nomix: true },
+  green:      { dur: 17.5, spawn: 0.62, hint: '↑↓←→ 转动猫爪护盾　绿色车道指哪边就转哪边，斜着来的也能扫到', nomix: true },
   claw:       { dur: 16.5, spawn: 0.55, hint: '猫爪会从框外扑进来，别停下' },
   whip:       { dur: 17.5, spawn: 0.92, hint: '恶魔尾巴从场外甩进来' },
   laser:      { dur: 19,   spawn: 1.35, hint: '屏幕外的魔瞳盯上你了——找到空隙', heavy: true },
@@ -2959,7 +2980,7 @@ const PINCER_ROUNDS = {
   // green 刻意不在此列：绿魂不能移动，横向贯穿光束会把整个灵魂包在光带里，
   // 而光束的 dir 决定只认左或只认右一面盾，玩家在画面上根本分不出该按哪个方向，
   // 再加上对侧骨墙逼人横移，这个回合就变成了纯运气。绿魂的威胁全部走 green 自己的生成器。
-  // 本身就是骨墙/烙印的回合，缺的是激光那一条轴
+  // palisade / carousel / final 本身就是骨墙或烙印的回合，缺的是激光那一条轴。
   palisade: { first: 3.4, cd: 5.4, cdH: 4.4, axis: 'vh' },
   carousel: { first: 3.6, cd: 5.6, cdH: 4.6, axis: 'vh' },
   final:    { first: 3.0, cd: 5.0, cdH: 4.2, axis: 'v' }
@@ -2978,19 +2999,25 @@ function tickPincer(a, dt) {
   }
 }
 
-/* ---- 绿魂：单向波 + 定点光束 ---- */
-// 绿魂不能移动，只能转盾，所以这个回合的威胁必须同时满足两条硬约束，
-// 否则就是玩家在抱怨的两种东西：
-//   1. 每一发都必须真的穿过灵魂 —— 打得到、也挡得住；
-//      偏移超过 34px 的弹幕连护盾都摸不到，纯粹是装饰。
-//   2. 同一时刻只许有一个方向，并且方向要提前画出来 ——
-//      盾只有一面，"四面同时来"就等于必死。
-// 弹幕与光束都从 side 那一面压过来，玩家把盾转到那一面就行，不用预判落点。
+/* ---- 绿魂：可扫掠的猫爪盾 + 偏轴弹幕 ---- */
+// 绿魂不能移动，只能转盾。盾面是 ±GREEN_SHIELD_ARC 的扇面，方向按最短路径
+// 连续插值，所以按方向键不是瞬移，而是一段"扫过去"的过程：
+// 左上斜着来的弹幕，可以在把盾从上转到左的路上挡下来。
+// 这个回合的威胁必须同时满足三条硬约束，否则就是玩家抱怨的两种东西：
+//   1. 每一发都真的穿过灵魂 —— 打得到、也挡得住，不做纯装饰的偏轴弹；
+//   2. 同一拍里所有威胁都落在同一个象限，并且提前用车道画出来 ——
+//      盾只有一面，"两面同时来"仍然是必死；
+//   3. 偏轴角最多 0.76 rad，最近的正方向一定在 ±0.84 的盾弧内；
+//      最偏的一档连相邻方向也盖得住，不存在"必须停在中间角"的抽奖。
 const GREEN_SIDES = [0, 1, 2, 3];
+const GREEN_SIDE_ANG = [-Math.PI / 2, 0, Math.PI / 2, Math.PI];
+const GREEN_SHIELD_ARC = 0.84;
+const GREEN_TURN_RATE = 4.6;
+
 const GREEN_PLAN = {
-  1: { speed: 175, lead: 0.90, stagger: 0.30, count: 2, gap: 0.42, laserEvery: 3, warn: 1.05, fire: 0.95 },
-  2: { speed: 245, lead: 0.72, stagger: 0.24, count: 2, gap: 0.34, laserEvery: 2, warn: 0.88, fire: 0.85 },
-  3: { speed: 262, lead: 0.64, stagger: 0.20, count: 3, gap: 0.28, laserEvery: 2, warn: 0.80, fire: 0.78 }
+  1: { speed: 172, lead: 0.92, stagger: 0.26, count: 3, gap: 0.36, off: 0.50, laserEvery: 4, warn: 1.02, fire: 0.92 },
+  2: { speed: 240, lead: 0.76, stagger: 0.21, count: 4, gap: 0.28, off: 0.66, laserEvery: 3, warn: 0.86, fire: 0.82 },
+  3: { speed: 262, lead: 0.66, stagger: 0.18, count: 5, gap: 0.24, off: 0.76, laserEvery: 3, warn: 0.78, fire: 0.74 }
 };
 
 function greenScript(a) {
@@ -3001,63 +3028,103 @@ function greenScript(a) {
   // 玩家记不住顺序，只能读车道德线。
   const side = GREEN_SIDES[(beat + (beat >> 1)) % 4];
   const laser = beat % cfg.laserEvery === cfg.laserEvery - 1;
-  let wait = cfg.lead;
+  // 每三拍夹一拍斜向：两条关于正方向镜像的斜车道同时压进来，
+  // 盾停在正方向上就能一起挡住；转到任意一边只能挡住一半。
+  const diag = !laser && beat % 3 === 0;
+  let wait = 0.2;
   for (let ai = 0; ai < arenaBoxes.length; ai++) {
     const b = arenaBoxes[ai];
     const p = soulForArena(ai);
     const t = p ? soulPos(p) : { x: b.x + b.w / 2, y: b.y + b.h / 2 };
-    wait = laser
+    const w = laser
       ? greenLaser(a, ai, b, side, t, cfg, beat)
-      : greenWave(a, ai, b, side, t, cfg);
+      : diag
+        ? greenCross(a, ai, b, side, t, cfg)
+        : greenWave(a, ai, b, side, t, cfg);
+    wait = Math.max(wait, w);
   }
   a.spawnT = Math.max(0.12, wait + cfg.gap);
 }
 
-// 一波球：起点钉在 side 那一面的框外，整列严格穿过灵魂。
-// 先延迟 lead 秒（期间只亮车道德线），再以统一速度直线飞来；
-// 四个方向同速是刻意的——旧版纵向慢、横向快，差 2.7 倍，
-// 玩家没法用同一套节奏去挡。
-function greenWave(a, ai, b, side, t, cfg) {
-  const dx = side === 1 ? -1 : side === 3 ? 1 : 0;
-  const dy = side === 0 ? 1 : side === 2 ? -1 : 0;
-  const half = dx ? b.w / 2 : b.h / 2;
-  const far = half + 46;
-  const flight = far / cfg.speed;
-  // 车道亮到最后一发飞完为止
-  const lane = cfg.lead + (cfg.count - 1) * cfg.stagger + flight + 0.06;
-  if (dx) aimLines.push({ arena: ai, axis: 'h', at: t.y, side, t: lane });
-  else aimLines.push({ arena: ai, axis: 'v', at: t.x, side, t: lane });
-  for (let k = 0; k < cfg.count; k++) {
-    bullets.push({
-      kind: 'orb', arena: ai, outer: true, green: true,
-      x: t.x - dx * far, y: t.y - dy * far, r: 7,
-      vx: dx * cfg.speed, vy: dy * cfg.speed,
-      color: C.white, delay: cfg.lead + k * cfg.stagger
-    });
-  }
-  return cfg.lead + (cfg.count - 1) * cfg.stagger + flight;
+// 从 t 沿 (dx,dy) 射出，走到战斗框边界的距离。t 就是灵魂位置，
+// 绿魂永远待在框心，但这里写成通用形式，别把"框心"偷偷焊死。
+function greenEdgeDist(b, t, dx, dy) {
+  const ex = dx > 0 ? (b.x + b.w - t.x) / dx : dx < 0 ? (b.x - t.x) / dx : 1e9;
+  const ey = dy > 0 ? (b.y + b.h - t.y) / dy : dy < 0 ? (b.y - t.y) / dy : 1e9;
+  return Math.min(ex, ey);
 }
 
-// 一道光：从 side 那一面压进来的有限宽光柱，沿垂直轴滑到灵魂所在的那一列，
-// 抵达后停住。光柱不是全屏也不是全宽，玩家一眼能看出边界；
-// 挡它只认 b.dir（光从哪面来），所以预告里那只魔瞳就画在那一面。
+// 一波球：起点钉在射线穿出战斗框外 46px，整列严格穿过灵魂。
+// 每发带一点点角度抖动，飞过来是一束收拢的扇形，而不是一根死线；
+// 抖动只有 ±0.05 rad，盾停在车道方向上仍然全部挡得住。
+function greenVolley(a, ai, b, t, ang, cfg, count, lead, jitter) {
+  const dx = Math.cos(ang), dy = Math.sin(ang);
+  const edge = greenEdgeDist(b, t, dx, dy);
+  const far = edge + 46;
+  const back = greenEdgeDist(b, t, -dx, -dy);
+  const flight = far / cfg.speed;
+  const lane = lead + (count - 1) * cfg.stagger + flight + 0.06;
+  // 车道只画到灵魂身后一小段，形成明确指向的射线；
+  // 画满整条弦的话，斜向双车道会交叉成一个 X，看着像四面都在来弹。
+  const tail = Math.min(back, 26);
+  aimLines.push({
+    arena: ai, axis: 'd',
+    x0: t.x + dx * edge, y0: t.y + dy * edge,
+    x1: t.x - dx * tail, y1: t.y - dy * tail,
+    dx, dy, t: lane
+  });
+  for (let k = 0; k < count; k++) {
+    const off = count > 1 ? (k - (count - 1) / 2) * jitter : 0;
+    const ca = Math.cos(ang + off), sa = Math.sin(ang + off);
+    const e2 = greenEdgeDist(b, t, ca, sa);
+    const f2 = e2 + 46;
+    bullets.push({
+      kind: 'orb', arena: ai, outer: true, green: true,
+      x: t.x + ca * f2, y: t.y + sa * f2, r: 7,
+      vx: -ca * cfg.speed, vy: -sa * cfg.speed,
+      color: C.green, delay: lead + k * cfg.stagger
+    });
+  }
+  return lead + (count - 1) * cfg.stagger + flight;
+}
+
+// 正面车道：一束球沿着这一面的正方向压进来。
+function greenWave(a, ai, b, side, t, cfg) {
+  return greenVolley(a, ai, b, t, GREEN_SIDE_ANG[side], cfg, cfg.count, cfg.lead, 0.035);
+}
+
+// 斜向双车道：以正面方向为轴镜像的两条射线，一先一后。
+// 两条都严格穿过灵魂，且都落在同一面盾的 ±0.84 弧内。
+function greenCross(a, ai, b, side, t, cfg) {
+  const base = GREEN_SIDE_ANG[side];
+  const n = Math.max(2, cfg.count - 1);
+  const w1 = greenVolley(a, ai, b, t, base - cfg.off, cfg, n, cfg.lead, 0.03);
+  const w2 = greenVolley(a, ai, b, t, base + cfg.off, cfg, n, cfg.lead + 0.16, -0.03);
+  return Math.max(w1, w2);
+}
+
+// 两道光从同一面的左右两端合拢：第一道先从一侧滑到灵魂那一列，
+// 第二道晚半拍从另一侧压进来。两道的 b.dir 相同，盾不用换方向，
+// 但要一直举着——挡完第一道就转走，第二道会结结实实打在身上。
 function greenLaser(a, ai, b, side, t, cfg, beat) {
   const vertical = side === 0 || side === 2;
-  const width = a.brutal ? 46 : (a.hard ? 40 : 34);
+  const width = a.brutal ? 44 : (a.hard ? 38 : 32);
   const lo = vertical ? b.x - width : b.y - width;
   const hi = vertical ? b.x + b.w : b.y + b.h;
   const s0 = vertical ? t.x : t.y;
-  const fromLow = beat % 4 < 2;
-  const from = fromLow ? lo : hi;
   const to = s0 - width / 2;
-  beams.push({
+  const fromLow = beat % 4 < 2;
+  const delay2 = cfg.warn * 0.55 + 0.2;
+  const mk = (from, delay) => beams.push({
     dir: side === 0 ? 'top' : side === 1 ? 'right' : side === 2 ? 'bottom' : 'left',
     pos: from, width, arena: ai,
-    warn: cfg.warn, fire: cfg.fire, t: 0, hit: false,
+    warn: cfg.warn, fire: cfg.fire, t: -delay, hit: false,
     green: true, from, to
   });
+  mk(fromLow ? lo : hi, 0);
+  mk(fromLow ? hi : lo, delay2);
   Sound.blaster();
-  return cfg.warn + cfg.fire;
+  return delay2 + cfg.warn + cfg.fire;
 }
 
 // 光柱滑动：在 fire 的前 72% 里走完全程，之后停在灵魂身上，
@@ -3382,7 +3449,9 @@ function spawnOne(a, b, ai) {
       const wallEdge = vertical
         ? ((a.next % 4 === 0) ? 'left' : 'right')
         : ((a.next % 4 === 0) ? 'top' : 'bottom');
-      // 缺口开在玩家脚下：骨墙是逼位，不是让玩家横穿半张图去追一个随机缺口。
+      // 缺口贴着站位偏开半步：正中对着灵魂的话，蹲着不动就永远安全，
+      // 骨墙等于白压。向外偏约半个缺口 + 14px，站桩必被压到，
+      // 往旁边挪一小步（约 20px）就能进缺口；方向优先朝场地中央。
       // 同轴光束与墙平行，不占缺口轴；会封死缺口的是垂直方向的光束。
       const gapW = brutal ? 62 : (hard ? 70 : 82);
       const alongIsX = (wallEdge === 'top' || wallEdge === 'bottom');
@@ -3392,16 +3461,29 @@ function spawnOne(a, b, ai) {
       const ps = pl ? soulPos(pl) : { x: b.x + b.w / 2, y: b.y + b.h / 2 };
       const minC = origin + 16 + gapW / 2;
       const maxC = origin + along - 16 - gapW / 2;
-      let gc = clamp(alongIsX ? ps.x : ps.y, minC, Math.max(minC, maxC));
-      for (const L of laserPos.filter((q) => q.vertical === alongIsX)) {
-        if (gc + gapW / 2 > L.lo && gc - gapW / 2 < L.hi) {
-          const leftC = L.lo - gapW / 2 - 4;
-          const rightC = L.hi + gapW / 2 + 4;
-          const okL = leftC >= minC, okR = rightC <= maxC;
-          gc = okL && (!okR || Math.abs(leftC - gc) <= Math.abs(rightC - gc)) ? leftC : (okR ? rightC : gc);
+      const base = clamp(alongIsX ? ps.x : ps.y, minC, Math.max(minC, maxC));
+      const avoidLasers = (c) => {
+        for (const L of laserPos.filter((q) => q.vertical === alongIsX)) {
+          if (c + gapW / 2 > L.lo && c - gapW / 2 < L.hi) {
+            const leftC = L.lo - gapW / 2 - 4;
+            const rightC = L.hi + gapW / 2 + 4;
+            const okL = leftC >= minC, okR = rightC <= maxC;
+            c = okL && (!okR || Math.abs(leftC - c) <= Math.abs(rightC - c)) ? leftC : (okR ? rightC : c);
+          }
         }
+        return c;
+      };
+      const push = gapW / 2 + 14;
+      const toCenter = (origin + along / 2) - base;
+      const dir = Math.abs(toCenter) > 4 ? Math.sign(toCenter) : ((a.next % 2) ? 1 : -1);
+      let bestGap = null;
+      for (const d of [dir, -dir]) {
+        const c = avoidLasers(clamp(base + d * push, minC, Math.max(minC, maxC)));
+        const blocked = laserPos.some((L) => L.vertical === alongIsX && c + gapW / 2 > L.lo && c - gapW / 2 < L.hi);
+        const score = (blocked ? 1e4 : 0) + Math.abs(c - base);
+        if (!bestGap || score < bestGap.score) bestGap = { c, score };
       }
-      const gapAt = [gc];
+      const gapAt = [bestGap.c];
       spawnBoneWall(ai, b, wallEdge, {
         gaps: 1,
         depth: brutal ? 50 : (hard ? 42 : 36),
@@ -3683,7 +3765,7 @@ function spawnOne(a, b, ai) {
       t: 0,
       // 困难：风车存活时间必须短于刷新间隔，否则两个风车叠在一起，
       // 8 根骨臂把外圈缝隙压到 45°，灵魂速度根本追不上——那不是可玩的路子。
-      // 1.21.3：暴走/第三阶段不再额外生成同心小轮（8 臂零伤无解），
+      // 1.21.4：暴走/第三阶段不再额外生成同心小轮（8 臂零伤无解），
       // 主轮寿命压到 2.45s，短于 2.6s 的刷新间隔。
       life: brutal ? 2.45 : (hard ? 2.85 : 4.0),
       // 毂心判定半径：原来的 22px 内圈比红心还大，站在正中完全免疫，
@@ -5547,26 +5629,57 @@ function drawSoul(p) {
   }
 
   if (p.mode === 'green') {
-    const dirs = [[0, -1], [1, 0], [0, 1], [-1, 0]];
-    const d = dirs[p.gdir];
-    const ang = Math.atan2(d[1], d[0]);
+    const ang = p.gAng == null ? -Math.PI / 2 : p.gAng;
     const flash = p.shieldFlash > 0 ? p.shieldFlash / 0.3 : 0;
-    // 护盾也改成像素块，不再画抗锯齿圆弧
-    const blocks = 14;
+    const vel = p.gVel || 0;
+
+    // 转动残影：盾扫过去时留下两层渐隐的绿色弧，读得出"正在转"。
+    if (Math.abs(vel) > 0.3) {
+      for (let k = 1; k <= 2; k++) {
+        const a1 = ang - vel * 0.05 * k;
+        ctx.fillStyle = C.green;
+        ctx.globalAlpha = 0.20 / k;
+        for (let i = 0; i <= 10; i++) {
+          const a0 = a1 - GREEN_SHIELD_ARC * 0.8 + 1.6 * GREEN_SHIELD_ARC * i / 10;
+          ctx.fillRect(Math.round(s.x + Math.cos(a0) * (24 - k)), Math.round(s.y + Math.sin(a0) * (24 - k)), 2, 2);
+        }
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    // 外层主盾：像素块沿真实的盾弧铺开，视觉弧与判定弧严格一致。
+    const blocks = 18;
     for (let i = 0; i <= blocks; i++) {
-      const a0 = ang - 0.72 + 1.44 * i / blocks;
+      const a0 = ang - GREEN_SHIELD_ARC + 2 * GREEN_SHIELD_ARC * i / blocks;
       const x = Math.round(s.x + Math.cos(a0) * 25);
       const y = Math.round(s.y + Math.sin(a0) * 25);
       const sz = flash > 0.5 ? 4 : 3;
       ctx.fillStyle = flash > 0.5 ? '#d8ffe0' : C.green;
       ctx.fillRect(x - (sz >> 1), y - (sz >> 1), sz, sz);
     }
+    // 内层亮度弧：让盾看起来有厚度，不只是一圈点
+    ctx.fillStyle = flash > 0.5 ? 'rgba(255,255,255,0.9)' : 'rgba(160,255,185,0.55)';
+    for (let i = 0; i <= 12; i++) {
+      const a0 = ang - GREEN_SHIELD_ARC * 0.62 + 1.24 * GREEN_SHIELD_ARC * i / 12;
+      ctx.fillRect(Math.round(s.x + Math.cos(a0) * 21), Math.round(s.y + Math.sin(a0) * 21), 2, 2);
+    }
     // 护盾上的三道猫爪痕
     ctx.fillStyle = 'rgba(255,255,255,0.6)';
     for (let k = -1; k <= 1; k++) {
-      const a0 = ang + k * 0.22;
+      const a0 = ang + k * 0.26;
       for (let rr = 21; rr <= 29; rr += 3) {
         ctx.fillRect(Math.round(s.x + Math.cos(a0) * rr), Math.round(s.y + Math.sin(a0) * rr), 1, 2);
+      }
+    }
+    // 格挡火花：沿被挡弹幕的来向炸开一小簇，方向读得出来
+    if (flash > 0 && p.shieldHitAng != null) {
+      const ha = p.shieldHitAng;
+      const grow = (1 - flash) * 16;
+      for (let i = 0; i < 9; i++) {
+        const a0 = ha + (i - 4) * 0.13;
+        const rr = 27 + grow + (i % 3) * 3;
+        ctx.fillStyle = flash > 0.55 ? '#ffffff' : '#5ee07f';
+        ctx.fillRect(Math.round(s.x + Math.cos(a0) * rr), Math.round(s.y + Math.sin(a0) * rr), 2, 2);
       }
     }
   }
@@ -6002,10 +6115,30 @@ function drawShard(b) {
 
 // 绿魂车道德线：一根沿来袭轴穿过灵魂的虚线 + 来向箭头。
 // 画在场次裁剪里，所以不会糊到战斗框外；箭头指向"盾该转的那一面"。
+// 斜车道（axis==='d'）用同一套像素虚线，箭头沿入射方向画成人字。
 function drawGreenLane(al, b) {
-  const vertical = al.axis === 'v';
   const pulse = 0.55 + 0.45 * Math.sin(time * 14);
   ctx.save();
+  if (al.axis === 'd') {
+    const p0 = { x: Math.round(al.x0), y: Math.round(al.y0) };
+    const p1 = { x: Math.round(al.x1), y: Math.round(al.y1) };
+    pixDashPolyline([p0, p1], 'rgba(47,191,90,0.95)', 0.45 + 0.35 * pulse, 5, 6, -time * 70, 2);
+    const nx = -al.dx, ny = -al.dy;   // 指向场内
+    const px = -ny, py = nx;          // 垂直方向
+    ctx.fillStyle = `rgba(90,230,125,${(0.65 + 0.3 * pulse).toFixed(3)})`;
+    for (let k = 0; k < 3; k++) {
+      const off = 5 + k * 6 + Math.sin(time * 12 + k) * 1.2;
+      const cx = Math.round(p0.x + nx * off);
+      const cy = Math.round(p0.y + ny * off);
+      // 人字：尖端朝场内，两翼拖在来向一侧
+      ctx.fillRect(cx - 2, cy - 2, 4, 4);
+      ctx.fillRect(Math.round(cx - nx * 3 - px * 5), Math.round(cy - ny * 3 - py * 5), 3, 3);
+      ctx.fillRect(Math.round(cx - nx * 3 + px * 5), Math.round(cy - ny * 3 + py * 5), 3, 3);
+    }
+    ctx.restore();
+    return;
+  }
+  const vertical = al.axis === 'v';
   const p0 = vertical ? { x: Math.round(al.at), y: b.y + 4 } : { x: b.x + 4, y: Math.round(al.at) };
   const p1 = vertical ? { x: Math.round(al.at), y: b.y + b.h - 4 } : { x: b.x + b.w - 4, y: Math.round(al.at) };
   pixDashPolyline([p0, p1], 'rgba(47,191,90,0.95)', 0.35 + 0.3 * pulse, 5, 6, -time * 70, 1);
