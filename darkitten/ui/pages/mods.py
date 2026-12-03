@@ -7,6 +7,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QImage, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -20,7 +21,14 @@ from PySide6.QtWidgets import (
 )
 
 from ...mod_updates import ModUpdate
-from ...mods import ModInfo, forget_mod_meta, list_mods, toggle_mod
+from ...mods import (
+    ModInfo,
+    copy_mod_file,
+    forget_mod_meta,
+    list_mods,
+    mod_base_name,
+    toggle_mod,
+)
 from ...mod_repair import (
     RepairError,
     delete_repair_backup,
@@ -37,7 +45,7 @@ from ...workers import (
 from ..mod_health_dialog import ModHealthDialog
 from ..mod_update_dialog import ModUpdatesDialog
 from .. import icons
-from ..dialogs import ConfirmDialog
+from ..dialogs import ConfirmDialog, StyledDialog, TextInputDialog
 from ..widgets import (
     Card,
     ChibiCompanion,
@@ -242,6 +250,155 @@ class ModRow(QFrame):
         self.check.setChecked(selected)
 
 
+class ModPresetDialog(StyledDialog):
+    """管理当前版本的 Mod 配置：应用、覆盖、重命名和删除。"""
+
+    def __init__(self, parent: QWidget | None, page: "ModsPage") -> None:
+        super().__init__(parent, "Mod 配置", "package", width=560)
+        self.page = page
+
+        tip = QLabel(
+            "应用配置只会启用配置里保存的 Mod，当前版本其它 Mod 会自动关闭。"
+            "配置保存在启动器设置里，不会改动或删除 Mod 文件。"
+        )
+        tip.setObjectName("Muted")
+        tip.setWordWrap(True)
+        self.body.addWidget(tip)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.scroll.setMinimumHeight(300)
+        self.scroll.setMaximumHeight(420)
+        holder = QWidget()
+        self.rows_layout = QVBoxLayout(holder)
+        self.rows_layout.setContentsMargins(0, 0, 4, 0)
+        self.rows_layout.setSpacing(5)
+        self.rows_layout.addStretch(1)
+        self.scroll.setWidget(holder)
+        self.body.addWidget(self.scroll, 1)
+
+        self.empty = QLabel(
+            "还没有保存任何配置。回到 Mod 页面挑好要启用的 Mod，"
+            "点「保存当前…」就能存成一份配置。"
+        )
+        self.empty.setObjectName("Muted")
+        self.empty.setWordWrap(True)
+        self.empty.setAlignment(Qt.AlignCenter)
+        self.empty.setMinimumHeight(180)
+        self.body.addWidget(self.empty, 1)
+
+        self.add_button("关闭", "Secondary", self.accept)
+        self._reload()
+
+    def _reload(self) -> None:
+        while self.rows_layout.count() > 1:
+            item = self.rows_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        added = 0
+        for preset in self.page._presets():
+            name = str(preset.get("name") or "").strip()
+            if not name:
+                continue
+            mods = preset.get("mods")
+            count = (
+                len([item for item in mods if str(item).strip()])
+                if isinstance(mods, list)
+                else 0
+            )
+            row = self._build_row(name, count)
+            self.rows_layout.insertWidget(self.rows_layout.count() - 1, row)
+            added += 1
+        self.scroll.setVisible(added > 0)
+        self.empty.setVisible(added == 0)
+
+    def _build_row(self, name: str, count: int) -> QWidget:
+        row = QFrame()
+        row.setObjectName("SelectRow")
+        row.setAttribute(Qt.WA_StyledBackground, True)
+        row.setFixedHeight(58)
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(12, 8, 12, 8)
+        layout.setSpacing(10)
+
+        icon_box = QLabel()
+        icon_box.setFixedSize(32, 32)
+        icon_box.setAlignment(Qt.AlignCenter)
+        icon_box.setPixmap(icons.pixmap("package", colors()["accent"], 18))
+        icon_box.setStyleSheet(
+            f"background: {colors()['accent_soft']}; border-radius: 8px;"
+        )
+        layout.addWidget(icon_box)
+
+        texts = QVBoxLayout()
+        texts.setSpacing(1)
+        title = QLabel(name)
+        title.setStyleSheet("font-weight: 700; font-size: 12px;")
+        texts.addWidget(title)
+        meta = QLabel(f"{count} 个 Mod")
+        meta.setObjectName("Tiny")
+        texts.addWidget(meta)
+        layout.addLayout(texts, 1)
+
+        if name == self.page._active_preset:
+            layout.addWidget(badge("使用中", "green"))
+
+        apply_btn = icon_button(
+            "check",
+            "应用这份配置（其它 Mod 自动关闭）",
+            colors()["green"],
+            30,
+            15,
+        )
+        apply_btn.clicked.connect(lambda _=False, n=name: self._apply(n))
+        layout.addWidget(apply_btn)
+
+        update_btn = icon_button(
+            "refresh",
+            "用当前启用的 Mod 覆盖这份配置",
+            colors()["text2"],
+            30,
+            15,
+        )
+        update_btn.clicked.connect(lambda _=False, n=name: self._update(n))
+        layout.addWidget(update_btn)
+
+        rename_btn = icon_button(
+            "edit", "重命名配置", colors()["text2"], 30, 15
+        )
+        rename_btn.clicked.connect(lambda _=False, n=name: self._rename(n))
+        layout.addWidget(rename_btn)
+
+        delete_btn = icon_button(
+            "trash",
+            "删除配置（不会删除 Mod 文件）",
+            colors()["muted"],
+            30,
+            15,
+        )
+        delete_btn.clicked.connect(lambda _=False, n=name: self._delete(n))
+        layout.addWidget(delete_btn)
+        return row
+
+    def _apply(self, name: str) -> None:
+        self.page._apply_preset(name)
+        self._reload()
+
+    def _update(self, name: str) -> None:
+        self.page._update_preset_with_current(name)
+        self._reload()
+
+    def _rename(self, name: str) -> None:
+        self.page._rename_preset(name)
+        self._reload()
+
+    def _delete(self, name: str) -> None:
+        self.page._delete_preset(name)
+        self._reload()
+
+
 class ModsPage(QWidget):
     def __init__(self, main, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -260,6 +417,10 @@ class ModsPage(QWidget):
         self._selected: set[str] = set()
         self._select_mode = False
         self._batch_worker: BatchDeleteWorker | None = None
+        # 跨版本迁移用的启动器内剪贴板，只保存文件路径；粘贴时再复制。
+        self._clipboard: list[Path] = []
+        self._preset_syncing = False
+        self._active_preset = ""
         self._build()
         self.main.versions_changed.connect(self._update_version_label)
         self.main.selection_changed.connect(self._on_selection_changed)
@@ -446,6 +607,54 @@ class ModsPage(QWidget):
         self._toolbar_compact = True
         outer.addWidget(toolbar)
 
+        # Mod 配置条：同一版本内保存多套启用方案，换配置只动启用状态。
+        preset_card = Card(soft=True)
+        preset_layout = QHBoxLayout(preset_card)
+        preset_layout.setContentsMargins(15, 8, 15, 8)
+        preset_layout.setSpacing(9)
+
+        preset_icon = QLabel()
+        preset_icon.setPixmap(icons.pixmap("package", colors()["accent"], 18))
+        preset_layout.addWidget(preset_icon)
+        preset_title = QLabel("Mod 配置")
+        preset_title.setStyleSheet("font-weight: 700; font-size: 12px;")
+        preset_layout.addWidget(preset_title)
+
+        self.preset_combo = QComboBox()
+        self.preset_combo.setMinimumWidth(170)
+        self.preset_combo.setToolTip(
+            "选择保存过的配置：只启用配置里的 Mod，其它 Mod 自动关闭"
+        )
+        self.preset_combo.currentIndexChanged.connect(self._on_preset_selected)
+        preset_layout.addWidget(self.preset_combo)
+
+        self.preset_save_btn = QPushButton("保存当前…")
+        self.preset_save_btn.setObjectName("Ghost")
+        self.preset_save_btn.setCursor(Qt.PointingHandCursor)
+        self.preset_save_btn.setToolTip("把当前启用的 Mod 保存成一份配置")
+        self.preset_save_btn.clicked.connect(self._save_preset)
+        preset_layout.addWidget(self.preset_save_btn)
+
+        self.preset_manage_btn = QPushButton("管理")
+        self.preset_manage_btn.setObjectName("Ghost")
+        self.preset_manage_btn.setCursor(Qt.PointingHandCursor)
+        self.preset_manage_btn.setToolTip("重命名、用当前勾选更新或删除配置")
+        self.preset_manage_btn.clicked.connect(self._open_preset_manager)
+        preset_layout.addWidget(self.preset_manage_btn)
+
+        preset_layout.addStretch(1)
+
+        self.paste_btn = QPushButton("粘贴")
+        self.paste_btn.setObjectName("Secondary")
+        self.paste_btn.setIcon(icons.icon("import", colors()["text2"], 15))
+        self.paste_btn.setCursor(Qt.PointingHandCursor)
+        self.paste_btn.setEnabled(False)
+        self.paste_btn.setToolTip("先在其它版本复制 Mod，再切到这里粘贴")
+        self.paste_btn.clicked.connect(self._paste_mods)
+        preset_layout.addWidget(self.paste_btn)
+
+        outer.addWidget(preset_card)
+
         self.repair_banner = Card(soft=True)
         self.repair_banner.setVisible(False)
         banner_layout = QHBoxLayout(self.repair_banner)
@@ -492,6 +701,15 @@ class ModsPage(QWidget):
         self.batch_all_btn.setMinimumHeight(28)
         self.batch_all_btn.clicked.connect(self._select_all_visible)
         batch_layout.addWidget(self.batch_all_btn)
+        self.batch_copy_btn = QPushButton("复制所选")
+        self.batch_copy_btn.setObjectName("Ghost")
+        self.batch_copy_btn.setCursor(Qt.PointingHandCursor)
+        self.batch_copy_btn.setMinimumHeight(28)
+        self.batch_copy_btn.setToolTip(
+            "把选中的 Mod 放进启动器剪贴板，切换到其它版本后点「粘贴」即可迁移"
+        )
+        self.batch_copy_btn.clicked.connect(self._copy_selected)
+        batch_layout.addWidget(self.batch_copy_btn)
         self.batch_disable_btn = QPushButton("批量禁用")
         self.batch_disable_btn.setObjectName("Ghost")
         self.batch_disable_btn.setCursor(Qt.PointingHandCursor)
@@ -556,6 +774,8 @@ class ModsPage(QWidget):
 
         outer.addWidget(card, 1)
         self._update_version_label()
+        self._reload_presets()
+        self._sync_clipboard_button()
 
     # ------------------------------------------------------------------
     def _mods_dir(self) -> Path:
@@ -597,7 +817,10 @@ class ModsPage(QWidget):
 
     def _on_selection_changed(self, _version_id: str = "") -> None:
         self._updates.clear()
+        self._active_preset = ""
         self._update_version_label()
+        self._reload_presets()
+        self._sync_clipboard_button()
         self.refresh_mods()
         self._check_health(auto=True)
 
@@ -712,11 +935,354 @@ class ModsPage(QWidget):
         self.batch_all_btn.setText(
             "取消全选" if total and self._selected >= {r.mod.filename for r in self._rows} else "全选"
         )
-        for btn in (self.batch_delete_btn, self.batch_disable_btn):
+        for btn in (
+            self.batch_copy_btn,
+            self.batch_delete_btn,
+            self.batch_disable_btn,
+        ):
             btn.setEnabled(bool(count))
 
     def _selected_mods(self) -> list[ModInfo]:
         return [mod for mod in self._mods if mod.filename in self._selected]
+
+    # ------------------------------------------------------------------
+    # 复制 / 粘贴：把 Mod 迁移到另一个游戏版本
+    # ------------------------------------------------------------------
+    def _sync_clipboard_button(self) -> None:
+        if not hasattr(self, "paste_btn"):
+            return
+        valid = [path for path in self._clipboard if path.is_file()]
+        self.paste_btn.setEnabled(
+            bool(valid) and bool(self.main.selected_version)
+        )
+        self.paste_btn.setText(f"粘贴 ({len(valid)})" if valid else "粘贴")
+        if valid:
+            names = "\n".join(path.name for path in valid[:10])
+            if len(valid) > 10:
+                names += f"\n… 等共 {len(valid)} 个"
+            self.paste_btn.setToolTip(f"粘贴到当前版本：\n{names}")
+        else:
+            self.paste_btn.setToolTip("先在其它版本复制 Mod，再切到这里粘贴")
+
+    def _copy_selected(self) -> None:
+        mods = self._selected_mods()
+        if not mods:
+            self.main.toast("先勾选要复制的 Mod", "info")
+            return
+        self._clipboard = [mod.path for mod in mods]
+        self._sync_clipboard_button()
+        self.main.toast(
+            f"已复制 {len(mods)} 个 Mod，切换游戏版本后点「粘贴」", "success"
+        )
+
+    def _paste_mods(self) -> None:
+        if not self._clipboard:
+            self.main.toast("剪贴板里还没有 Mod，先在其它版本勾选并复制", "info")
+            return
+        version = self.main.selected_version or ""
+        if not version:
+            self.main.toast("请先选择要粘贴到的游戏版本", "info")
+            return
+        if self.main.game_running and self.main._running_version == version:
+            self.main.toast("游戏正在运行，请先关闭游戏再粘贴 Mod", "error")
+            return
+        dest = self._mods_dir()
+        copied: list[str] = []
+        conflicts: list[str] = []
+        missing: list[str] = []
+        failed: list[str] = []
+        same = 0
+        for src in list(self._clipboard):
+            if not src.is_file():
+                missing.append(src.name)
+                continue
+            if src.parent == dest:
+                same += 1
+                continue
+            try:
+                copy_mod_file(src, dest)
+            except FileExistsError:
+                conflicts.append(src.name)
+            except (OSError, ValueError) as exc:
+                failed.append(f"{src.name}：{exc}")
+            else:
+                copied.append(src.name)
+        self._sync_clipboard_button()
+        if copied:
+            self._mark_preset_custom()
+            self.refresh_mods()
+            self._check_health(auto=True)
+        parts = [f"已粘贴 {len(copied)} 个 Mod"] if copied else []
+        if conflicts:
+            parts.append(f"{len(conflicts)} 个同名文件已存在（未覆盖）")
+        if missing:
+            parts.append(f"{len(missing)} 个源文件已不存在")
+        if same:
+            parts.append(f"{same} 个已在当前版本")
+        if failed:
+            parts.append(f"{len(failed)} 个失败")
+        if not parts:
+            self.main.toast("没有可粘贴的 Mod", "info")
+            return
+        message = "；".join(parts)
+        if copied and not (conflicts or missing or failed):
+            self.main.toast(message, "success")
+        elif copied:
+            self.main.toast(message, "info")
+        else:
+            self.main.toast(message, "error")
+
+    # ------------------------------------------------------------------
+    # Mod 配置（同一版本下的启用方案）
+    # ------------------------------------------------------------------
+    def _presets(self) -> list[dict]:
+        version = self.main.selected_version or ""
+        if not version:
+            return []
+        entries = self.main.config.version_mod_presets.get(version)
+        return entries if isinstance(entries, list) else []
+
+    def _store_presets(
+        self, presets: list[dict], select: str | None = None
+    ) -> None:
+        version = self.main.selected_version or ""
+        if not version:
+            return
+        if presets:
+            self.main.config.version_mod_presets[version] = presets
+        else:
+            self.main.config.version_mod_presets.pop(version, None)
+        self.main.config.save()
+        self._reload_presets(select=select)
+
+    def _reload_presets(self, select: str | None = None) -> None:
+        if not hasattr(self, "preset_combo"):
+            return
+        presets = self._presets()
+        self._preset_syncing = True
+        try:
+            self.preset_combo.clear()
+            self.preset_combo.addItem("自由搭配（不套用配置）", "")
+            for preset in presets:
+                name = str(preset.get("name") or "").strip()
+                if name:
+                    self.preset_combo.addItem(name, name)
+            target = select if select is not None else self._active_preset
+            index = self.preset_combo.findData(target) if target else 0
+            if index < 0:
+                index = 0
+                if target:
+                    self._active_preset = ""
+            elif target:
+                self._active_preset = target
+            self.preset_combo.setCurrentIndex(index)
+        finally:
+            self._preset_syncing = False
+        self.preset_combo.setEnabled(bool(self.main.selected_version))
+
+    def _on_preset_selected(self, index: int) -> None:
+        if self._preset_syncing:
+            return
+        name = str(self.preset_combo.itemData(index) or "")
+        if not name:
+            self._active_preset = ""
+            return
+        self._apply_preset(name)
+
+    def _enabled_base_names(self) -> list[str]:
+        return [
+            mod_base_name(mod.filename)
+            for mod in list_mods(self._mods_dir())
+            if mod.enabled
+        ]
+
+    def _apply_preset(self, name: str) -> None:
+        version = self.main.selected_version or ""
+        preset = next(
+            (item for item in self._presets() if item.get("name") == name), None
+        )
+        if preset is None:
+            self.main.toast("这个 Mod 配置已经不存在了", "error")
+            self._reload_presets()
+            return
+        if not version:
+            self.main.toast("请先选择游戏版本", "info")
+            self._mark_preset_custom()
+            return
+        if self.main.game_running and self.main._running_version == version:
+            self.main.toast("游戏正在运行，请先关闭游戏再切换 Mod 配置", "error")
+            self._mark_preset_custom()
+            return
+        saved = {
+            mod_base_name(str(item))
+            for item in preset.get("mods", [])
+            if str(item).strip()
+        }
+        mods = list_mods(self._mods_dir())
+        changed = 0
+        failed = 0
+        for mod in mods:
+            want = mod_base_name(mod.filename) in saved
+            if mod.enabled == want:
+                continue
+            try:
+                toggle_mod(mod)
+            except (OSError, ValueError):
+                failed += 1
+            else:
+                changed += 1
+        present = {mod_base_name(mod.filename) for mod in mods}
+        missing = len(saved - present)
+        self._active_preset = name
+        self._updates.clear()
+        self.refresh_mods()
+        self._check_health(auto=True)
+        self._reload_presets(select=name)
+        parts = [f"已应用「{name}」：启用 {len(saved) - missing} 个 Mod"]
+        if changed:
+            parts.append(f"切换 {changed} 个")
+        if missing:
+            parts.append(f"{missing} 个配置中的 Mod 不在当前版本")
+        if failed:
+            parts.append(f"{failed} 个切换失败")
+        self.main.toast("；".join(parts), "error" if failed else "success")
+
+    def _mark_preset_custom(self) -> None:
+        self._active_preset = ""
+        if not hasattr(self, "preset_combo"):
+            return
+        if self.preset_combo.currentIndex() != 0:
+            self._preset_syncing = True
+            try:
+                self.preset_combo.setCurrentIndex(0)
+            finally:
+                self._preset_syncing = False
+
+    def _save_preset(self) -> None:
+        if not self.main.selected_version:
+            self.main.toast("请先选择游戏版本", "info")
+            return
+        enabled = self._enabled_base_names()
+        dialog = TextInputDialog(
+            self,
+            "保存 Mod 配置",
+            f"当前启用了 {len(enabled)} 个 Mod。给这份配置起个名字，"
+            "以后切换配置时只会启用这些 Mod。",
+            "",
+            button_text="保存",
+            max_length=24,
+            placeholder="例如：生存整合 / 纯净战斗",
+            player_name=False,
+        )
+        if not dialog.exec():
+            return
+        name = dialog.value().strip()
+        if not name:
+            return
+        presets = list(self._presets())
+        existing = next(
+            (item for item in presets if item.get("name") == name), None
+        )
+        if existing is not None:
+            confirm = ConfirmDialog(
+                self,
+                "覆盖 Mod 配置",
+                f"已经有一份名叫「{name}」的配置。要用当前勾选覆盖它吗？",
+                primary_text="覆盖",
+                icon_name="warning",
+            )
+            if not confirm.exec():
+                return
+            existing["mods"] = enabled
+        else:
+            presets.append({"name": name, "mods": enabled})
+        self._store_presets(presets, select=name)
+        self._active_preset = name
+        self.main.toast(
+            f"已保存 Mod 配置「{name}」（{len(enabled)} 个）", "success"
+        )
+
+    def _update_preset_with_current(self, name: str) -> None:
+        presets = list(self._presets())
+        preset = next(
+            (item for item in presets if item.get("name") == name), None
+        )
+        if preset is None:
+            return
+        confirm = ConfirmDialog(
+            self,
+            "更新 Mod 配置",
+            f"用当前启用的 Mod 覆盖配置「{name}」吗？",
+            primary_text="覆盖",
+            icon_name="warning",
+        )
+        if not confirm.exec():
+            return
+        preset["mods"] = self._enabled_base_names()
+        self._store_presets(presets, select=name)
+        self._active_preset = name
+        self.main.toast(f"已更新配置「{name}」", "success")
+
+    def _rename_preset(self, name: str) -> None:
+        presets = list(self._presets())
+        preset = next(
+            (item for item in presets if item.get("name") == name), None
+        )
+        if preset is None:
+            return
+        dialog = TextInputDialog(
+            self,
+            "重命名 Mod 配置",
+            "输入新的配置名称：",
+            name,
+            button_text="保存",
+            max_length=24,
+            placeholder="配置名称",
+            player_name=False,
+        )
+        if not dialog.exec():
+            return
+        new_name = dialog.value().strip()
+        if not new_name or new_name == name:
+            return
+        if any(item.get("name") == new_name for item in presets):
+            self.main.toast(f"已经有叫「{new_name}」的配置了", "error")
+            return
+        preset["name"] = new_name
+        select = new_name if self._active_preset == name else None
+        if select:
+            self._active_preset = new_name
+        self._store_presets(presets, select=select)
+        self.main.toast(f"配置已重命名为「{new_name}」", "success")
+
+    def _delete_preset(self, name: str) -> None:
+        presets = list(self._presets())
+        target = next(
+            (item for item in presets if item.get("name") == name), None
+        )
+        if target is None:
+            return
+        confirm = ConfirmDialog(
+            self,
+            "删除 Mod 配置",
+            f"确定删除配置「{name}」吗？只会删除这份配置，不会删掉 Mod 文件。",
+            primary_text="删除",
+            icon_name="trash",
+            icon_color=colors()["red"],
+        )
+        if not confirm.exec():
+            return
+        presets = [item for item in presets if item.get("name") != name]
+        if self._active_preset == name:
+            self._active_preset = ""
+        self._store_presets(presets)
+        self.main.toast(f"已删除配置「{name}」", "success")
+
+    def _open_preset_manager(self) -> None:
+        if not self.main.selected_version:
+            self.main.toast("请先选择游戏版本", "info")
+            return
+        ModPresetDialog(self, self).exec()
 
     def _batch_toggle(self, enabled: bool) -> None:
         mods = self._selected_mods()
@@ -741,6 +1307,7 @@ class ModsPage(QWidget):
                 changed += 1
         self._selected.clear()
         self.refresh_mods()
+        self._mark_preset_custom()
         verb = "启用" if enabled else "禁用"
         if failed:
             self.main.toast(f"已{verb} {changed} 个，{failed} 个失败", "error")
@@ -791,6 +1358,7 @@ class ModsPage(QWidget):
             self._updates.pop(Path(path).name, None)
         self._selected.clear()
         self.refresh_mods()
+        self._mark_preset_custom()
         if failed:
             self.main.set_status(f"删除完成：{len(done)} 成功，{len(failed)} 失败", "error")
             self.main.toast(
@@ -908,6 +1476,7 @@ class ModsPage(QWidget):
     def _on_updates_applied(self, success: bool, message: str, _filename: str) -> None:
         self._updates.clear()
         self.refresh_mods()
+        self._mark_preset_custom()
         self._check_health(auto=True)
         self.main.toast(message, "success" if success else "error")
         if success:
@@ -1037,6 +1606,7 @@ class ModsPage(QWidget):
             return
         restored, conflicts = restore_repair(backup)
         self.refresh_mods()
+        self._mark_preset_custom()
         self._check_health(auto=True)
         if conflicts:
             self.main.toast(
@@ -1112,6 +1682,7 @@ class ModsPage(QWidget):
         forget_mod_meta(mod.path.parent, mod.filename)
         self._updates.pop(mod.filename, None)
         self.refresh_mods()
+        self._mark_preset_custom()
         self._check_health(auto=True)
 
     def _toggle_mod(self, mod: ModInfo, enabled: bool) -> None:
@@ -1127,6 +1698,7 @@ class ModsPage(QWidget):
         self.main.toast(f"{action} {mod.name}", "success")
         self._updates.clear()
         self.refresh_mods()
+        self._mark_preset_custom()
         self._check_health(auto=True)
 
     def open_folder(self) -> None:
@@ -1154,5 +1726,7 @@ class ModsPage(QWidget):
 
     def on_show(self) -> None:
         self._update_version_label()
+        self._reload_presets()
+        self._sync_clipboard_button()
         self.refresh_mods()  # 版本或隔离设置可能在其他页面变化
         self._check_health(auto=True)

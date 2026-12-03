@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import re
+import shutil
 import tomllib
 import zipfile
 from dataclasses import dataclass, field, replace
@@ -72,6 +73,14 @@ def _meta_candidates(filename: str) -> list[str]:
     if filename.lower().endswith(".disabled"):
         names.append(filename[: -len(".disabled")])
     return names
+
+
+def mod_base_name(filename: str) -> str:
+    """去掉禁用后缀后的文件名，用来在不同启用状态下识别同一个 Mod。"""
+    text = str(filename)
+    if text.lower().endswith(".disabled"):
+        return text[: -len(".disabled")]
+    return text
 
 
 def mod_meta_json_path(mods_dir: Path, filename: str) -> Path:
@@ -730,3 +739,42 @@ def toggle_mod(mod: ModInfo) -> Path:
         raise FileExistsError(f"目标文件已存在：{new_path.name}")
     path.rename(new_path)
     return new_path
+
+
+def copy_mod_meta(
+    src_dir: Path, src_filename: str, dest_dir: Path, dest_filename: str
+) -> None:
+    """把 Mod 的介绍、来源和图标复制到目标 mods 目录，避免重新联网读取。"""
+    if mod_base_name(src_filename) != mod_base_name(dest_filename):
+        # 元数据以文件名为键；改名复制时图标缓存无法复用，交给游戏列表重新识别。
+        return
+    data = load_mod_meta(Path(src_dir), src_filename)
+    if not data:
+        return
+    icon = _find_meta_icon(Path(src_dir), src_filename)
+    write_mod_meta(Path(dest_dir), dest_filename, data, icon)
+
+
+def copy_mod_file(src_path: Path, dest_dir: Path) -> Path:
+    """复制一个 Mod 文件（保留 .disabled 状态与元数据），不覆盖同名文件。"""
+    src_path = Path(src_path)
+    dest_dir = Path(dest_dir)
+    if not src_path.is_file():
+        raise FileNotFoundError(str(src_path))
+    lower = src_path.name.lower()
+    if not (lower.endswith(".jar") or lower.endswith(".jar.disabled")):
+        raise ValueError("只支持复制 .jar / .jar.disabled 文件")
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    target = dest_dir / src_path.name
+    if target.exists():
+        raise FileExistsError(target.name)
+    try:
+        shutil.copy2(src_path, target)
+    except OSError:
+        try:
+            target.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    copy_mod_meta(src_path.parent, src_path.name, dest_dir, target.name)
+    return target

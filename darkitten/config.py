@@ -15,7 +15,7 @@ APP_SHORT_NAME = "DKL"
 APP_TAGLINE = "恶魔小猫的秘密基地"
 APP_AUTHOR = "LFELKEEA"
 APP_EMAIL = "lfel278623@outlook.com"
-APP_VERSION = "1.21.4"
+APP_VERSION = "1.21.5"
 APP_ID = "DarkittenLauncher"
 DEFAULT_UPDATE_URL = "https://lfelkeea.github.io/darkitten-launcher/update.json"
 
@@ -122,6 +122,9 @@ class Config:
     developer_page_token: str = ""
     # 游戏版本 -> 纯加载器配置。没有条目表示原版启动。
     version_loaders: dict[str, str] = field(default_factory=dict)
+    # 游戏版本 -> 保存的 Mod 配置：[{name, mods: [启用的文件名]}]。
+    # 只记启用项，应用配置时其余 Mod 一律关闭。
+    version_mod_presets: dict[str, list[dict]] = field(default_factory=dict)
     # 游戏版本 -> 用户自定义显示名称。内部目录和 ID 保持不变。
     version_names: dict[str, str] = field(default_factory=dict)
     # 1.9.14 之前加载器版本直接出现在首页。首次运行时把旧选择迁移成绑定，
@@ -302,6 +305,30 @@ class Config:
             for key, value in cfg.version_names.items()
             if str(key).strip() and str(value).strip()
         }
+        if not isinstance(cfg.version_mod_presets, dict):
+            cfg.version_mod_presets = {}
+        presets: dict[str, list[dict]] = {}
+        for key, entries in cfg.version_mod_presets.items():
+            version_id = str(key or "").strip()
+            if not version_id or not isinstance(entries, list):
+                continue
+            cleaned: list[dict] = []
+            for item in entries:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("name") or "").strip()[:24]
+                mods = item.get("mods")
+                if not name or not isinstance(mods, list):
+                    continue
+                files: list[str] = []
+                for filename in mods:
+                    text = str(filename or "").strip()
+                    if text and text not in files:
+                        files.append(text)
+                cleaned.append({"name": name, "mods": files})
+            if cleaned:
+                presets[version_id] = cleaned
+        cfg.version_mod_presets = presets
         if not isinstance(cfg.version_memory, dict):
             cfg.version_memory = {}
         clean_memory: dict[str, int] = {}
