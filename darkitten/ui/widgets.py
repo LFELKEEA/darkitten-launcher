@@ -425,10 +425,11 @@ class SegmentedControl(QWidget):
         self._group.addButton(button)
         self._layout.addWidget(button)
         self._fit_button(button)
-        self._buttons[value] = button
-        if not self._current:
+        # 用按钮数量判断是否首个条目：空字符串也是合法取值（例如「原版」）。
+        if not self._buttons:
             button.setChecked(True)
             self._current = value
+        self._buttons[value] = button
 
     def _on_click(self, value: str) -> None:
         if value != self._current:

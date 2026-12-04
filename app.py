@@ -20,6 +20,7 @@ from darkitten.single_instance import SingleInstanceGuard
 from darkitten.ui import icons, theme
 from darkitten.ui.animations import SplashScreen
 from darkitten.ui.main_window import MainWindow
+from darkitten.ui.wheel_guard import install_wheel_guard
 
 
 def _install_exception_hook() -> None:
@@ -60,6 +61,8 @@ def main() -> int:
 
     _debug("creating QApplication")
     app = QApplication(sys.argv[:1])
+    # 全面禁止滚轮改值：滚轮只滚动页面，不再误改下拉框、滑杆和数字框。
+    install_wheel_guard(app)
     app.setApplicationName(APP_NAME)
     app.setApplicationDisplayName(APP_NAME)
     app.setOrganizationName("DarkittenLauncher")

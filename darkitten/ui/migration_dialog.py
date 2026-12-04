@@ -16,12 +16,14 @@ from PySide6.QtWidgets import (
 
 from ..java import pick_java
 from ..loaders import LOADER_NAMES
+from ..mc_versions import release_versions
 from ..migration import (
     CATEGORY_NAMES,
     DEFAULT_CATEGORIES,
     MigrationError,
     collect_migration_plan,
 )
+from ..servers import required_java_major
 from ..versions import base_version, resolve_version
 from ..workers import LoaderVersionsWorker, MigrationWorker
 from .dialogs import StyledDialog
@@ -47,7 +49,7 @@ CATEGORY_HINTS = {
 
 
 class MigrationDialog(StyledDialog):
-    """把存档、配置和 Mod 迁移到另一个版本，或换成同一个版本上的新加载器。"""
+    """把存档、配置和 Mod 迁移到另一个版本，或修改目标的 MC 版本与加载器。"""
 
     def __init__(self, main, source_id: str = "") -> None:
         super().__init__(main, "迁移游戏版本", "package", width=720)
@@ -65,9 +67,10 @@ class MigrationDialog(StyledDialog):
 
         intro = QLabel(
             "把源版本的存档、配置、资源包和 Mod 迁移到目标版本。"
-            "迁移到另一个已安装版本时源版本保持不动；升级加载器时游戏内容仍在"
-            "原本的版本目录里，只把该版本的加载器切换成新装的那个，并把 Mod "
-            "重新匹配成新加载器可用的版本。"
+            "迁移到另一个已安装版本时源版本保持不动；「修改版本 / 加载器」"
+            "可以直接换 MC 版本或切换加载器（也可以退回原版），目标 MC "
+            "不存在时会先自动安装。Mod 会按新的加载器与 MC 版本自动匹配，"
+            "OptiFine 不做处理。"
         )
         intro.setObjectName("DialogText")
         intro.setWordWrap(True)
@@ -75,7 +78,7 @@ class MigrationDialog(StyledDialog):
 
         self.mode_tabs = SegmentedControl()
         self.mode_tabs.add_item("迁移到已有版本", "existing")
-        self.mode_tabs.add_item("升级加载器", "loader")
+        self.mode_tabs.add_item("修改版本 / 加载器", "loader")
         self.body.addWidget(self.mode_tabs)
 
         self.body.addWidget(self._build_form())
@@ -135,9 +138,12 @@ class MigrationDialog(StyledDialog):
         self.mode_tabs.changed.connect(self._mode_changed)
         self.source_combo.currentIndexChanged.connect(lambda _: self._source_changed())
         self.target_combo.currentIndexChanged.connect(lambda _: self._refresh_preview())
-        self.loader_tabs.changed.connect(lambda _: self._reload_loader_versions())
+        self.target_mc_combo.currentIndexChanged.connect(
+            lambda _: self._target_mc_changed()
+        )
+        self.loader_tabs.changed.connect(lambda _: self._loader_kind_changed())
         self.loader_version_combo.currentIndexChanged.connect(
-            lambda _: self._update_info()
+            lambda _: self._loader_version_changed()
         )
         for box in self.category_boxes.values():
             box.toggled.connect(lambda _: self._refresh_preview())
@@ -191,35 +197,78 @@ class MigrationDialog(StyledDialog):
         loader = QVBoxLayout(self.loader_box)
         loader.setContentsMargins(0, 0, 0, 0)
         loader.setSpacing(9)
+
+        def bold_label(text: str) -> QLabel:
+            label = QLabel(text)
+            label.setFixedWidth(70)
+            label.setStyleSheet("font-weight: 700; font-size: 12px;")
+            return label
+
+        mc_row = QHBoxLayout()
+        mc_row.setSpacing(10)
+        self.target_mc_combo = QComboBox()
+        self.target_mc_combo.setMinimumWidth(380)
+        mc_row.addWidget(bold_label("Minecraft"))
+        mc_row.addWidget(self.target_mc_combo, 1)
+        loader.addLayout(mc_row)
+
         kind_row = QHBoxLayout()
         kind_row.setSpacing(10)
-        kind_label = QLabel("新加载器")
-        kind_label.setFixedWidth(70)
-        kind_label.setStyleSheet("font-weight: 700; font-size: 12px;")
         self.loader_tabs = SegmentedControl()
+        self.loader_tabs.add_item("原版", "")
         self.loader_tabs.add_item("Fabric", "fabric")
         self.loader_tabs.add_item("NeoForge", "neoforge")
         self.loader_tabs.add_item("Forge", "forge")
-        kind_row.addWidget(kind_label)
+        kind_row.addWidget(bold_label("加载器"))
         kind_row.addWidget(self.loader_tabs)
         kind_row.addStretch(1)
         loader.addLayout(kind_row)
 
-        version_row = QHBoxLayout()
+        self.loader_version_box = QWidget()
+        version_row = QHBoxLayout(self.loader_version_box)
+        version_row.setContentsMargins(0, 0, 0, 0)
         version_row.setSpacing(10)
-        version_label = QLabel("加载器版本")
-        version_label.setFixedWidth(70)
-        version_label.setStyleSheet("font-weight: 700; font-size: 12px;")
         self.loader_version_combo = QComboBox()
         self.loader_version_combo.setMinimumWidth(380)
-        version_row.addWidget(version_label)
+        version_row.addWidget(bold_label("加载器版本"))
         version_row.addWidget(self.loader_version_combo, 1)
-        loader.addLayout(version_row)
+        loader.addWidget(self.loader_version_box)
 
         self.loader_info = QLabel("")
         self.loader_info.setObjectName("Tiny")
         self.loader_info.setWordWrap(True)
         loader.addWidget(self.loader_info)
+
+        self.compare_box = QFrame()
+        self.compare_box.setObjectName("SoftCard")
+        self.compare_box.setAttribute(Qt.WA_StyledBackground, True)
+        compare = QGridLayout(self.compare_box)
+        compare.setContentsMargins(12, 9, 12, 9)
+        compare.setHorizontalSpacing(14)
+        compare.setVerticalSpacing(3)
+        for column, text in ((1, "当前"), (3, "修改后")):
+            header = QLabel(text)
+            header.setObjectName("Tiny")
+            header.setStyleSheet("font-weight: 700;")
+            compare.addWidget(header, 0, column)
+        compare.addWidget(QLabel("→"), 0, 2)
+        compare.addWidget(bold_label("Minecraft"), 1, 0)
+        self.compare_mc_from = QLabel("—")
+        self.compare_mc_to = QLabel("—")
+        compare.addWidget(self.compare_mc_from, 1, 1)
+        compare.addWidget(QLabel("→"), 1, 2)
+        compare.addWidget(self.compare_mc_to, 1, 3)
+        compare.addWidget(bold_label("加载器"), 2, 0)
+        self.compare_loader_from = QLabel("—")
+        self.compare_loader_to = QLabel("—")
+        compare.addWidget(self.compare_loader_from, 2, 1)
+        compare.addWidget(QLabel("→"), 2, 2)
+        compare.addWidget(self.compare_loader_to, 2, 3)
+        compare.addWidget(bold_label("OptiFine"), 3, 0)
+        optifine = QLabel("不处理（保持原样）")
+        optifine.setObjectName("Tiny")
+        compare.addWidget(optifine, 3, 1, 1, 3)
+        loader.addWidget(self.compare_box)
         layout.addWidget(self.loader_box)
 
         self.empty_label = QLabel("")
@@ -287,6 +336,7 @@ class MigrationDialog(StyledDialog):
         self.source_combo.setCurrentIndex(index)
         self.source_combo.blockSignals(False)
         self._populate_targets()
+        self._reset_change_defaults(reload=False)
         if not self.main.game_version_summaries():
             self.empty_label.setText(
                 "还没有安装版本。先到“下载”页面安装游戏，再回来迁移。"
@@ -312,26 +362,27 @@ class MigrationDialog(StyledDialog):
             self.target_combo.addItem("没有其他已安装版本", "")
         self.target_combo.blockSignals(False)
         self.existing_hint.setText(
-            "目标版本必须已经安装。若想安装新的加载器版本，请切换到“升级加载器”。"
+            "目标版本必须已经安装。若想改 MC 版本或切换加载器，"
+            "请切换到“修改版本 / 加载器”。"
         )
         if not candidates:
             self.existing_hint.setText(
                 "至少需要两个已安装版本才能迁移到已有版本；"
-                "也可以切换到“升级加载器”，为同一个 MC 版本安装新的加载器。"
+                "也可以切换到“修改版本 / 加载器”，直接改 MC 版本或加载器。"
             )
 
     def _source_changed(self) -> None:
         self._populate_targets()
+        self._reset_change_defaults()
         self._refresh_preview()
-        self._reload_loader_versions()
-        self._update_info()
 
     def _mode_changed(self, mode: str) -> None:
         loader_mode = mode == "loader"
         self.existing_box.setVisible(not loader_mode)
         self.loader_box.setVisible(loader_mode)
-        self.start_btn.setText("安装并迁移" if loader_mode else "开始迁移")
+        self.start_btn.setText("开始修改" if loader_mode else "开始迁移")
         if loader_mode:
+            self._sync_loader_kind()
             self._reload_loader_versions()
         self._refresh_preview()
         self._update_info()
@@ -352,9 +403,116 @@ class MigrationDialog(StyledDialog):
     def _source_summary(self):
         return self._summaries.get(str(self.source_combo.currentData() or ""))
 
-    def _chosen_java(self):
+    def _source_profile(self):
+        """源版本实际使用的加载器 profile；原版返回 None。"""
         summary = self._source_summary()
-        required = max(8, summary.java_major if summary else 8)
+        if summary is None:
+            return None
+        if summary.is_loader_profile or summary.loader:
+            return summary
+        try:
+            return self.main.loader_profile_for(summary.id)
+        except Exception:
+            return None
+
+    def _source_loader_kind(self) -> str:
+        profile = self._source_profile()
+        kind = str(profile.loader or "").strip().lower() if profile else ""
+        return kind if kind in LOADER_NAMES else ""
+
+    def _source_loader_text(self) -> str:
+        profile = self._source_profile()
+        if profile is None or not profile.loader:
+            return "无（原版）"
+        version = str(profile.loader_version or "")
+        return f"{profile.loader} {version}".strip()
+
+    def _target_mc(self) -> str:
+        return str(self.target_mc_combo.currentData() or "")
+
+    def _populate_target_mc(self, preferred: str = "") -> None:
+        source_mc = self._source_mc()
+        values: list[str] = [source_mc] if source_mc else []
+        for summary in self.main.versions:
+            if summary.error or summary.is_loader_profile:
+                continue
+            base = str(summary.base_id or "")
+            if base and base not in values:
+                values.append(base)
+        versions = release_versions(extra=values)
+        self.target_mc_combo.blockSignals(True)
+        self.target_mc_combo.clear()
+        for version in versions:
+            label = version + (" · 当前" if version == source_mc else "")
+            self.target_mc_combo.addItem(label, version)
+        target = str(preferred or source_mc)
+        index = self.target_mc_combo.findData(target)
+        if index < 0:
+            index = self.target_mc_combo.findData(source_mc)
+        self.target_mc_combo.setCurrentIndex(max(0, index))
+        self.target_mc_combo.blockSignals(False)
+
+    def _reset_change_defaults(self, reload: bool = True) -> None:
+        self._populate_target_mc(self._source_mc())
+        self.loader_tabs.set_value(self._source_loader_kind())
+        self._sync_loader_kind()
+        if reload:
+            self._reload_loader_versions()
+
+    def _target_mc_changed(self) -> None:
+        self._update_compare()
+        self._reload_loader_versions()
+        self._update_info()
+        self._update_action()
+        self._refresh_preview()
+
+    def _loader_kind_changed(self) -> None:
+        self._sync_loader_kind()
+        self._reload_loader_versions()
+        self._refresh_preview()
+
+    def _loader_version_changed(self) -> None:
+        self._update_compare()
+        self._update_info()
+        self._refresh_preview()
+
+    def _sync_loader_kind(self) -> None:
+        vanilla = not self.loader_tabs.current()
+        self.loader_version_box.setVisible(not vanilla)
+        self._update_compare()
+        self._update_info()
+        self._update_action()
+
+    def _update_compare(self) -> None:
+        source_mc = self._source_mc()
+        target_mc = self._target_mc()
+        self.compare_mc_from.setText(source_mc or "—")
+        self.compare_mc_to.setText(target_mc or "—")
+        self.compare_loader_from.setText(self._source_loader_text())
+        kind = self.loader_tabs.current()
+        if not kind:
+            self.compare_loader_to.setText("无（原版）")
+            return
+        name = LOADER_NAMES.get(kind, kind)
+        version = str(self.loader_version_combo.currentData() or "")
+        self.compare_loader_to.setText(
+            f"{name} {version}".strip() if version else f"{name}（选择版本）"
+        )
+
+    def _required_java(self) -> int:
+        if self.mode_tabs.current() == "loader":
+            target_mc = self._target_mc()
+            if target_mc:
+                try:
+                    return max(8, required_java_major(target_mc))
+                except Exception:
+                    pass
+        summary = self._source_summary()
+        return max(8, summary.java_major if summary else 8)
+
+    def _chosen_java(self, required: int | None = None):
+        if required is None:
+            required = self._required_java()
         java = pick_java(
             self.main.java_installs, required, self.main.config.java_path
         )
@@ -366,15 +524,24 @@ class MigrationDialog(StyledDialog):
         if self._busy or self.mode_tabs.current() != "loader":
             return
         kind = self.loader_tabs.current()
-        mc_version = self._source_mc()
+        if not kind:
+            self._versions_worker = None
+            self._loader_error = ""
+            self.loader_version_combo.blockSignals(True)
+            self.loader_version_combo.clear()
+            self.loader_version_combo.blockSignals(False)
+            self._update_compare()
+            self._update_info()
+            return
+        mc_version = self._target_mc()
         self._loader_error = ""
         self.loader_version_combo.blockSignals(True)
         self.loader_version_combo.clear()
         self.loader_version_combo.blockSignals(False)
         if not mc_version:
-            self._loader_error = "请先选择源版本。"
-            self.loader_version_combo.addItem("请先选择源版本", "")
-            self._update_action()
+            self._loader_error = "请先选择 Minecraft 版本。"
+            self.loader_version_combo.addItem("请先选择 Minecraft 版本", "")
+            self._update_info()
             return
         self.loader_version_combo.addItem("正在获取版本列表…", "")
         worker = LoaderVersionsWorker(kind, mc_version, self)
@@ -385,7 +552,7 @@ class MigrationDialog(StyledDialog):
             )
         )
         worker.start()
-        self._update_action()
+        self._update_info()
 
     def _loader_versions_ready(self, worker, data, error: str) -> None:
         if worker is not self._versions_worker:
@@ -399,6 +566,7 @@ class MigrationDialog(StyledDialog):
             self.loader_version_combo.addItem("获取失败", "")
             self.loader_version_combo.blockSignals(False)
             self._update_info()
+            self._refresh_preview()
             return
         if not data:
             self._loader_error = (
@@ -408,6 +576,7 @@ class MigrationDialog(StyledDialog):
             self.loader_version_combo.addItem("没有可用版本", "")
             self.loader_version_combo.blockSignals(False)
             self._update_info()
+            self._refresh_preview()
             return
         self._loader_error = ""
         first_stable = next(
@@ -426,18 +595,29 @@ class MigrationDialog(StyledDialog):
         )
         self.loader_version_combo.blockSignals(False)
         self._update_info()
+        self._refresh_preview()
 
     def _update_info(self) -> None:
+        self._update_compare()
         if self.mode_tabs.current() != "loader":
+            self._update_action()
+            return
+        kind = self.loader_tabs.current()
+        mc_version = self._target_mc()
+        if not kind:
+            text = (
+                f"将把内容迁移到 MC {mc_version} 原版，并解除该版本上的加载器绑定。"
+                if mc_version
+                else "请先选择 Minecraft 版本。"
+            )
+            self.loader_info.setText(text)
             self._update_action()
             return
         if self._loader_error:
             self.loader_info.setText(self._loader_error)
             self._update_action()
             return
-        kind = self.loader_tabs.current()
         version = str(self.loader_version_combo.currentData() or "")
-        mc_version = self._source_mc()
         parts = []
         if version and mc_version:
             parts.append(
@@ -445,7 +625,7 @@ class MigrationDialog(StyledDialog):
                 f"{LOADER_NAMES.get(kind, kind)} {version}，安装完成后自动迁移。"
             )
         if kind in ("forge", "neoforge"):
-            java, required, fallback = self._chosen_java()
+            java, required, fallback = self._chosen_java(self._required_java())
             if java:
                 parts.append(
                     f"将使用 Java {java.major or '?'}（{java.path}）运行安装器。"
@@ -483,6 +663,12 @@ class MigrationDialog(StyledDialog):
             self._update_action()
             return
         loader_mode = self.mode_tabs.current() == "loader"
+        target_mc = self._target_mc() if loader_mode else ""
+        if loader_mode and not target_mc:
+            self.preview.setText("请先选择目标 Minecraft 版本。")
+            self._plan = None
+            self._update_action()
+            return
         target_id = "" if loader_mode else str(self.target_combo.currentData() or "")
         try:
             plan = collect_migration_plan(
@@ -491,7 +677,7 @@ class MigrationDialog(StyledDialog):
                 target_id,
                 categories,
                 isolated=bool(self.main.config.version_isolation),
-                content_id=self._source_mc() if loader_mode else "",
+                content_id=target_mc,
                 config=self.main.config,
             )
         except MigrationError as exc:
@@ -522,10 +708,15 @@ class MigrationDialog(StyledDialog):
                 + "）"
             )
         elif loader_mode:
-            lines.append(
-                f"目标：在 MC {plan.source_mc} 上安装新加载器，"
-                "并把该版本的加载器切换过去"
-            )
+            kind = self.loader_tabs.current()
+            if kind:
+                version = str(self.loader_version_combo.currentData() or "")
+                name = LOADER_NAMES.get(kind, kind)
+                action = f"安装 {name}" + (f" {version}" if version else "")
+                action += "，并把该版本的加载器切换过去"
+            else:
+                action = "切换为原版（解除加载器绑定）"
+            lines.append(f"目标：MC {plan.target_mc} · {action}")
         lines.append(
             f"共 {plan.total_files} 个文件 · "
             f"{plan.total_bytes / 1024 / 1024:.1f} MB"
@@ -558,10 +749,15 @@ class MigrationDialog(StyledDialog):
         enabled = bool(self.source_combo.currentData())
         enabled = enabled and bool(self._selected_categories())
         if self.mode_tabs.current() == "loader":
-            enabled = enabled and bool(self.loader_version_combo.currentData())
-            if self.loader_tabs.current() in ("forge", "neoforge"):
-                java, _required, _fallback = self._chosen_java()
-                enabled = enabled and java is not None
+            enabled = enabled and bool(self._target_mc())
+            kind = self.loader_tabs.current()
+            if kind:
+                enabled = enabled and bool(self.loader_version_combo.currentData())
+                if kind in ("forge", "neoforge"):
+                    java, _required, _fallback = self._chosen_java(
+                        self._required_java()
+                    )
+                    enabled = enabled and java is not None
         else:
             enabled = enabled and bool(self.target_combo.currentData())
         self.start_btn.setEnabled(enabled)
@@ -587,18 +783,28 @@ class MigrationDialog(StyledDialog):
         loader_version = ""
         java_path = ""
         target_id = ""
+        target_mc = ""
         if loader_mode:
-            loader_kind = self.loader_tabs.current()
-            loader_version = str(self.loader_version_combo.currentData() or "")
-            if not loader_version:
-                self.main.toast("请选择加载器版本", "info")
+            target_mc = self._target_mc()
+            if not target_mc:
+                self.main.toast("请选择目标 Minecraft 版本", "info")
                 return
-            if loader_kind in ("forge", "neoforge"):
-                java, _required, _fallback = self._chosen_java()
-                if not java:
-                    self.main.toast("未找到满足要求的 Java，请先在设置中指定", "error")
+            loader_kind = self.loader_tabs.current()
+            if loader_kind:
+                loader_version = str(self.loader_version_combo.currentData() or "")
+                if not loader_version:
+                    self.main.toast("请选择加载器版本", "info")
                     return
-                java_path = java.path
+                if loader_kind in ("forge", "neoforge"):
+                    java, _required, _fallback = self._chosen_java(
+                        self._required_java()
+                    )
+                    if not java:
+                        self.main.toast(
+                            "未找到满足要求的 Java，请先在设置中指定", "error"
+                        )
+                        return
+                    java_path = java.path
         else:
             target_id = str(self.target_combo.currentData() or "")
             if not target_id:
@@ -634,6 +840,7 @@ class MigrationDialog(StyledDialog):
             threads=self.main.config.download_threads,
             config=self.main.config,
             parent=self,
+            target_mc=target_mc,
         )
         self._worker = worker
         worker.progress.connect(self._on_progress)
@@ -651,6 +858,7 @@ class MigrationDialog(StyledDialog):
         self.mode_tabs.setEnabled(not busy)
         self.source_combo.setEnabled(not busy and self.source_combo.count() > 0)
         self.target_combo.setEnabled(not busy)
+        self.target_mc_combo.setEnabled(not busy)
         self.loader_tabs.setEnabled(not busy)
         self.loader_version_combo.setEnabled(not busy)
         for box in self.category_boxes.values():
@@ -661,7 +869,11 @@ class MigrationDialog(StyledDialog):
         )
         self.overwrite_box.setEnabled(not busy)
         self.close_btn.setEnabled(not busy)
-        self.start_btn.setText("取消迁移" if busy else "开始迁移")
+        self.start_btn.setText(
+            "取消迁移"
+            if busy
+            else ("开始修改" if self.mode_tabs.current() == "loader" else "开始迁移")
+        )
         if not busy and not self._finished_ok:
             self._update_action()
 
@@ -698,14 +910,18 @@ class MigrationDialog(StyledDialog):
             self.main.set_status("版本迁移完成", "success")
             self.main.toast(message or "迁移完成", "success")
             self._append_log("迁移完成：" + message)
-            if bound_id:
+            if bound_id and version_id and bound_id != version_id:
                 self._append_log(f"{bound_id} 的加载器已切换为 {version_id}")
+            elif bound_id:
+                self._append_log(f"{bound_id} 已切换为原版")
             self._set_busy(False)
             self.start_btn.setText("完成")
             self.start_btn.setEnabled(True)
         else:
             self.progress_text.setText(message)
-            self.start_btn.setText("安装并迁移" if self.mode_tabs.current() == "loader" else "开始迁移")
+            self.start_btn.setText(
+                "开始修改" if self.mode_tabs.current() == "loader" else "开始迁移"
+            )
             self.main.toast(f"迁移失败：{message}", "error")
             self._append_log("迁移失败：" + message)
             self._update_action()

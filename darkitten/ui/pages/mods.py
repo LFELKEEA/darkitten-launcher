@@ -251,16 +251,27 @@ class ModRow(QFrame):
 
 
 class ModPresetDialog(StyledDialog):
-    """管理当前版本的 Mod 配置：应用、覆盖、重命名和删除。"""
+    """管理当前版本/服务端的启用方案：应用、覆盖、重命名和删除。"""
 
-    def __init__(self, parent: QWidget | None, page: "ModsPage") -> None:
-        super().__init__(parent, "Mod 配置", "package", width=560)
+    def __init__(
+        self,
+        parent: QWidget | None,
+        page,
+        title: str = "Mod 配置",
+        item_label: str = "Mod",
+        scope: str = "当前版本",
+        tip_text: str = "",
+    ) -> None:
+        super().__init__(parent, title, "package", width=560)
         self.page = page
+        self.item_label = item_label
 
-        tip = QLabel(
-            "应用配置只会启用配置里保存的 Mod，当前版本其它 Mod 会自动关闭。"
-            "配置保存在启动器设置里，不会改动或删除 Mod 文件。"
+        text = tip_text or (
+            f"应用配置只会启用配置里保存的 {item_label}，{scope}其它 "
+            f"{item_label} 会自动关闭。配置保存在启动器设置里，"
+            f"不会改动或删除 {item_label} 文件。"
         )
+        tip = QLabel(text)
         tip.setObjectName("Muted")
         tip.setWordWrap(True)
         self.body.addWidget(tip)
@@ -279,8 +290,8 @@ class ModPresetDialog(StyledDialog):
         self.body.addWidget(self.scroll, 1)
 
         self.empty = QLabel(
-            "还没有保存任何配置。回到 Mod 页面挑好要启用的 Mod，"
-            "点「保存当前…」就能存成一份配置。"
+            f"还没有保存任何配置。回到{item_label}页面挑好要启用的"
+            f"{item_label}，点「保存当前…」就能存成一份配置。"
         )
         self.empty.setObjectName("Muted")
         self.empty.setWordWrap(True)
@@ -337,7 +348,7 @@ class ModPresetDialog(StyledDialog):
         title = QLabel(name)
         title.setStyleSheet("font-weight: 700; font-size: 12px;")
         texts.addWidget(title)
-        meta = QLabel(f"{count} 个 Mod")
+        meta = QLabel(f"{count} 个 {self.item_label}")
         meta.setObjectName("Tiny")
         texts.addWidget(meta)
         layout.addLayout(texts, 1)
@@ -347,7 +358,7 @@ class ModPresetDialog(StyledDialog):
 
         apply_btn = icon_button(
             "check",
-            "应用这份配置（其它 Mod 自动关闭）",
+            f"应用这份配置（其它 {self.item_label} 自动关闭）",
             colors()["green"],
             30,
             15,
@@ -357,7 +368,7 @@ class ModPresetDialog(StyledDialog):
 
         update_btn = icon_button(
             "refresh",
-            "用当前启用的 Mod 覆盖这份配置",
+            f"用当前启用的 {self.item_label} 覆盖这份配置",
             colors()["text2"],
             30,
             15,
@@ -373,7 +384,7 @@ class ModPresetDialog(StyledDialog):
 
         delete_btn = icon_button(
             "trash",
-            "删除配置（不会删除 Mod 文件）",
+            f"删除配置（不会删除 {self.item_label} 文件）",
             colors()["muted"],
             30,
             15,

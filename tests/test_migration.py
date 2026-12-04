@@ -233,7 +233,10 @@ class _FakeConfig:
         self.saved = 0
 
     def bind_loader(self, version_id: str, loader_id: str) -> None:
-        self.version_loaders[version_id] = loader_id
+        if loader_id:
+            self.version_loaders[version_id] = loader_id
+        else:
+            self.version_loaders.pop(version_id, None)
 
     def loader_for(self, version_id: str) -> str:
         return str(self.version_loaders.get(version_id) or "")
@@ -392,6 +395,199 @@ def _fake(version, mods_dir, **_kwargs):
     dest = mods_dir / version["files"][0]["filename"]
     dest.write_bytes(b"new!")
     return dest
+
+
+class VersionChangeTests(unittest.TestCase):
+    """修改版本 / 加载器：换 MC 版本、换加载器或退回原版。"""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.game = Path(self._tmp.name)
+        _vanilla(self.game, "1.20.1")
+        _loader(self.game, "fabric-loader-0.16.9-1.20.1", "1.20.1")
+        self.config = _FakeConfig()
+        self.config.bind_loader("1.20.1", "fabric-loader-0.16.9-1.20.1")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _worker(self, **kwargs):
+        from darkitten import workers
+
+        return workers.MigrationWorker(
+            self.game,
+            "1.20.1",
+            categories=["mods"],
+            config=self.config,
+            **kwargs,
+        )
+
+    @staticmethod
+    def _stub_plan() -> mock.Mock:
+        return mock.Mock(
+            file_counts={},
+            total_files=0,
+            total_bytes=0,
+            conflicts=0,
+            same_dir=False,
+        )
+
+    def test_vanilla_target_same_mc_clears_binding(self):
+        from darkitten import workers
+
+        worker = self._worker(target_mc="1.20.1")
+        installed: list[str] = []
+        plans: list[dict] = []
+        results: list[tuple] = []
+        worker._version_ready = lambda _version: True
+        worker._install_vanilla = lambda version, _start, _end: installed.append(
+            version
+        )
+        worker.finished.connect(lambda *args: results.append(args))
+
+        with mock.patch.object(
+            workers, "collect_migration_plan",
+            side_effect=lambda *a, **k: plans.append({"args": a, **k})
+            or self._stub_plan(),
+        ), mock.patch.object(workers, "run_migration",
+                             return_value=_FakeReport()):
+            worker._run()
+
+        self.assertEqual(installed, [])
+        self.assertEqual(plans[0]["args"][2], "1.20.1")
+        self.assertEqual(plans[0]["content_id"], "1.20.1")
+        # 同一个 MC 版本退回原版必须解除原来的加载器绑定
+        self.assertEqual(self.config.version_loaders, {})
+        self.assertEqual(self.config.saved, 1)
+        self.assertEqual(len(results), 1)
+        self.assertTrue(results[0][0])
+        self.assertEqual(results[0][2], "1.20.1")
+        self.assertEqual(results[0][3], "1.20.1")
+
+    def test_vanilla_target_new_mc_installs_and_keeps_source(self):
+        from darkitten import workers
+
+        worker = self._worker(target_mc="1.21.4")
+        installed: list[str] = []
+        plans: list[dict] = []
+        worker._version_ready = lambda _version: False
+        worker._install_vanilla = lambda version, _start, _end: installed.append(
+            version
+        )
+
+        with mock.patch.object(
+            workers, "collect_migration_plan",
+            side_effect=lambda *a, **k: plans.append({"args": a, **k})
+            or self._stub_plan(),
+        ), mock.patch.object(workers, "run_migration",
+                             return_value=_FakeReport()):
+            worker._run()
+
+        self.assertEqual(installed, ["1.21.4"])
+        self.assertEqual(plans[0]["args"][2], "1.21.4")
+        self.assertEqual(plans[0]["content_id"], "1.21.4")
+        # 源版本保持不动
+        self.assertEqual(
+            self.config.version_loaders,
+            {"1.20.1": "fabric-loader-0.16.9-1.20.1"},
+        )
+
+    def test_loader_target_uses_new_mc(self):
+        from darkitten import workers
+
+        worker = self._worker(
+            target_mc="1.21.4",
+            loader_kind="fabric",
+            loader_version="0.17.2",
+        )
+        installed_vanilla: list[str] = []
+        installed_loaders: list[tuple] = []
+        plans: list[dict] = []
+        results: list[tuple] = []
+        worker._version_ready = lambda _version: False
+        worker._install_vanilla = (
+            lambda version, _start, _end: installed_vanilla.append(version)
+        )
+        worker._content_version = lambda _loader_id: "1.21.4"
+        worker.finished.connect(lambda *args: results.append(args))
+
+        def fake_install(game_dir, base_mc, kind, version, **_kwargs):
+            profile = f"fabric-loader-{version}-{base_mc}"
+            _loader(Path(game_dir), profile, base_mc)
+            installed_loaders.append((base_mc, kind, version))
+            return profile
+
+        with mock.patch("darkitten.loaders.install_loader", fake_install), \
+                mock.patch.object(
+                    workers, "collect_migration_plan",
+                    side_effect=lambda *a, **k: plans.append({"args": a, **k})
+                    or self._stub_plan(),
+                ), \
+                mock.patch.object(workers, "run_migration",
+                                  return_value=_FakeReport()):
+            worker._run()
+
+        profile = "fabric-loader-0.17.2-1.21.4"
+        self.assertEqual(installed_vanilla, ["1.21.4"])
+        self.assertEqual(installed_loaders, [("1.21.4", "fabric", "0.17.2")])
+        self.assertEqual(plans[0]["content_id"], "1.21.4")
+        self.assertEqual(self.config.version_loaders["1.21.4"], profile)
+        self.assertEqual(
+            self.config.version_loaders["1.20.1"],
+            "fabric-loader-0.16.9-1.20.1",
+        )
+        self.assertEqual(results[0][2], profile)
+        self.assertEqual(results[0][3], "1.21.4")
+
+    def test_existing_mode_does_not_install_or_change_binding(self):
+        from darkitten import workers
+
+        worker = self._worker(target_id="1.20.1")
+        plans: list[dict] = []
+        worker._version_ready = mock.Mock()
+        worker._install_vanilla = mock.Mock()
+
+        with mock.patch.object(
+            workers, "collect_migration_plan",
+            side_effect=lambda *a, **k: plans.append({"args": a, **k})
+            or self._stub_plan(),
+        ), mock.patch.object(workers, "run_migration",
+                             return_value=_FakeReport()):
+            worker._run()
+
+        worker._version_ready.assert_not_called()
+        worker._install_vanilla.assert_not_called()
+        self.assertEqual(plans[0]["args"][2], "1.20.1")
+        self.assertEqual(plans[0]["content_id"], "")
+        self.assertEqual(
+            self.config.version_loaders,
+            {"1.20.1": "fabric-loader-0.16.9-1.20.1"},
+        )
+
+    def test_ready_vanilla_target_skips_install(self):
+        from darkitten import workers
+
+        worker = self._worker(target_mc="1.21.4")
+        worker._version_ready = lambda _version: True
+        worker._install_vanilla = mock.Mock()
+
+        with mock.patch.object(
+            workers, "collect_migration_plan", return_value=self._stub_plan()
+        ), mock.patch.object(workers, "run_migration",
+                             return_value=_FakeReport()):
+            worker._run()
+
+        worker._install_vanilla.assert_not_called()
+
+
+class LoaderUnbindTests(unittest.TestCase):
+    def test_bind_empty_loader_removes_binding(self):
+        from darkitten.config import Config
+
+        cfg = Config()
+        cfg.version_loaders["1.21.4"] = "fabric-loader-0.16.9-1.21.4"
+        cfg.bind_loader("1.21.4", "")
+        self.assertEqual(cfg.version_loaders, {})
 
 
 if __name__ == "__main__":

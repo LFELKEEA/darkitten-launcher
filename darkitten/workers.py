@@ -1532,12 +1532,18 @@ class LoaderInstallWorker(QObject):
 
 
 class MigrationWorker(QObject):
-    """先按需安装加载器，再把存档/配置/Mod 迁移到目标版本。
+    """按需安装目标 MC / 加载器，再把存档/配置/Mod 迁移到目标版本。
+
+    目标有三种：
+    - 另一个已安装版本（``target_id``，不安装任何东西）；
+    - 指定 MC 版本的原版（``target_mc`` 且不带加载器，必要时安装原版并
+      解除该 MC 版本当前绑定的加载器）；
+    - 指定 MC 版本上的新加载器（``target_mc`` + ``loader_kind``）。
 
     加载器只是绑定在原版版本上的 profile，游戏内容永远读原版版本的目录
-    （``prepare_launch`` 的 instance_id 取 summary.base_id）。所以「升级
-    加载器」不是把内容复制到新加载器目录，而是在原版目录里就地重配 Mod，
-    并把新加载器绑定到该原版版本上，原版本的加载器才算真的换了。
+    （``prepare_launch`` 的 instance_id 取 summary.base_id）。所以换加载器
+    不是把内容复制到新加载器目录，而是在对应 MC 目录里就地重配 Mod，并把
+    新加载器绑定到该 MC 版本上。
     """
 
     progress = Signal(int, str)
@@ -1561,11 +1567,13 @@ class MigrationWorker(QObject):
         threads: int = 8,
         config=None,
         parent: QObject | None = None,
+        target_mc: str = "",
     ) -> None:
         super().__init__(parent)
         self.game_dir = Path(game_dir)
         self.source_id = source_id
         self.target_id = target_id
+        self.target_mc = str(target_mc or "").strip()
         self.config = config
         self.categories = list(categories or [])
         self.match_mods = bool(match_mods)
@@ -1608,25 +1616,35 @@ class MigrationWorker(QObject):
         target_id = self.target_id
         bound_id = ""
         # 空值让 collect_migration_plan 自己解析目标对应的原版版本目录；
-        # 只有加载器模式需要显式指定（内容仍留在源的原版版本里）。
+        # 指定 MC 版本或加载器时需要显式给出内容目录。
         content_id = ""
         try:
-            base_mc = self._source_mc()
-            loader_span = 45 if self.loader_kind else 0
+            source_mc = self._source_mc()
+            desired_mc = self.target_mc or source_mc
+            change_mode = bool(self.target_mc)
+            loader_span = 45 if (self.loader_kind or change_mode) else 0
+            base = 0
+            if change_mode and desired_mc and not self._version_ready(desired_mc):
+                self.progress.emit(1, f"正在安装 Minecraft {desired_mc}…")
+                self._install_vanilla(desired_mc, 1, 35)
+                base = 35
             if self.loader_kind:
                 from .loaders import LOADER_NAMES, install_loader
 
                 name = LOADER_NAMES.get(self.loader_kind, self.loader_kind)
-                self.progress.emit(1, f"正在安装 {name} {self.loader_version}…")
+                self.progress.emit(
+                    max(1, base), f"正在安装 {name} {self.loader_version}…"
+                )
+                span = max(1, loader_span - base)
                 target_id = install_loader(
                     self.game_dir,
-                    base_mc,
+                    desired_mc,
                     self.loader_kind,
                     self.loader_version,
                     java_path=self.java_path,
                     source=self.source,
                     progress_cb=lambda p, m: self.progress.emit(
-                        max(1, int(p * loader_span / 100)), m
+                        max(base, min(loader_span, base + int(p * span / 100))), m
                     ),
                     log_cb=self.log_line.emit,
                     cancel_event=self.cancel_event,
@@ -1634,11 +1652,23 @@ class MigrationWorker(QObject):
                 )
                 self.log_line.emit(f"加载器安装完成：{target_id}")
                 # MC 内容全在原版版本目录里，加载器只是换一套启动配置。
-                content_id = self._content_version(target_id) or self.source_id
+                content_id = (
+                    self._content_version(target_id) or desired_mc or self.source_id
+                )
                 bound_id = self._bind_loader(content_id, target_id)
                 if bound_id:
                     self.log_line.emit(f"已把 {bound_id} 的加载器切换为 {target_id}")
                 self.progress.emit(loader_span, "加载器已就绪，开始重配 Mod…")
+            elif change_mode:
+                # 切换为原版：必要时安装目标 MC，并解除该版本上的加载器绑定。
+                target_id = desired_mc
+                content_id = desired_mc
+                if self.cancel_event.is_set():
+                    raise MigrationCancelled()
+                bound_id = self._bind_loader(desired_mc, "")
+                if bound_id:
+                    self.log_line.emit(f"已把 {bound_id} 的加载器切换为原版")
+                self.progress.emit(loader_span, "目标版本已就绪，开始迁移…")
 
             if self.cancel_event.is_set():
                 raise MigrationCancelled()
@@ -1702,9 +1732,38 @@ class MigrationWorker(QObject):
             return ""
         return content_version_id(self.game_dir, resolved, loader_id)
 
+    def _version_ready(self, version_id: str) -> bool:
+        """目标原版版本是否已完整安装，避免切换版本时重复下载。"""
+        from .versions import check_installation, find_version_json, resolve_version
+
+        try:
+            if find_version_json(self.game_dir, version_id) is None:
+                return False
+            resolved = resolve_version(self.game_dir, version_id)
+            return not check_installation(
+                self.game_dir, resolved, check_assets=True
+            )
+        except Exception:
+            return False
+
+    def _install_vanilla(self, version_id: str, start: int, end: int) -> None:
+        """安装目标 MC 原版；已安装时只做一次轻量检查。"""
+        span = max(1, end - start)
+        installer = Installer(
+            self.game_dir,
+            source=self.source,
+            progress_cb=lambda p, m: self.progress.emit(
+                max(start, min(end, start + int(p * span / 100))), m
+            ),
+            log_cb=self.log_line.emit,
+            cancel_event=self.cancel_event,
+            threads=self.threads,
+        )
+        installer.install(version_id, check_assets=True)
+
     def _bind_loader(self, game_id: str, loader_id: str) -> str:
-        """把新加载器绑定到原版版本上，写盘失败也不影响迁移本身。"""
-        if not game_id or not loader_id:
+        """绑定加载器；``loader_id`` 为空表示切换回原版。"""
+        if not game_id:
             return ""
         config = self.config
         try:

@@ -17,6 +17,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QFileDialog,
     QFrame,
@@ -35,7 +36,7 @@ from PySide6.QtWidgets import (
 )
 
 from ...java import pick_java
-from ...mods import list_mods
+from ...mods import copy_mod_file, list_mods, mod_base_name
 from ...server_config import read_server_properties
 from ...servers import (
     EULA_URL,
@@ -77,6 +78,7 @@ from ...workers import (
 from .. import icons
 from ..dialogs import ConfirmDialog, NoticeDialog, TextInputDialog
 from ..mod_update_dialog import ModUpdatesDialog
+from .mods import ModPresetDialog
 from ..server_addons import ServerAddonDialog
 from ..server_config_dialog import ServerConfigDialog
 from ..server_dialog import ServerCreateDialog
@@ -348,6 +350,7 @@ class AddonRow(QFrame):
     toggled = Signal(object, bool)
     details_requested = Signal(object)
     delete_requested = Signal(object)
+    selection_changed = Signal(object, bool)
 
     def __init__(
         self, addon: AddonFile, is_plugin: bool, parent: QWidget | None = None
@@ -361,6 +364,15 @@ class AddonRow(QFrame):
         layout = QHBoxLayout(self)
         layout.setContentsMargins(10, 6, 10, 6)
         layout.setSpacing(9)
+
+        self.check = QCheckBox()
+        self.check.setFixedWidth(18)
+        self.check.setToolTip("选中这个内容以便批量操作")
+        self.check.setVisible(False)
+        self.check.toggled.connect(
+            lambda checked: self.selection_changed.emit(self.addon, checked)
+        )
+        layout.addWidget(self.check)
 
         icon = QLabel()
         icon.setFixedSize(30, 30)
@@ -422,6 +434,20 @@ class AddonRow(QFrame):
             lambda checked: self.toggled.emit(self.addon, checked)
         )
         layout.addWidget(self.switch)
+
+    def set_select_mode(self, enabled: bool) -> None:
+        self.check.setVisible(enabled)
+        if not enabled and self.check.isChecked():
+            self.check.blockSignals(True)
+            self.check.setChecked(False)
+            self.check.blockSignals(False)
+
+    def set_checked(self, checked: bool) -> None:
+        if self.check.isChecked() == checked:
+            return
+        self.check.blockSignals(True)
+        self.check.setChecked(checked)
+        self.check.blockSignals(False)
 
 
 class AddonDropArea(QScrollArea):
@@ -539,6 +565,14 @@ class ServerPage(QWidget):
         self._install_worker: ServerInstallWorker | None = None
         self._install_folder = ""
         self._addon_update_worker: ModUpdateCheckWorker | None = None
+        self._addon_selected: set[str] = set()
+        self._addon_select_mode = False
+        self._addon_clipboard: list[Path] = []
+        self._addon_rows: list[AddonRow] = []
+        self._addon_files: list[AddonFile] = []
+        self._addon_view_folder = ""
+        self._addon_preset_syncing = False
+        self._active_preset = ""
         self._sakura_login_worker: SakuraLoginWorker | None = None
         self._sakura_worker: SakuraRoomWorker | None = None
         self._sakura_tunnel: SakuraTunnelProcess | None = None
@@ -923,6 +957,16 @@ class ServerPage(QWidget):
         drop_tip.setObjectName("Tiny")
         actions.addWidget(drop_tip)
         actions.addStretch(1)
+        self.addon_select_btn = QPushButton("批量选择")
+        self.addon_select_btn.setObjectName("Ghost")
+        self.addon_select_btn.setCursor(Qt.PointingHandCursor)
+        self.addon_select_btn.setToolTip(
+            "勾选多个插件/Mod 后复制到其它服务端或批量启停"
+        )
+        self.addon_select_btn.clicked.connect(
+            lambda _=False: self._toggle_addon_select_mode()
+        )
+        actions.addWidget(self.addon_select_btn)
         self.addon_check_btn = QPushButton("检查更新")
         self.addon_check_btn.setObjectName("Ghost")
         self.addon_check_btn.setCursor(Qt.PointingHandCursor)
@@ -944,6 +988,125 @@ class ServerPage(QWidget):
         self.addon_download_btn.clicked.connect(self.open_addon_dialog)
         actions.addWidget(self.addon_download_btn)
         layout.addLayout(actions)
+
+        # 插件/Mod 配置条：同一服务端内保存多套启用方案。
+        preset_card = Card(soft=True)
+        preset_layout = QHBoxLayout(preset_card)
+        preset_layout.setContentsMargins(15, 8, 15, 8)
+        preset_layout.setSpacing(9)
+
+        preset_icon = QLabel()
+        preset_icon.setPixmap(icons.pixmap("package", colors()["accent"], 18))
+        preset_layout.addWidget(preset_icon)
+        self.addon_preset_title = QLabel("插件配置")
+        self.addon_preset_title.setStyleSheet(
+            "font-weight: 700; font-size: 12px;"
+        )
+        preset_layout.addWidget(self.addon_preset_title)
+
+        self.addon_preset_combo = QComboBox()
+        self.addon_preset_combo.setMinimumWidth(150)
+        self.addon_preset_combo.setToolTip(
+            "选择保存过的配置：只启用配置里的内容，其它内容自动关闭"
+        )
+        self.addon_preset_combo.currentIndexChanged.connect(
+            self._on_preset_selected
+        )
+        preset_layout.addWidget(self.addon_preset_combo)
+
+        self.addon_preset_save_btn = QPushButton("保存当前…")
+        self.addon_preset_save_btn.setObjectName("Ghost")
+        self.addon_preset_save_btn.setCursor(Qt.PointingHandCursor)
+        self.addon_preset_save_btn.setToolTip(
+            "把当前启用的插件/Mod 保存成一份配置"
+        )
+        self.addon_preset_save_btn.clicked.connect(self._save_preset)
+        preset_layout.addWidget(self.addon_preset_save_btn)
+
+        self.addon_preset_manage_btn = QPushButton("管理")
+        self.addon_preset_manage_btn.setObjectName("Ghost")
+        self.addon_preset_manage_btn.setCursor(Qt.PointingHandCursor)
+        self.addon_preset_manage_btn.setToolTip(
+            "重命名、用当前启用项更新或删除配置"
+        )
+        self.addon_preset_manage_btn.clicked.connect(self._open_preset_manager)
+        preset_layout.addWidget(self.addon_preset_manage_btn)
+
+        preset_layout.addStretch(1)
+
+        self.addon_paste_btn = QPushButton("粘贴")
+        self.addon_paste_btn.setObjectName("Secondary")
+        self.addon_paste_btn.setIcon(icons.icon("import", colors()["text2"], 15))
+        self.addon_paste_btn.setCursor(Qt.PointingHandCursor)
+        self.addon_paste_btn.setEnabled(False)
+        self.addon_paste_btn.setToolTip(
+            "先在其它服务端复制插件/Mod，再切到这里粘贴"
+        )
+        self.addon_paste_btn.clicked.connect(self._paste_addons)
+        preset_layout.addWidget(self.addon_paste_btn)
+        layout.addWidget(preset_card)
+
+        self.addon_batch_bar = QFrame()
+        self.addon_batch_bar.setObjectName("SegmentBox")
+        self.addon_batch_bar.setAttribute(Qt.WA_StyledBackground, True)
+        self.addon_batch_bar.setStyleSheet(
+            f"QFrame#SegmentBox {{ background: {colors()['accent_soft']};"
+            f" border: 1px solid {colors()['accent_border']}; border-radius: 9px; }}"
+        )
+        batch_layout = QHBoxLayout(self.addon_batch_bar)
+        batch_layout.setContentsMargins(11, 7, 11, 7)
+        batch_layout.setSpacing(9)
+        self.addon_batch_label = QLabel("已选 0 个")
+        self.addon_batch_label.setObjectName("Tiny")
+        self.addon_batch_label.setStyleSheet("font-weight: 700;")
+        batch_layout.addWidget(self.addon_batch_label, 1)
+        self.addon_batch_all_btn = QPushButton("全选")
+        self.addon_batch_all_btn.setObjectName("Ghost")
+        self.addon_batch_all_btn.setCursor(Qt.PointingHandCursor)
+        self.addon_batch_all_btn.setMinimumHeight(28)
+        self.addon_batch_all_btn.clicked.connect(self._select_all_addons)
+        batch_layout.addWidget(self.addon_batch_all_btn)
+        self.addon_batch_copy_btn = QPushButton("复制所选")
+        self.addon_batch_copy_btn.setObjectName("Ghost")
+        self.addon_batch_copy_btn.setCursor(Qt.PointingHandCursor)
+        self.addon_batch_copy_btn.setMinimumHeight(28)
+        self.addon_batch_copy_btn.setToolTip(
+            "把选中的内容放进启动器剪贴板，切换到其它服务端后点「粘贴」即可迁移"
+        )
+        self.addon_batch_copy_btn.clicked.connect(self._copy_selected_addons)
+        batch_layout.addWidget(self.addon_batch_copy_btn)
+        self.addon_batch_enable_btn = QPushButton("批量启用")
+        self.addon_batch_enable_btn.setObjectName("Ghost")
+        self.addon_batch_enable_btn.setCursor(Qt.PointingHandCursor)
+        self.addon_batch_enable_btn.setMinimumHeight(28)
+        self.addon_batch_enable_btn.clicked.connect(
+            lambda: self._batch_toggle_addons(True)
+        )
+        batch_layout.addWidget(self.addon_batch_enable_btn)
+        self.addon_batch_disable_btn = QPushButton("批量禁用")
+        self.addon_batch_disable_btn.setObjectName("Ghost")
+        self.addon_batch_disable_btn.setCursor(Qt.PointingHandCursor)
+        self.addon_batch_disable_btn.setMinimumHeight(28)
+        self.addon_batch_disable_btn.clicked.connect(
+            lambda: self._batch_toggle_addons(False)
+        )
+        batch_layout.addWidget(self.addon_batch_disable_btn)
+        self.addon_batch_delete_btn = QPushButton("删除所选")
+        self.addon_batch_delete_btn.setObjectName("Danger")
+        self.addon_batch_delete_btn.setCursor(Qt.PointingHandCursor)
+        self.addon_batch_delete_btn.setMinimumHeight(28)
+        self.addon_batch_delete_btn.clicked.connect(self._batch_delete_addons)
+        batch_layout.addWidget(self.addon_batch_delete_btn)
+        self.addon_batch_cancel_btn = QPushButton("退出批量")
+        self.addon_batch_cancel_btn.setObjectName("Ghost")
+        self.addon_batch_cancel_btn.setCursor(Qt.PointingHandCursor)
+        self.addon_batch_cancel_btn.setMinimumHeight(28)
+        self.addon_batch_cancel_btn.clicked.connect(
+            lambda: self._toggle_addon_select_mode(False)
+        )
+        batch_layout.addWidget(self.addon_batch_cancel_btn)
+        self.addon_batch_bar.setVisible(False)
+        layout.addWidget(self.addon_batch_bar)
 
         self.addon_scroll = AddonDropArea()
         self.addon_scroll.setWidgetResizable(True)
@@ -1823,6 +1986,7 @@ class ServerPage(QWidget):
             else "卸载服务端（整个文件夹移入回收站）"
         )
         self._sync_online_controls()
+        self._sync_addon_toolbar()
 
     # ------------------------------------------------------------------
     # 插件
@@ -1831,21 +1995,34 @@ class ServerPage(QWidget):
         info = self._current_info()
         if not hasattr(self, "addon_layout"):
             return
+        folder = info.folder if info is not None else ""
+        if folder != self._addon_view_folder:
+            self._addon_view_folder = folder
+            self._addon_selected.clear()
+            self._addon_select_mode = False
+            self._active_preset = ""
         while self.addon_layout.count():
             item = self.addon_layout.takeAt(0)
             widget = item.widget()
             if widget is not None:
                 widget.setParent(None)
                 widget.deleteLater()
+        self._addon_rows = []
+        self._addon_files = []
         self.addon_layout.addStretch(1)
         self.addon_holder.setMinimumHeight(0)
         if info is None:
             self.addon_empty.setText("")
             self.addon_empty.setVisible(False)
+            self._reload_presets()
+            self._sync_addon_toolbar()
             return
 
         self.addon_path_label.setText(str(addons_dir(info)))
         addons = list_addons(info)
+        self._addon_files = addons
+        valid = {addon.filename for addon in addons}
+        self._addon_selected &= valid
         if not addons:
             self.addon_empty.setText(
                 f"还没有{info.addon_label}。点击“下载{info.addon_label}”从 "
@@ -1853,6 +2030,8 @@ class ServerPage(QWidget):
                 "也可以把 .jar 直接拖进这个列表，或点击“添加内容”从文件管理器选择。"
             )
             self.addon_empty.setVisible(True)
+            self._reload_presets()
+            self._sync_addon_toolbar()
             return
         self.addon_empty.setVisible(False)
         for addon in addons:
@@ -1866,9 +2045,535 @@ class ServerPage(QWidget):
             row.delete_requested.connect(
                 lambda item, i=info: self._delete_addon(i, item)
             )
+            row.selection_changed.connect(self._on_addon_selection_changed)
+            row.set_select_mode(self._addon_select_mode)
+            row.set_checked(addon.filename in self._addon_selected)
+            self._addon_rows.append(row)
             self.addon_layout.insertWidget(self.addon_layout.count() - 1, row)
         self.addon_layout.activate()
         self.addon_holder.setMinimumHeight(self.addon_layout.sizeHint().height())
+        self._reload_presets()
+        self._sync_addon_toolbar()
+
+    # ------------------------------------------------------------------
+    # 批量选择 / 复制粘贴 / 按服务端保存的启用方案
+
+    def _sync_addon_toolbar(self) -> None:
+        if not hasattr(self, "addon_batch_bar"):
+            return
+        info = self._current_info()
+        label = info.addon_label if info is not None else "插件"
+        count = len(self._addon_selected)
+        self.addon_batch_label.setText(f"已选 {count} 个{label}")
+        self.addon_batch_bar.setVisible(
+            self._addon_select_mode and info is not None
+        )
+        self.addon_select_btn.setText(
+            "退出批量" if self._addon_select_mode else "批量选择"
+        )
+        self.addon_select_btn.setEnabled(info is not None)
+        filenames = {addon.filename for addon in self._addon_files}
+        self.addon_batch_all_btn.setText(
+            "取消全选"
+            if filenames and self._addon_selected >= filenames
+            else "全选"
+        )
+        for btn in (
+            self.addon_batch_copy_btn,
+            self.addon_batch_enable_btn,
+            self.addon_batch_disable_btn,
+            self.addon_batch_delete_btn,
+        ):
+            btn.setEnabled(bool(count))
+        self._sync_addon_clipboard_button()
+
+    def _toggle_addon_select_mode(self, state: bool | None = None) -> None:
+        if state is None:
+            state = not self._addon_select_mode
+        if state and not self._addon_files:
+            info = self._current_info()
+            label = info.addon_label if info is not None else "插件"
+            self.toast(f"当前服务端还没有{label}", "info")
+            return
+        self._addon_select_mode = bool(state)
+        if not self._addon_select_mode:
+            self._addon_selected.clear()
+        for row in self._addon_rows:
+            row.set_select_mode(self._addon_select_mode)
+            row.set_checked(row.addon.filename in self._addon_selected)
+        self._sync_addon_toolbar()
+
+    def _on_addon_selection_changed(self, addon: AddonFile, checked: bool) -> None:
+        if checked:
+            self._addon_selected.add(addon.filename)
+        else:
+            self._addon_selected.discard(addon.filename)
+        self._sync_addon_toolbar()
+
+    def _select_all_addons(self) -> None:
+        filenames = {addon.filename for addon in self._addon_files}
+        if filenames and self._addon_selected >= filenames:
+            self._addon_selected.clear()
+        else:
+            self._addon_selected = set(filenames)
+        for row in self._addon_rows:
+            row.set_checked(row.addon.filename in self._addon_selected)
+        self._sync_addon_toolbar()
+
+    def _selected_addons(self) -> list[AddonFile]:
+        return [
+            addon
+            for addon in self._addon_files
+            if addon.filename in self._addon_selected
+        ]
+
+    def _sync_addon_clipboard_button(self) -> None:
+        if not hasattr(self, "addon_paste_btn"):
+            return
+        valid = [path for path in self._addon_clipboard if path.is_file()]
+        info = self._current_info()
+        running = info is not None and info.folder in self._processes
+        self.addon_paste_btn.setEnabled(
+            bool(valid) and info is not None and not running
+        )
+        self.addon_paste_btn.setText(
+            f"粘贴 ({len(valid)})" if valid else "粘贴"
+        )
+        if valid:
+            names = "\n".join(path.name for path in valid[:10])
+            if len(valid) > 10:
+                names += f"\n… 等共 {len(valid)} 个"
+            self.addon_paste_btn.setToolTip(f"粘贴到当前服务端：\n{names}")
+        else:
+            self.addon_paste_btn.setToolTip(
+                "先在其它服务端复制插件/Mod，再切到这里粘贴"
+            )
+        if running:
+            self.addon_paste_btn.setToolTip("服务端运行中，先停止再粘贴")
+
+    def _copy_selected_addons(self) -> None:
+        addons = self._selected_addons()
+        if not addons:
+            self.toast("先勾选要复制的插件/Mod", "info")
+            return
+        self._addon_clipboard = [addon.path for addon in addons]
+        self._sync_addon_clipboard_button()
+        info = self._current_info()
+        label = info.addon_label if info is not None else "插件"
+        self.toast(
+            f"已复制 {len(addons)} 个{label}，切换到其它服务端后点「粘贴」",
+            "success",
+        )
+
+    def _paste_addons(self) -> None:
+        if not self._addon_clipboard:
+            self.toast("剪贴板里还没有插件，先在其它服务端勾选并复制", "info")
+            return
+        info = self._current_info()
+        if info is None:
+            self.toast("请先选择要粘贴到的服务端", "info")
+            return
+        if info.folder in self._processes:
+            self.toast("服务端正在运行，请先停止再粘贴插件/Mod", "error")
+            return
+        dest = addons_dir(info)
+        copied: list[str] = []
+        conflicts: list[str] = []
+        missing: list[str] = []
+        failed: list[str] = []
+        same = 0
+        for src in list(self._addon_clipboard):
+            if not src.is_file():
+                missing.append(src.name)
+                continue
+            if src.parent == dest:
+                same += 1
+                continue
+            try:
+                copy_mod_file(src, dest)
+            except FileExistsError:
+                conflicts.append(src.name)
+            except (OSError, ValueError) as exc:
+                failed.append(f"{src.name}：{exc}")
+            else:
+                copied.append(src.name)
+        self._sync_addon_clipboard_button()
+        if copied:
+            self._mark_preset_custom()
+            self.refresh_addons()
+        parts = [f"已粘贴 {len(copied)} 个{info.addon_label}"] if copied else []
+        if conflicts:
+            parts.append(f"{len(conflicts)} 个同名文件已存在（未覆盖）")
+        if missing:
+            parts.append(f"{len(missing)} 个源文件已不存在")
+        if same:
+            parts.append(f"{same} 个已在当前服务端")
+        if failed:
+            parts.append(f"{len(failed)} 个失败")
+        if not parts:
+            self.toast("没有可粘贴的内容", "info")
+            return
+        message = "；".join(parts)
+        if copied and not (conflicts or missing or failed):
+            self.toast(message, "success")
+        elif copied:
+            self.toast(message, "info")
+        else:
+            self.toast(message, "error")
+
+    def _batch_toggle_addons(self, enabled: bool) -> None:
+        info = self._current_info()
+        addons = self._selected_addons()
+        if info is None or not addons:
+            return
+        changed = 0
+        failed = 0
+        for addon in addons:
+            if addon.enabled == enabled:
+                continue
+            try:
+                toggle_addon(addon)
+            except (ServerError, OSError, ValueError):
+                failed += 1
+            else:
+                changed += 1
+        self._addon_selected.clear()
+        if changed:
+            self._mark_preset_custom()
+        self.refresh_addons()
+        verb = "启用" if enabled else "禁用"
+        message = f"已{verb} {changed} 个{info.addon_label}"
+        if failed:
+            message += f"，{failed} 个失败"
+        self.toast(message, "info" if failed else "success")
+        if changed and info.folder in self._processes:
+            self.toast("需要重启服务端后生效", "info")
+
+    def _batch_delete_addons(self) -> None:
+        info = self._current_info()
+        addons = self._selected_addons()
+        if info is None or not addons:
+            return
+        running = info.folder in self._processes
+        dialog = ConfirmDialog(
+            self,
+            f"卸载{info.addon_label}",
+            f"确定卸载选中的 {len(addons)} 个{info.addon_label}吗？",
+            primary_text="移入回收站",
+            secondary_text="取消",
+            icon_name="trash",
+            icon_color=colors()["red"],
+            details=(
+                "文件会移动到回收站，下载记录和图标也会一并清理。\n"
+                + "\n".join(addon.filename for addon in addons[:8])
+                + ("\n…" if len(addons) > 8 else "")
+                + (
+                    "\n\n服务端正在运行，卸载后需要重启才能生效。"
+                    if running
+                    else ""
+                )
+            ),
+        )
+        if not dialog.exec():
+            return
+        removed = 0
+        failed: list[str] = []
+        for addon in addons:
+            ok, message = delete_addon(addon)
+            if ok:
+                removed += 1
+                self._addon_selected.discard(addon.filename)
+            else:
+                failed.append(f"{addon.name}：{message}")
+        if removed:
+            self._mark_preset_custom()
+        self.refresh_addons()
+        parts = [f"已卸载 {removed} 个{info.addon_label}"]
+        if failed:
+            parts.append(f"{len(failed)} 个失败")
+        self.toast("；".join(parts), "info" if failed else "success")
+        if removed and running:
+            self.toast("需要重启服务端后生效", "info")
+
+    # ------------------------------------------------------------------
+    # 插件/Mod 配置（同一服务端下的启用方案）
+
+    def _presets(self) -> list[dict]:
+        info = self._current_info()
+        if info is None:
+            return []
+        entries = self.main.config.server_addon_presets.get(info.folder)
+        return entries if isinstance(entries, list) else []
+
+    def _store_presets(
+        self, presets: list[dict], select: str | None = None
+    ) -> None:
+        info = self._current_info()
+        if info is None:
+            return
+        if presets:
+            self.main.config.server_addon_presets[info.folder] = presets
+        else:
+            self.main.config.server_addon_presets.pop(info.folder, None)
+        self.main.config.save()
+        self._reload_presets(select=select)
+
+    def _reload_presets(self, select: str | None = None) -> None:
+        if not hasattr(self, "addon_preset_combo"):
+            return
+        info = self._current_info()
+        presets = self._presets()
+        self._addon_preset_syncing = True
+        try:
+            self.addon_preset_combo.clear()
+            self.addon_preset_combo.addItem("自由搭配（不套用配置）", "")
+            for preset in presets:
+                name = str(preset.get("name") or "").strip()
+                if name:
+                    self.addon_preset_combo.addItem(name, name)
+            target = select if select is not None else self._active_preset
+            index = self.addon_preset_combo.findData(target) if target else 0
+            if index < 0:
+                index = 0
+                if target:
+                    self._active_preset = ""
+            elif target:
+                self._active_preset = target
+            self.addon_preset_combo.setCurrentIndex(index)
+        finally:
+            self._addon_preset_syncing = False
+        enabled = info is not None
+        self.addon_preset_combo.setEnabled(enabled)
+        self.addon_preset_save_btn.setEnabled(enabled)
+        self.addon_preset_manage_btn.setEnabled(enabled)
+        if info is not None:
+            self.addon_preset_title.setText(f"{info.addon_label}配置")
+
+    def _on_preset_selected(self, index: int) -> None:
+        if self._addon_preset_syncing:
+            return
+        name = str(self.addon_preset_combo.itemData(index) or "")
+        if not name:
+            self._active_preset = ""
+            return
+        self._apply_preset(name)
+
+    def _enabled_base_names(self) -> list[str]:
+        info = self._current_info()
+        if info is None:
+            return []
+        return [
+            mod_base_name(addon.filename)
+            for addon in list_addons(info)
+            if addon.enabled
+        ]
+
+    def _apply_preset(self, name: str) -> None:
+        info = self._current_info()
+        preset = next(
+            (item for item in self._presets() if item.get("name") == name), None
+        )
+        if preset is None:
+            self.toast("这个配置已经不存在了", "error")
+            self._reload_presets()
+            return
+        if info is None:
+            self.toast("请先选择服务端", "info")
+            self._mark_preset_custom()
+            return
+        if info.folder in self._processes:
+            self.toast("服务端正在运行，请先停止再切换插件配置", "error")
+            self._mark_preset_custom()
+            return
+        saved = {
+            mod_base_name(str(item))
+            for item in preset.get("mods", [])
+            if str(item).strip()
+        }
+        addons = list_addons(info)
+        changed = 0
+        failed = 0
+        for addon in addons:
+            want = mod_base_name(addon.filename) in saved
+            if addon.enabled == want:
+                continue
+            try:
+                toggle_addon(addon)
+            except (ServerError, OSError, ValueError):
+                failed += 1
+            else:
+                changed += 1
+        present = {mod_base_name(addon.filename) for addon in addons}
+        missing = len(saved - present)
+        self._active_preset = name
+        self.refresh_addons()
+        self._reload_presets(select=name)
+        parts = [
+            f"已应用「{name}」：启用 {len(saved) - missing} 个{info.addon_label}"
+        ]
+        if changed:
+            parts.append(f"切换 {changed} 个")
+        if missing:
+            parts.append(f"{missing} 个配置中的内容不在当前服务端")
+        if failed:
+            parts.append(f"{failed} 个切换失败")
+        self.toast("；".join(parts), "error" if failed else "success")
+
+    def _mark_preset_custom(self) -> None:
+        self._active_preset = ""
+        if not hasattr(self, "addon_preset_combo"):
+            return
+        if self.addon_preset_combo.currentIndex() != 0:
+            self._addon_preset_syncing = True
+            try:
+                self.addon_preset_combo.setCurrentIndex(0)
+            finally:
+                self._addon_preset_syncing = False
+
+    def _save_preset(self) -> None:
+        info = self._current_info()
+        if info is None:
+            self.toast("请先选择服务端", "info")
+            return
+        enabled = self._enabled_base_names()
+        dialog = TextInputDialog(
+            self,
+            f"保存{info.addon_label}配置",
+            f"当前启用了 {len(enabled)} 个{info.addon_label}。给这份配置起个名字，"
+            f"以后切换配置时只会启用这些{info.addon_label}。",
+            "",
+            button_text="保存",
+            max_length=24,
+            placeholder="例如：生电整合 / 纯净生存",
+            player_name=False,
+        )
+        if not dialog.exec():
+            return
+        name = dialog.value().strip()
+        if not name:
+            return
+        presets = list(self._presets())
+        existing = next(
+            (item for item in presets if item.get("name") == name), None
+        )
+        if existing is not None:
+            confirm = ConfirmDialog(
+                self,
+                f"覆盖{info.addon_label}配置",
+                f"已经有一份名叫「{name}」的配置。要用当前启用项覆盖它吗？",
+                primary_text="覆盖",
+                icon_name="warning",
+            )
+            if not confirm.exec():
+                return
+            existing["mods"] = enabled
+        else:
+            presets.append({"name": name, "mods": enabled})
+        self._store_presets(presets, select=name)
+        self._active_preset = name
+        self.toast(
+            f"已保存配置「{name}」（{len(enabled)} 个{info.addon_label}）",
+            "success",
+        )
+
+    def _update_preset_with_current(self, name: str) -> None:
+        info = self._current_info()
+        presets = list(self._presets())
+        preset = next(
+            (item for item in presets if item.get("name") == name), None
+        )
+        if preset is None or info is None:
+            return
+        confirm = ConfirmDialog(
+            self,
+            f"更新{info.addon_label}配置",
+            f"用当前启用的{info.addon_label}覆盖配置「{name}」吗？",
+            primary_text="覆盖",
+            icon_name="warning",
+        )
+        if not confirm.exec():
+            return
+        preset["mods"] = self._enabled_base_names()
+        self._store_presets(presets, select=name)
+        self._active_preset = name
+        self.toast(f"已更新配置「{name}」", "success")
+
+    def _rename_preset(self, name: str) -> None:
+        info = self._current_info()
+        presets = list(self._presets())
+        preset = next(
+            (item for item in presets if item.get("name") == name), None
+        )
+        if preset is None:
+            return
+        dialog = TextInputDialog(
+            self,
+            "重命名配置",
+            "输入新的配置名称：",
+            name,
+            button_text="保存",
+            max_length=24,
+            placeholder="配置名称",
+            player_name=False,
+        )
+        if not dialog.exec():
+            return
+        new_name = dialog.value().strip()
+        if not new_name or new_name == name:
+            return
+        if any(item.get("name") == new_name for item in presets):
+            self.toast(f"已经有叫「{new_name}」的配置了", "error")
+            return
+        preset["name"] = new_name
+        select = new_name if self._active_preset == name else None
+        if select:
+            self._active_preset = new_name
+        self._store_presets(presets, select=select)
+        self.toast(f"配置已重命名为「{new_name}」", "success")
+
+    def _delete_preset(self, name: str) -> None:
+        info = self._current_info()
+        presets = list(self._presets())
+        target = next(
+            (item for item in presets if item.get("name") == name), None
+        )
+        if target is None:
+            return
+        label = info.addon_label if info is not None else "插件"
+        confirm = ConfirmDialog(
+            self,
+            f"删除{label}配置",
+            f"确定删除配置「{name}」吗？只会删除这份配置，不会删掉文件。",
+            primary_text="删除",
+            icon_name="trash",
+            icon_color=colors()["red"],
+        )
+        if not confirm.exec():
+            return
+        presets = [item for item in presets if item.get("name") != name]
+        if self._active_preset == name:
+            self._active_preset = ""
+        self._store_presets(presets)
+        self.toast(f"已删除配置「{name}」", "success")
+
+    def _open_preset_manager(self) -> None:
+        info = self._current_info()
+        if info is None:
+            self.toast("请先选择服务端", "info")
+            return
+        label = info.addon_label
+        ModPresetDialog(
+            self,
+            self,
+            title=f"{label}配置",
+            item_label=label,
+            scope="当前服务端",
+            tip_text=(
+                f"应用配置只会启用配置里保存的 {label}，当前服务端其它 "
+                f"{label} 会自动关闭。服务端运行时不能切换配置；"
+                "配置保存在启动器设置里，不会改动或删除文件。"
+            ),
+        ).exec()
 
     def _show_addon_info(self, info: ServerInfo, addon: AddonFile) -> None:
         if addon.project_id:
@@ -1923,6 +2628,7 @@ class ServerPage(QWidget):
         self.toast(f"{addon.name} 已{state}", "success")
         if info.folder in self._processes:
             self.toast("需要重启服务端后生效", "info")
+        self._mark_preset_custom()
         self.refresh_addons()
 
     def _delete_addon(self, info: ServerInfo, addon: AddonFile) -> None:
@@ -1960,6 +2666,8 @@ class ServerPage(QWidget):
         self.toast(f"{addon.name} 已移入回收站", "success")
         if running:
             self.toast("需要重启服务端后生效", "info")
+        self._addon_selected.discard(addon.filename)
+        self._mark_preset_custom()
         self.refresh_addons()
 
     def open_addon_dialog(self) -> None:
@@ -2078,6 +2786,8 @@ class ServerPage(QWidget):
     def _on_addon_updates_applied(
         self, info: ServerInfo, success: bool, message: str, _filename: str
     ) -> None:
+        if success:
+            self._mark_preset_custom()
         self.refresh_addons()
         self.main.toast(message, "success" if success else "error")
         if success and info.folder in self._processes:
