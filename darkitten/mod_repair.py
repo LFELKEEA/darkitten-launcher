@@ -640,6 +640,78 @@ def _installed_modids(mods_dir: Path) -> list[str]:
     return result
 
 
+def _normalize_name(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", str(value or "").lower())
+
+
+def _match_project(hits: list, query: str) -> dict | None:
+    """先找完全同名，再接受明显的包含关系；其余一律不猜。"""
+    target = _normalize_name(query)
+    if not target:
+        return None
+    for hit in hits:
+        if not isinstance(hit, dict):
+            continue
+        if _normalize_name(hit.get("slug")) == target or _normalize_name(
+            hit.get("title")
+        ) == target:
+            return hit
+    for hit in hits:
+        if not isinstance(hit, dict):
+            continue
+        title = _normalize_name(hit.get("title"))
+        slug = _normalize_name(hit.get("slug"))
+        if target in title or target in slug or title in target or slug in target:
+            return hit
+    return None
+
+
+def _best_plugin_version(
+    name: str, server_type: str, game_version: str
+) -> dict | None:
+    from . import modrinth
+
+    try:
+        data = modrinth.search_server_addons(
+            name,
+            server_type=server_type,
+            game_version=game_version,
+            limit=8,
+        )
+    except Exception:
+        return None
+    hits = data.get("hits") if isinstance(data, dict) else None
+    if not isinstance(hits, list):
+        return None
+    hit = _match_project(hits, name)
+    if hit is None:
+        return None
+    project_id = str(hit.get("project_id") or hit.get("slug") or "")
+    if not project_id:
+        return None
+    try:
+        versions = modrinth.fetch_server_addon_versions(
+            project_id, server_type, game_version
+        )
+    except Exception:
+        return None
+    server = str(server_type or "").lower()
+    for version in versions:
+        loaders = {
+            str(item).lower() for item in version.get("loaders") or []
+        }
+        if server in ("paper", "spigot") and not (
+            loaders & {"paper", "spigot", "bukkit", "folia", "purpur"}
+        ):
+            continue
+        if game_version and game_version not in {
+            str(item) for item in version.get("game_versions") or []
+        }:
+            continue
+        return version
+    return None
+
+
 def _best_dependency_version(
     modid: str, game_version: str, loader: str
 ) -> dict | None:
@@ -648,28 +720,20 @@ def _best_dependency_version(
 
     key = str(loader or "").lower()
     if key in ("paper", "spigot"):
-        return None
+        return _best_plugin_version(modid, key, game_version)
     try:
         data = modrinth.search_mods(
-            modid, loader=loader, game_version=game_version, limit=5
+            modid, loader=loader, game_version=game_version, limit=8
         )
     except Exception:
         return None
     hits = data.get("hits") if isinstance(data, dict) else None
     if not isinstance(hits, list):
         return None
-    exact = None
-    for hit in hits:
-        if not isinstance(hit, dict):
-            continue
-        slug = str(hit.get("slug") or "").lower()
-        title = str(hit.get("title") or "").lower()
-        if slug == modid.lower() or title == modid.lower():
-            exact = hit
-            break
-    if exact is None:
+    hit = _match_project(hits, modid)
+    if hit is None:
         return None
-    project_id = str(exact.get("project_id") or exact.get("slug") or "")
+    project_id = str(hit.get("project_id") or hit.get("slug") or "")
     if not project_id:
         return None
     try:

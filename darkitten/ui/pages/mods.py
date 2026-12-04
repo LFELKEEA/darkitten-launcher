@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ...config import LOG_DIR
 from ...mod_updates import ModUpdate
 from ...mods import (
     ModInfo,
@@ -421,6 +422,8 @@ class ModsPage(QWidget):
         self._health_worker: ModConflictCheckWorker | None = None
         self._health_issues = []
         self._health_descriptors = []
+        self._health_missing: list[str] = []
+        self._health_logs: list[str] = []
         self._health_auto = False
         self._repair_backup = None
         self._filter = "all"
@@ -1498,29 +1501,42 @@ class ModsPage(QWidget):
             if not auto:
                 self._health_auto = False
             return
-        if not self._mods:
-            self._health_issues = []
-            self._health_descriptors = []
-            self.health_badge.setText("无 Mod")
-            self.health_badge.setProperty("badge", "gray")
-            repolish(self.health_badge)
-            if not auto:
-                self.main.toast("当前版本还没有安装 Mod", "info")
-            return
         self._health_auto = bool(auto)
         self.health_badge.setText("检查中…")
         self.health_badge.setProperty("badge", "blue")
         repolish(self.health_badge)
         _game_version, loader = self._game_context()
-        worker = ModConflictCheckWorker(self._mods_dir(), loader, self)
+        worker = ModConflictCheckWorker(
+            self._mods_dir(),
+            loader,
+            self,
+            game_dir=self.main.config.version_game_path(
+                self.main.selected_version
+            ),
+            log_dir=LOG_DIR,
+        )
         self._health_worker = worker
         worker.finished.connect(self._on_health_checked)
         worker.start()
 
-    def _on_health_checked(self, issues, descriptors, error: str) -> None:
+    def _on_health_checked(
+        self,
+        issues,
+        descriptors,
+        error: str,
+        log_issues=None,
+        missing=None,
+        logs_checked=None,
+    ) -> None:
         self._health_worker = None
-        self._health_issues = list(issues or [])
         self._health_descriptors = list(descriptors or [])
+        self._health_missing = [
+            str(item) for item in (missing or []) if str(item).strip()
+        ]
+        self._health_logs = [
+            str(item) for item in (logs_checked or []) if str(item).strip()
+        ]
+        self._health_issues = list(issues or []) + list(log_issues or [])
         errors = sum(
             1 for item in self._health_issues if item.severity == "error"
         )
@@ -1536,12 +1552,19 @@ class ModsPage(QWidget):
         elif warnings:
             self.health_badge.setText(f"{warnings} 个警告")
             self.health_badge.setProperty("badge", "orange")
+        elif not self._mods:
+            self.health_badge.setText("无 Mod")
+            self.health_badge.setProperty("badge", "gray")
         else:
             self.health_badge.setText("环境正常")
             self.health_badge.setProperty("badge", "green")
         repolish(self.health_badge)
         if error:
             self.main.toast(f"环境检查失败：{error}", "error")
+            return
+        if not self._health_issues and not self._health_missing and not self._mods:
+            if not self._health_auto:
+                self.main.toast("当前版本还没有安装 Mod", "info")
             return
         if not self._health_auto:
             self._open_health_dialog()
@@ -1556,9 +1579,11 @@ class ModsPage(QWidget):
             game_version=game_version,
             loader=loader,
             version_id=self.main.selected_version or "",
+            log_missing=self._health_missing,
+            logs_checked=self._health_logs,
         )
         dialog.exec()
-        if dialog.repair_backup is not None:
+        if dialog.repair_backup is not None or dialog.dependency_fixes:
             self.refresh_mods()
             self._check_health(auto=True)
 
@@ -1567,7 +1592,7 @@ class ModsPage(QWidget):
             self._health_auto = False
             self.main.toast("正在检查 Mod 环境，稍等一下", "info")
             return
-        if self._health_issues or not self._mods:
+        if self._health_issues or self._health_missing or not self._mods:
             self._open_health_dialog()
             return
         self._check_health(auto=False)

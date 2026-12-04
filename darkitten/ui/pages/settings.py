@@ -98,10 +98,19 @@ class SettingsPage(QWidget):
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
         self._save_timer.timeout.connect(self.main.config.save)
-        # 面板不透明度要重建整份 QSS，逐格拖会明显掉帧；等手停下来再应用。
+        # 面板不透明度要重建整份 QSS，逐格拖会明显掉帧；拖动时只更新数字，
+        # 手停下来（或松开滑块）后再落盘并应用一次。下面的背景参数同理，
+        # 拖动期间只重绘主窗口，不写磁盘、不重载图片。
         self._surface_timer = QTimer(self)
         self._surface_timer.setSingleShot(True)
-        self._surface_timer.timeout.connect(self._apply_surface_opacity)
+        self._surface_timer.timeout.connect(self._commit_surface_opacity)
+        self._bg_save_timer = QTimer(self)
+        self._bg_save_timer.setSingleShot(True)
+        self._bg_save_timer.timeout.connect(self.main.config.save)
+        self._wallpaper_save_timer = QTimer(self)
+        self._wallpaper_save_timer.setSingleShot(True)
+        self._wallpaper_save_timer.timeout.connect(self.main.config.save)
+        self._slider_labels: dict[QSlider, tuple[QLabel, str]] = {}
         self._build()
         self.main.java_installs_changed.connect(self._populate_java)
         self.main.versions_changed.connect(self._update_java_requirement)
@@ -702,6 +711,64 @@ class SettingsPage(QWidget):
         )
         layout.addWidget(hline())
 
+        custom_box = QWidget()
+        custom_layout = QHBoxLayout(custom_box)
+        custom_layout.setContentsMargins(0, 0, 0, 0)
+        custom_layout.setSpacing(6)
+        self.custom_color_buttons: dict[str, QPushButton] = {}
+        for color_key, color_label in (
+            ("bg", "底色"),
+            ("card", "卡片"),
+            ("text", "文字"),
+        ):
+            button = QPushButton(color_label)
+            button.setObjectName("Secondary")
+            button.setCursor(Qt.PointingHandCursor)
+            button.setMinimumWidth(96)
+            button.clicked.connect(
+                lambda _checked=False, key=color_key: self._pick_custom_color(key)
+            )
+            self.custom_color_buttons[color_key] = button
+            custom_layout.addWidget(button)
+        reset_colors_btn = QPushButton("恢复默认")
+        reset_colors_btn.setObjectName("Ghost")
+        reset_colors_btn.setCursor(Qt.PointingHandCursor)
+        reset_colors_btn.clicked.connect(self._reset_custom_colors)
+        custom_layout.addWidget(reset_colors_btn)
+        custom_layout.addStretch(1)
+        layout.addWidget(
+            self._row(
+                "自定义界面配色",
+                "除了强调色，还能单独改窗口底色、卡片和文字颜色；"
+                "其余边框、悬停和输入框颜色会按明暗关系自动推导，"
+                "不会出现字看不清的情况。点上方任意内置配色即可整体恢复。",
+                custom_box,
+            )
+        )
+        layout.addWidget(hline())
+
+        recommended_box = QWidget()
+        recommended_layout = QHBoxLayout(recommended_box)
+        recommended_layout.setContentsMargins(0, 0, 0, 0)
+        recommended_layout.setSpacing(8)
+        self.recommended_btn = QPushButton("使用推荐设置")
+        self.recommended_btn.setObjectName("Soft")
+        self.recommended_btn.setCursor(Qt.PointingHandCursor)
+        self.recommended_btn.setIcon(icons.icon("check", colors()["accent"], 14))
+        self.recommended_btn.clicked.connect(self._apply_recommended_settings)
+        recommended_layout.addWidget(self.recommended_btn)
+        recommended_layout.addStretch(1)
+        layout.addWidget(
+            self._row(
+                "推荐个性化",
+                "套用作者现在使用的深色樱花方案：面板 88%、背景可见度 62%、"
+                "封面显示并居中取景，同时开启游戏自动优化。"
+                "不会替换你已选的背景图片。",
+                recommended_box,
+            )
+        )
+        layout.addWidget(hline())
+
         surface_box = QWidget()
         surface_layout = QVBoxLayout(surface_box)
         surface_layout.setContentsMargins(0, 0, 0, 0)
@@ -712,7 +779,10 @@ class SettingsPage(QWidget):
             int(getattr(self.main.config, "surface_opacity", 100) or 100)
         )
         self.surface_slider.setMinimumWidth(160)
+        self.surface_slider.setSingleStep(1)
+        self.surface_slider.setPageStep(5)
         self.surface_slider.valueChanged.connect(self._save_surface_opacity)
+        self.surface_slider.sliderReleased.connect(self._commit_surface_opacity)
         self.surface_label = QLabel(f"{self.surface_slider.value()}%")
         self.surface_label.setObjectName("Tiny")
         self.surface_label.setMinimumWidth(38)
@@ -762,7 +832,12 @@ class SettingsPage(QWidget):
             int(getattr(self.main.config, "background_opacity", 28))
         )
         self.wallpaper_opacity.setMinimumWidth(160)
+        self.wallpaper_opacity.setSingleStep(1)
+        self.wallpaper_opacity.setPageStep(5)
         self.wallpaper_opacity.valueChanged.connect(self._save_wallpaper_opacity)
+        self.wallpaper_opacity.sliderReleased.connect(
+            self._commit_wallpaper_opacity
+        )
         head = QHBoxLayout()
         head.setContentsMargins(0, 0, 0, 0)
         head.setSpacing(6)
@@ -839,6 +914,26 @@ class SettingsPage(QWidget):
                 "游戏切到后台时自动让出 CPU 与磁盘优先级，切回前台立刻恢复正常，"
                 "不会清理游戏内存。开启后对前台帧率没有影响；下次启动生效。",
                 game_bg_box,
+            )
+        )
+        layout.addWidget(hline())
+
+        auto_optimize_box = QWidget()
+        auto_optimize_layout = QHBoxLayout(auto_optimize_box)
+        auto_optimize_layout.setContentsMargins(0, 0, 0, 0)
+        self.auto_optimize_switch = Switch()
+        self.auto_optimize_switch.setChecked(
+            bool(getattr(self.main.config, "game_auto_optimize", True))
+        )
+        self.auto_optimize_switch.toggled.connect(self._save_auto_optimize)
+        auto_optimize_layout.addWidget(self.auto_optimize_switch)
+        layout.addWidget(
+            self._row(
+                "游戏自动优化",
+                "游戏一启动就自动把进程优先级提到“高于正常”；运行中检测到窗口"
+                "卡住或未响应时临时再提高一档，恢复后自动还原。不会清理内存、"
+                "不注入游戏，关掉后完全不做进程调整；下次启动生效。",
+                auto_optimize_box,
             )
         )
         layout.addWidget(hline())
@@ -1789,14 +1884,23 @@ class SettingsPage(QWidget):
         if hasattr(self, "accent_btn"):
             self.accent_btn.setText(self._accent_text())
             self._paint_accent_swatch(accent)
+        self._paint_custom_buttons()
 
     def _save_palette(self, palette_id: str) -> None:
         accent = str(getattr(self.main.config, "theme_accent", "") or "").strip()
-        if palette_id == self.main.config.theme_palette and not accent:
+        custom = bool(
+            getattr(self.main.config, "custom_theme_enabled", False)
+        )
+        if palette_id == self.main.config.theme_palette and not accent and not custom:
             self._sync_palette_swatches()
             return
         self.main.config.theme_palette = palette_id
         self.main.config.theme_accent = ""
+        # 内置配色本身就是一套完整方案，切过去时清掉手动覆盖色。
+        self.main.config.custom_theme_enabled = False
+        self.main.config.custom_bg = ""
+        self.main.config.custom_card = ""
+        self.main.config.custom_text = ""
         self.main.config.save()
         self.main.apply_theme(self.main.config.theme, palette_id)
         self._sync_palette_swatches()
@@ -1819,16 +1923,18 @@ class SettingsPage(QWidget):
         slider.setValue(int(getattr(self.main.config, field, default) or default))
         slider.setMinimumWidth(160)
         slider.setToolTip(f"{slider.value()}{suffix or ''}")
+        slider.setSingleStep(1)
+        slider.setPageStep(5)
         slider.valueChanged.connect(
             lambda value, f=field, s=suffix, w=slider: self._save_bg_tuning(
                 f, value, s, w
             )
         )
+        slider.sliderReleased.connect(self._commit_bg_tuning)
         return slider
 
-    @staticmethod
     def _slider_row(
-        label: str, slider: QSlider, suffix: str = ""
+        self, label: str, slider: QSlider, suffix: str = ""
     ) -> QHBoxLayout:
         """一行一个滑块：标签定宽，滑块吃掉整行剩下的宽度，右侧实时显示数值。
 
@@ -1854,17 +1960,28 @@ class SettingsPage(QWidget):
 
         refresh(slider.value())
         slider.valueChanged.connect(refresh)
+        # 同步配置到控件时会屏蔽信号，这里留一份引用，方便手动刷新数字。
+        self._slider_labels[slider] = (value, suffix or "")
         return row
 
     def _save_bg_tuning(
         self, field: str, value: int, suffix: str | None, slider: QSlider
     ) -> None:
         slider.setToolTip(f"{int(value)}{suffix or ''}")
-        if int(getattr(self.main.config, field, value)) == int(value):
+        value = int(value)
+        if int(getattr(self.main.config, field, value)) == value:
             return
-        setattr(self.main.config, field, int(value))
+        setattr(self.main.config, field, value)
+        # 拖动中只让主窗口按新参数重绘（paintEvent 直接读配置），
+        # 不重新读图片、不写 config.json，避免每一格都卡一下。
+        self.main.update()
+        if hasattr(self, "_bg_save_timer"):
+            self._bg_save_timer.start(400)
+
+    def _commit_bg_tuning(self) -> None:
+        if hasattr(self, "_bg_save_timer"):
+            self._bg_save_timer.stop()
         self.main.config.save()
-        self.main.apply_background()
 
     def _save_bg_zoom(self, value: int) -> None:
         self._save_bg_tuning("background_zoom", value, "%", self.bg_zoom_slider)
@@ -1923,17 +2040,116 @@ class SettingsPage(QWidget):
         self._apply_accent(picked.name().upper())
         self.main.toast("强调色已应用", "success")
 
-    def _save_surface_opacity(self, value: int) -> None:
-        if hasattr(self, "surface_label"):
-            self.surface_label.setText(f"{int(value)}%")
-        if int(getattr(self.main.config, "surface_opacity", 100) or 100) == int(value):
-            return
-        self.main.config.surface_opacity = int(value)
-        self.main.config.save()
-        if hasattr(self, "_surface_timer"):
-            self._surface_timer.start(80)
+    # ------------------------------------------------------------------
+    # 界面配色（底色 / 卡片 / 文字）与推荐设置
 
-    def _apply_surface_opacity(self) -> None:
+    _CUSTOM_LABELS = {"bg": "底色", "card": "卡片", "text": "文字"}
+
+    def _effective_custom_color(self, key: str) -> str:
+        config = self.main.config
+        if bool(getattr(config, "custom_theme_enabled", False)):
+            value = str(getattr(config, f"custom_{key}", "") or "")
+            if theme.is_hex_color(value):
+                return value.upper()
+        return colors()[key].upper()
+
+    def _paint_custom_buttons(self) -> None:
+        if not hasattr(self, "custom_color_buttons"):
+            return
+        config = self.main.config
+        enabled = bool(getattr(config, "custom_theme_enabled", False))
+        for key, button in self.custom_color_buttons.items():
+            label = self._CUSTOM_LABELS.get(key, key)
+            value = str(getattr(config, f"custom_{key}", "") or "")
+            active = enabled and theme.is_hex_color(value)
+            button.setText(
+                f"{label} · {value.upper()}" if active else f"{label}（跟随）"
+            )
+            button.setToolTip(
+                f"当前{label}颜色 {self._effective_custom_color(key)}，点击修改"
+            )
+
+    def _pick_custom_color(self, key: str) -> None:
+        label = self._CUSTOM_LABELS.get(key, key)
+        seed = self._effective_custom_color(key)
+        picked = QColorDialog.getColor(
+            QColor(seed), self, f"选择{label}颜色", QColorDialog.DontUseNativeDialog
+        )
+        if not picked.isValid():
+            return
+        config = self.main.config
+        config.custom_theme_enabled = True
+        setattr(config, f"custom_{key}", picked.name().upper())
+        config.save()
+        self.main.apply_theme(config.theme, config.theme_palette)
+        self._sync_palette_swatches()
+        self.main.toast(f"{label}颜色已应用", "success")
+
+    def _reset_custom_colors(self) -> None:
+        config = self.main.config
+        if not bool(getattr(config, "custom_theme_enabled", False)) and not any(
+            str(getattr(config, f"custom_{key}", "") or "")
+            for key in self._CUSTOM_LABELS
+        ):
+            return
+        config.custom_theme_enabled = False
+        for key in self._CUSTOM_LABELS:
+            setattr(config, f"custom_{key}", "")
+        config.save()
+        self.main.apply_theme(config.theme, config.theme_palette)
+        self._sync_palette_swatches()
+        self.main.toast("已恢复主题自带的界面颜色", "info")
+
+    def _apply_recommended_settings(self) -> None:
+        """一键套用作者当前使用的个性化方案，不碰背景图片本身。"""
+        config = self.main.config
+        config.theme = "dark"
+        config.theme_palette = "sakura"
+        config.theme_accent = ""
+        config.custom_theme_enabled = False
+        config.custom_bg = ""
+        config.custom_card = ""
+        config.custom_text = ""
+        config.surface_opacity = 88
+        config.background_mode = "cover"
+        config.background_opacity = 62
+        config.background_zoom = 100
+        config.background_x = 50
+        config.background_y = 50
+        config.launch_background = True
+        config.game_auto_optimize = True
+        config.save()
+        if hasattr(self, "theme_seg"):
+            self.theme_seg.set_value("dark")
+        self.main.apply_theme("dark", "sakura")
+        self.main.apply_background()
+        self._sync_personalization()
+        self._refresh_wallpaper_text()
+        for switch in (
+            getattr(self, "launch_bg_switch", None),
+            getattr(self, "auto_optimize_switch", None),
+        ):
+            if switch is not None:
+                switch.blockSignals(True)
+                switch.setChecked(True)
+                switch.blockSignals(False)
+        self.main.toast("已套用推荐个性化设置", "success")
+
+    def _save_surface_opacity(self, value: int) -> None:
+        value = int(value)
+        if hasattr(self, "surface_label"):
+            self.surface_label.setText(f"{value}%")
+        if int(getattr(self.main.config, "surface_opacity", 100) or 100) == value:
+            return
+        # 先记到配置里，真正重建 QSS 要等手停下来；拖动过程中只刷新数字。
+        self.main.config.surface_opacity = value
+        if hasattr(self, "_surface_timer"):
+            self._surface_timer.start(320)
+
+    def _commit_surface_opacity(self) -> None:
+        if hasattr(self, "_surface_timer"):
+            self._surface_timer.stop()
+        self.main.config.save()
         self.main.apply_theme(self.main.config.theme, self.main.config.theme_palette)
 
     def _wallpaper_text(self) -> str:
@@ -2002,17 +2218,40 @@ class SettingsPage(QWidget):
         self.main.apply_background()
 
     def _save_wallpaper_opacity(self, value: int) -> None:
-        if int(getattr(self.main.config, "background_opacity", 28)) == int(value):
+        value = int(value)
+        if int(getattr(self.main.config, "background_opacity", 28)) == value:
             return
-        self.main.config.background_opacity = int(value)
+        self.main.config.background_opacity = value
+        # 背景图已经加载在 MainWindow 里，改可见度只需重绘，不用重新读文件。
+        if getattr(self.main, "_bg_image", None) is not None:
+            self.main.update()
+        if hasattr(self, "_wallpaper_save_timer"):
+            self._wallpaper_save_timer.start(400)
+
+    def _commit_wallpaper_opacity(self) -> None:
+        if hasattr(self, "_wallpaper_save_timer"):
+            self._wallpaper_save_timer.stop()
         self.main.config.save()
-        self.main.apply_background()
 
     def _save_launch_background(self, checked: bool) -> None:
         if bool(getattr(self.main.config, "launch_background", True)) == bool(checked):
             return
         self.main.config.launch_background = bool(checked)
         self.main.config.save()
+
+    def _save_auto_optimize(self, checked: bool) -> None:
+        if bool(getattr(self.main.config, "game_auto_optimize", True)) == bool(
+            checked
+        ):
+            return
+        self.main.config.game_auto_optimize = bool(checked)
+        self.main.config.save()
+        self.main.toast(
+            "游戏启动后会自动优化，运行中卡顿也会自动调整"
+            if checked
+            else "已关闭游戏自动优化，不再调整游戏进程",
+            "success" if checked else "info",
+        )
 
     def _save_auto(self, checked: bool) -> None:
         if bool(self.main.config.auto_complete) == bool(checked):
@@ -2084,6 +2323,32 @@ class SettingsPage(QWidget):
                 slider.setValue(int(getattr(config, field, slider.value())))
                 slider.blockSignals(False)
                 slider.setToolTip(f"{slider.value()}{suffix or ''}")
+                entry = getattr(self, "_slider_labels", {}).get(slider)
+                if entry is not None:
+                    entry[0].setText(f"{slider.value()}{entry[1]}")
+        if hasattr(self, "wallpaper_opacity"):
+            slider = self.wallpaper_opacity
+            slider.blockSignals(True)
+            slider.setValue(int(getattr(config, "background_opacity", 28)))
+            slider.blockSignals(False)
+            entry = getattr(self, "_slider_labels", {}).get(slider)
+            if entry is not None:
+                entry[0].setText(f"{slider.value()}{entry[1]}")
+        self._paint_custom_buttons()
+        if hasattr(self, "auto_optimize_switch"):
+            self.auto_optimize_switch.blockSignals(True)
+            self.auto_optimize_switch.setChecked(
+                bool(getattr(config, "game_auto_optimize", True))
+            )
+            self.auto_optimize_switch.blockSignals(False)
+        if hasattr(self, "launch_bg_switch"):
+            self.launch_bg_switch.blockSignals(True)
+            self.launch_bg_switch.setChecked(
+                bool(getattr(config, "launch_background", True))
+            )
+            self.launch_bg_switch.blockSignals(False)
+        if hasattr(self, "theme_seg"):
+            self.theme_seg.set_value(config.theme)
 
     def on_show(self) -> None:
         self.refresh_account()

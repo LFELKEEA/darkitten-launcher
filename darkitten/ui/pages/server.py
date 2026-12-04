@@ -73,6 +73,7 @@ from ...workers import (
     ModUpdateCheckWorker,
     SakuraLoginWorker,
     SakuraRoomWorker,
+    ServerHealthCheckWorker,
     ServerInstallWorker,
 )
 from .. import icons
@@ -82,6 +83,7 @@ from .mods import ModPresetDialog
 from ..server_addons import ServerAddonDialog
 from ..server_config_dialog import ServerConfigDialog
 from ..server_dialog import ServerCreateDialog
+from ..server_health_dialog import ServerHealthDialog
 from ..widgets import (
     Card,
     ChibiCompanion,
@@ -565,6 +567,7 @@ class ServerPage(QWidget):
         self._install_worker: ServerInstallWorker | None = None
         self._install_folder = ""
         self._addon_update_worker: ModUpdateCheckWorker | None = None
+        self._server_health_worker: ServerHealthCheckWorker | None = None
         self._addon_selected: set[str] = set()
         self._addon_select_mode = False
         self._addon_clipboard: list[Path] = []
@@ -967,6 +970,15 @@ class ServerPage(QWidget):
             lambda _=False: self._toggle_addon_select_mode()
         )
         actions.addWidget(self.addon_select_btn)
+        self.addon_health_btn = QPushButton("检查环境")
+        self.addon_health_btn.setObjectName("Soft")
+        self.addon_health_btn.setCursor(Qt.PointingHandCursor)
+        self.addon_health_btn.setIcon(icons.icon("check", colors()["accent"], 14))
+        self.addon_health_btn.setToolTip(
+            "检查重复插件、缺前置、API 版本与最近日志里的报错，并支持一键修复"
+        )
+        self.addon_health_btn.clicked.connect(self._check_server_health)
+        actions.addWidget(self.addon_health_btn)
         self.addon_check_btn = QPushButton("检查更新")
         self.addon_check_btn.setObjectName("Ghost")
         self.addon_check_btn.setCursor(Qt.PointingHandCursor)
@@ -2680,7 +2692,43 @@ class ServerPage(QWidget):
         self.refresh_addons()
 
     # ------------------------------------------------------------------
-    # 插件检查更新与本地导入
+    # 服务端环境检查、插件检查更新与本地导入
+
+    def _check_server_health(self) -> None:
+        info = self._current_info()
+        if info is None:
+            self.toast("请先选择一个服务端", "info")
+            return
+        if self._server_health_worker is not None:
+            self.toast("正在检查服务端环境，请稍候", "info")
+            return
+        self.addon_health_btn.setEnabled(False)
+        self.addon_health_btn.setText("检查中…")
+        worker = ServerHealthCheckWorker(info, self)
+        self._server_health_worker = worker
+        worker.finished.connect(
+            lambda health, folder=info.folder: self._on_server_health_checked(
+                folder, health
+            )
+        )
+        worker.start()
+
+    def _on_server_health_checked(self, folder: str, health) -> None:
+        self._server_health_worker = None
+        self.addon_health_btn.setEnabled(True)
+        self.addon_health_btn.setText("检查环境")
+        info = self._current_info()
+        if isinstance(health, Exception):
+            self.toast(f"环境检查失败：{health}", "error")
+            return
+        if info is None or info.folder != folder:
+            return
+        running = info.folder in self._processes
+        dialog = ServerHealthDialog(self, health, running=running)
+        dialog.exec()
+        if dialog.repair_done:
+            self.refresh_addons()
+            self.toast("服务端环境已处理，建议启动一次确认", "success")
 
     def _check_addon_updates(self) -> None:
         info = self._current_info()

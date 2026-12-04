@@ -61,6 +61,8 @@ class LaunchPlan:
     cleanup: Any = None
     # 游戏窗口出现后自动降优先级，让启动器与前台应用保持响应。
     background_tune: bool = False
+    # 游戏自动优化：启动即提升优先级，检测到未响应时临时再提一档。
+    auto_optimize: bool = False
 
     @property
     def command_line(self) -> str:
@@ -483,6 +485,7 @@ def prepare_launch(
         warnings=warnings,
         cleanup=offline_runtime,
         background_tune=bool(getattr(cfg, "launch_background", False)),
+        auto_optimize=bool(getattr(cfg, "game_auto_optimize", True)),
     )
 
 
@@ -533,8 +536,8 @@ class GameProcess(QObject):
 
         process = self._process
         self.started_ok.emit(process.pid)
-        if self.plan.background_tune:
-            self._start_background_tune(process.pid)
+        if self.plan.background_tune or self.plan.auto_optimize:
+            self._start_process_tune(process.pid)
 
         # 输出读取必须和进程等待分开：某些子进程（如 Forge 安装器或游戏内
         # 拉起的辅助进程）会继承 stdout 管道，父进程退出后管道仍被占住。
@@ -555,27 +558,29 @@ class GameProcess(QObject):
         reader.join(0.25)
         self._finish(code)
 
-    def _start_background_tune(self, pid: int) -> None:
-        """持续跟随前台状态切换优先级，而不是一次性降完就不管了。
+    def _start_process_tune(self, pid: int) -> None:
+        """跟随前台状态调整优先级，并在游戏卡住时临时提一档。
 
-        游戏在前台时保持 NORMAL，切走才降到 BELOW_NORMAL + Low IO，切回来
-        立刻恢复。既不会拖慢 JVM 冷启动，也不会让玩家在游戏里持续跑低优先级。
+        - 自动优化开启：游戏窗口一出现就提到 ABOVE_NORMAL；运行中连续
+          观察到窗口未响应时短暂提到 HIGH，恢复响应后自动退回基础档。
+        - 后台优化开启：切到后台降到 BELOW_NORMAL + Low IO，切回前台
+          立刻恢复。两条规则共用同一份状态，避免互相把优先级改回去。
         """
-        state = {"background": False, "seen_foreground": False}
+        auto = bool(getattr(self.plan, "auto_optimize", False))
+        background_enabled = bool(getattr(self.plan, "background_tune", False))
+        state = {
+            "background": False,
+            "seen_foreground": False,
+            "boosted": False,
+            "hang_streak": 0,
+            "ok_streak": 0,
+        }
 
-        def apply(background: bool) -> None:
-            if background == state["background"]:
-                return
-            if background:
-                if proc_tune.set_background(pid):
-                    state["background"] = True
-                    self.output.emit(
-                        "[后台优化] 游戏已切到后台，已让出 CPU 与磁盘优先级"
-                    )
+        def base_foreground() -> None:
+            if auto:
+                proc_tune.set_above_normal(pid)
             else:
                 proc_tune.restore_foreground(pid)
-                state["background"] = False
-                self.output.emit("[后台优化] 游戏回到前台，已恢复正常优先级")
 
         def run() -> None:
             # 先等窗口建出来，避免对着还没起来的 JVM 反复开句柄。
@@ -590,6 +595,11 @@ class GameProcess(QObject):
                 time.sleep(1.0)
             if not window:
                 return
+            if auto and proc_tune.set_above_normal(pid):
+                self.output.emit(
+                    "[自动优化] 已提升游戏进程优先级（高于正常），"
+                    "运行中检测到卡顿会自动再调整"
+                )
             # 还没进过前台就降优先级会拖慢加载世界，先等它露一次面再开始跟随。
             grace = time.time() + 120
             while time.time() < grace and proc_tune.is_alive(pid):
@@ -604,7 +614,48 @@ class GameProcess(QObject):
                 foreground = proc_tune.is_foreground(pid, window)
                 if foreground:
                     state["seen_foreground"] = True
-                apply(not foreground and state["seen_foreground"])
+                    if state["background"]:
+                        base_foreground()
+                        state["background"] = False
+                        self.output.emit(
+                            "[后台优化] 游戏回到前台，已恢复正常优先级"
+                        )
+                    if auto:
+                        if proc_tune.is_hung(pid, window):
+                            state["hang_streak"] += 1
+                            state["ok_streak"] = 0
+                        else:
+                            state["hang_streak"] = 0
+                            if state["boosted"]:
+                                state["ok_streak"] += 1
+                        if (
+                            state["hang_streak"] >= 2
+                            and not state["boosted"]
+                            and proc_tune.set_high(pid)
+                        ):
+                            state["boosted"] = True
+                            state["ok_streak"] = 0
+                            self.output.emit(
+                                "[自动优化] 检测到游戏未响应，已临时提升优先级，"
+                                "恢复响应后自动还原"
+                            )
+                        elif state["boosted"] and state["ok_streak"] >= 2:
+                            proc_tune.set_above_normal(pid)
+                            state["boosted"] = False
+                            self.output.emit(
+                                "[自动优化] 游戏已恢复响应，优先级回到基础档"
+                            )
+                elif state["seen_foreground"]:
+                    # 卡顿提升只在游戏处于前台时使用，切到后台直接退回，
+                    # 避免后台进程继续占着 HIGH。
+                    state["boosted"] = False
+                    if background_enabled and not state["background"]:
+                        if proc_tune.set_background(pid):
+                            state["background"] = True
+                            self.output.emit(
+                                "[后台优化] 游戏已切到后台，"
+                                "已让出 CPU 与磁盘优先级"
+                            )
                 time.sleep(1.5)
 
         threading.Thread(target=run, daemon=True).start()

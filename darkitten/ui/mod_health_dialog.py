@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 
 from ..mod_conflicts import ModDescriptor, ModIssue
 from ..mod_repair import (
+    RepairBlocked,
     RepairError,
     apply_repair,
     build_repair_plan,
@@ -78,6 +79,8 @@ class ModHealthDialog(StyledDialog):
         game_version: str = "",
         loader: str = "",
         version_id: str = "",
+        log_missing: list[str] | None = None,
+        logs_checked: list[str] | None = None,
     ) -> None:
         errors = sum(1 for item in issues if item.severity == "error")
         warnings = sum(1 for item in issues if item.severity == "warning")
@@ -98,6 +101,12 @@ class ModHealthDialog(StyledDialog):
         self.mods_dir = Path(mods_dir) if mods_dir else None
         self.game_version = str(game_version or "")
         self.loader = str(loader or "")
+        self.log_missing = [
+            str(item) for item in (log_missing or []) if str(item).strip()
+        ]
+        self.logs_checked = [
+            str(item) for item in (logs_checked or []) if str(item).strip()
+        ]
         self.repair_backup = None
         self.dependency_fixes: list = []
         self.remaining_errors: list[str] = []
@@ -110,25 +119,29 @@ class ModHealthDialog(StyledDialog):
         scope.addWidget(badge(loader or "原版", "gray"))
         enabled = sum(1 for item in self.descriptors if item.valid)
         scope.addWidget(badge(f"{enabled} 个已启用 Mod", "gray"))
+        if self.logs_checked:
+            scope.addWidget(badge(f"已读 {len(self.logs_checked)} 份日志", "blue"))
         scope.addStretch(1)
         scope_widget = QWidget()
         scope_widget.setLayout(scope)
         self.body.addWidget(scope_widget)
 
         intro = QLabel(
-            "读取每个 Mod 的加载器、modId、前置与冲突声明，并按当前版本的"
-            "加载器和实际安装版本判断。检查本身不会改动文件；一键解决只把"
-            "确认冲突的文件移入备份，不改动、不覆盖原文件。"
+            "读取每个 Mod 的加载器、modId、前置与冲突声明，并解析最近一次"
+            "游戏日志里的真实报错（缺前置、Mixin 冲突、Java 版本等）。"
+            "检查本身不会改动文件；一键解决只把确认冲突的文件移入备份，"
+            "缺的前置按当前游戏版本和加载器补装，找不到匹配文件时不会乱装。"
         )
         intro.setObjectName("Muted")
         intro.setWordWrap(True)
         self.body.addWidget(intro)
 
         self.plan = None
-        if issues and self.mods_dir is not None:
+        if (issues or self.log_missing) and self.mods_dir is not None:
             self.plan = build_repair_plan(
                 self.mods_dir, self.descriptors, self.loader
             )
+            self._merge_log_missing()
         if self.plan is not None and self.plan.actions:
             fixable = QLabel(
                 f"自动修复：可移出 {len(self.plan.actions)} 个冲突文件并保留备份。"
@@ -180,8 +193,8 @@ class ModHealthDialog(StyledDialog):
             note.setStyleSheet(f"color: {colors()['muted']};")
             self.body.addWidget(note)
 
-        if not issues:
-            empty = QLabel("当前 mods 文件夹没有检测到明显问题，猫猫盖章。")
+        if not issues and not self.log_missing:
+            empty = QLabel("当前 mods 文件夹和最近的游戏日志都没有检测到明显问题，猫猫盖章。")
             empty.setObjectName("Muted")
             empty.setAlignment(Qt.AlignCenter)
             empty.setMinimumHeight(160)
@@ -210,6 +223,32 @@ class ModHealthDialog(StyledDialog):
             )
         self.add_button("复制检查报告", "Secondary", self._copy)
         self.add_button("关闭", "Secondary", self.reject)
+
+    def _merge_log_missing(self) -> None:
+        """把日志里点名缺失、但 jar 声明里没有体现的前置并入补装计划。"""
+        if self.plan is None or not self.log_missing:
+            return
+        provided: set[str] = set()
+        for desc in self.descriptors:
+            if not desc.valid:
+                continue
+            provided.update(item.lower() for item in desc.modids)
+            provided.update(item.lower() for item in desc.nested_provides)
+        known = {
+            item.modid.lower() for item in self.plan.blocked if item.modid
+        }
+        for name in self.log_missing:
+            key = name.lower()
+            if key in provided or key in known:
+                continue
+            known.add(key)
+            self.plan.blocked.append(
+                RepairBlocked(
+                    message=f"日志显示缺少前置「{name}」，需要下载安装。",
+                    modid=name,
+                    installable=True,
+                )
+            )
 
     def _repair(self) -> None:
         if self.plan is None or not self.plan.auto_count or self.mods_dir is None:
@@ -328,6 +367,8 @@ class ModHealthDialog(StyledDialog):
 
     def _copy(self) -> None:
         lines = ["Darkitten Launcher Mod 环境检查"]
+        if self.logs_checked:
+            lines.append("已读取日志：" + "、".join(self.logs_checked))
         if not self.issues:
             lines.append("没有发现问题。")
         for issue in self.issues:

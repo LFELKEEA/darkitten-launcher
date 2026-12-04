@@ -72,7 +72,9 @@ _current = "light"
 _current_colors = LIGHT
 _current_palette = "sakura"
 _current_accent = ""
+_current_custom: dict[str, str] = {}
 _current_surface = 100
+_STYLE_CACHE: dict[tuple, str] = {}
 
 
 # 个性化配色：一套配色自带底色、卡片、文字和强调色，切换后整个界面
@@ -250,14 +252,46 @@ def _dark_tone(bg: str, card: str, text: str, accent: str) -> dict[str, str]:
     }
 
 
+def clean_custom(custom: dict[str, str] | None) -> dict[str, str]:
+    """只保留合法的背景 / 卡片 / 文字覆盖色，避免脏配置写进 QSS。"""
+    if not isinstance(custom, dict):
+        return {}
+    result: dict[str, str] = {}
+    for key in ("bg", "card", "text"):
+        value = str(custom.get(key) or "").strip()
+        if is_hex_color(value):
+            result[key] = _to_hex(_to_rgb(value))
+    return result
+
+
 def _with_palette(
-    base: dict[str, str], theme: str, palette: str, accent: str = ""
+    base: dict[str, str],
+    theme: str,
+    palette: str,
+    accent: str = "",
+    custom: dict[str, str] | None = None,
 ) -> dict[str, str]:
     entry = PALETTES.get(str(palette or ""))
     merged = dict(base)
     overrides = (entry or {}).get(theme) or {}
     if overrides:
         merged.update(overrides)  # type: ignore[arg-type]
+        tone = _dark_tone if str(theme).lower() == "dark" else _light_tone
+        merged.update(
+            tone(
+                merged["bg"],
+                merged["card"],
+                merged["text"],
+                merged["accent"],
+            )
+        )
+        merged.update(derive_accent(merged["accent"], theme, merged))
+    # 用户自定义的底色 / 卡片 / 文字优先于内置配色；锚点变了就把整套
+    # 中性色重新推导一遍，否则卡片和文字会落在错误的明暗层级上。
+    user_colors = clean_custom(custom)
+    if any(key in user_colors for key in ("bg", "card", "text")):
+        for key, value in user_colors.items():
+            merged[key] = value
         tone = _dark_tone if str(theme).lower() == "dark" else _light_tone
         merged.update(
             tone(
@@ -291,19 +325,25 @@ def colors(
 
 
 def set_current(
-    theme: str, palette: str | None = None, accent: str | None = None
+    theme: str,
+    palette: str | None = None,
+    accent: str | None = None,
+    custom: dict[str, str] | None = None,
 ) -> None:
     global _current, _current_colors, _current_palette, _current_accent
+    global _current_custom
     _current = "dark" if theme == "dark" else "light"
     if palette is not None:
         _current_palette = palette if palette in PALETTES else "sakura"
     if accent is not None:
         _current_accent = accent if is_hex_color(accent) else ""
+    _current_custom = clean_custom(custom) if custom is not None else {}
     _current_colors = _with_palette(
         DARK if _current == "dark" else LIGHT,
         _current,
         _current_palette,
         _current_accent,
+        _current_custom,
     )
 
 
@@ -313,6 +353,10 @@ def current_palette() -> str:
 
 def current_accent() -> str:
     return _current_accent
+
+
+def current_custom() -> dict[str, str]:
+    return dict(_current_custom)
 
 
 def _surface(value: str, opacity: int) -> str:
@@ -325,15 +369,36 @@ def _surface(value: str, opacity: int) -> str:
 
 
 def stylesheet(
-    theme: str, palette: str | None = None, accent: str = "", surface: int = 100
+    theme: str,
+    palette: str | None = None,
+    accent: str = "",
+    surface: int = 100,
+    custom: dict[str, str] | None = None,
 ) -> str:
-    c = colors(theme, palette, accent)
-    set_current(theme, palette, accent)
+    name = "dark" if theme == "dark" else "light"
+    pal = palette if palette in PALETTES else "sakura"
+    accent = accent if is_hex_color(accent) else ""
+    custom_colors = clean_custom(custom)
+    key = (
+        name,
+        pal,
+        accent.lower(),
+        int(surface),
+        tuple(sorted(custom_colors.items())),
+    )
+    cached = _STYLE_CACHE.get(key)
+    if cached is not None:
+        set_current(name, pal, accent, custom_colors)
+        return cached
+    c = _with_palette(
+        DARK if name == "dark" else LIGHT, name, pal, accent, custom_colors
+    )
+    set_current(name, pal, accent, custom_colors)
     # 面板类颜色按不透明度转成 rgba；#Root 底色保持不透明，
     # 否则背景图会和整个窗口一起变透明。
     if int(surface) < 100:
         c = dict(c)
-        for key in (
+        for color_key in (
             "card",
             "card2",
             "input",
@@ -344,9 +409,9 @@ def stylesheet(
             "hero_b",
             "hero_c",
         ):
-            if key in c:
-                c[key] = _surface(c[key], surface)
-    return f"""
+            if color_key in c:
+                c[color_key] = _surface(c[color_key], surface)
+    result = f"""
 * {{
     font-family: "Microsoft YaHei UI", "Segoe UI", "PingFang SC", sans-serif;
     font-size: 13px;
@@ -917,3 +982,8 @@ QMenu::item:selected {{
     color: {c['accent']};
 }}
 """
+    _STYLE_CACHE[key] = result
+    # 设置页拖动时可能连续生成多份 QSS；只留最近几份，避免常驻内存膨胀。
+    while len(_STYLE_CACHE) > 8:
+        _STYLE_CACHE.pop(next(iter(_STYLE_CACHE)))
+    return result

@@ -1943,31 +1943,72 @@ class ModVersionsWorker(QObject):
 
 
 class ModConflictCheckWorker(QObject):
-    finished = Signal(object, object, str)
+    """扫描 Mod 元数据并解析最近的游戏日志，找出真正导致崩溃的原因。"""
+
+    finished = Signal(object, object, str, object, object, object)
 
     def __init__(
         self,
         mods_dir: Path,
         target_loader: str = "",
         parent: QObject | None = None,
+        game_dir: Path | None = None,
+        log_dir: Path | None = None,
     ) -> None:
         super().__init__(parent)
         self.mods_dir = Path(mods_dir)
         self.target_loader = str(target_loader or "")
+        self.game_dir = Path(game_dir) if game_dir is not None else None
+        self.log_dir = Path(log_dir) if log_dir is not None else None
 
     def start(self) -> None:
         threading.Thread(target=self._run, daemon=True).start()
 
     def _run(self) -> None:
+        from .game_health import client_log_paths, scan_logs
+
         try:
             issues, descriptors = scan_mod_issues(
                 self.mods_dir,
                 target_loader=self.target_loader,
             )
         except Exception as exc:
-            self.finished.emit([], [], str(exc))
-        else:
-            self.finished.emit(issues, descriptors, "")
+            self.finished.emit([], [], str(exc), [], [], [])
+            return
+        log_issues: list = []
+        missing: list[str] = []
+        checked: list[str] = []
+        try:
+            game_dir = self.game_dir or self.mods_dir.parent
+            log_dir = self.log_dir or APP_DIR / "logs"
+            log_issues, missing, checked = scan_logs(
+                client_log_paths(game_dir, log_dir)
+            )
+        except Exception:
+            pass
+        self.finished.emit(issues, descriptors, "", log_issues, missing, checked)
+
+
+class ServerHealthCheckWorker(QObject):
+    """扫描服务端插件/Mod 与最近日志，结果交给服务端检查对话框。"""
+
+    finished = Signal(object)
+
+    def __init__(self, info: ServerInfo, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.info = info
+
+    def start(self) -> None:
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self) -> None:
+        try:
+            from .server_health import check_server_health
+
+            health = check_server_health(self.info)
+        except Exception as exc:
+            health = exc
+        self.finished.emit(health)
 
 
 class ModUpdateCheckWorker(QObject):

@@ -618,13 +618,50 @@ class MainWindow(QWidget):
     # ------------------------------------------------------------------
     # 主题 / 窗口
 
+    def _custom_theme_colors(self) -> dict[str, str]:
+        """读取用户自定义的底色 / 卡片 / 文字；关闭时返回空覆盖。"""
+        if not bool(getattr(self.config, "custom_theme_enabled", False)):
+            return {}
+        return {
+            "bg": str(getattr(self.config, "custom_bg", "") or ""),
+            "card": str(getattr(self.config, "custom_card", "") or ""),
+            "text": str(getattr(self.config, "custom_text", "") or ""),
+        }
+
     def apply_theme(self, theme_name: str, palette: str | None = None) -> None:
         accent = str(getattr(self.config, "theme_accent", "") or "")
         surface = int(getattr(self.config, "surface_opacity", 100) or 100)
-        theme.set_current(theme_name, palette, accent)
+        custom = self._custom_theme_colors()
+        name = "dark" if theme_name == "dark" else "light"
+        palette_id = palette or self.config.theme_palette
+        key = (
+            name,
+            palette_id,
+            accent.lower(),
+            surface,
+            tuple(sorted(custom.items())),
+        )
+        previous = getattr(self, "_applied_theme_key", None)
+        if previous == key:
+            # 设置页拖动时可能连续请求同一个外观；直接跳过整轮重建。
+            return
+        # 只有面板不透明度变化时不需要重建图标、重扫 Mod 或刷新所有页面，
+        # 换一份 QSS 再重绘当前窗口就够了。
+        style_only = (
+            previous is not None
+            and previous[:3] == key[:3]
+            and previous[4] == key[4]
+        )
+        theme.set_current(name, palette_id, accent, custom)
         app = QApplication.instance()
         if app:
-            app.setStyleSheet(theme.stylesheet(theme_name, palette, accent, surface))
+            app.setStyleSheet(
+                theme.stylesheet(name, palette_id, accent, surface, custom)
+            )
+        self._applied_theme_key = key
+        if style_only:
+            self.update()
+            return
         refresh_themed_icons()
         self._update_nav(self.current_page)
         self._update_window_icons()
@@ -648,8 +685,7 @@ class MainWindow(QWidget):
             self.account_chip.avatar.refresh()
         if hasattr(self, "download_chip"):
             self.download_chip.sync(self.download_center)
-        for widget in QApplication.allWidgets():
-            widget.update()
+        self.update()
         self._apply_dwm()
 
     def _update_nav(self, current: str) -> None:

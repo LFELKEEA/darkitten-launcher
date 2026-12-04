@@ -25,6 +25,8 @@ SUPPORTED = sys.platform == "win32"
 
 BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
 NORMAL_PRIORITY_CLASS = 0x00000020
+ABOVE_NORMAL_PRIORITY_CLASS = 0x00008000
+HIGH_PRIORITY_CLASS = 0x00000080
 PROCESS_QUERY_INFORMATION = 0x0400
 PROCESS_SET_INFORMATION = 0x0200
 GA_ROOT = 2
@@ -91,20 +93,34 @@ def set_background(pid: int) -> bool:
         _close(handle)
 
 
-def restore_foreground(pid: int) -> bool:
-    """游戏回到前台时把优先级全部恢复正常，这是流畅度的关键一步。"""
+def _apply_priority(pid: int, priority_class: int) -> bool:
     if not SUPPORTED or not pid:
         return False
     handle = _open_process(pid, PROCESS_QUERY_INFORMATION | PROCESS_SET_INFORMATION)
     if not handle:
         return False
     try:
-        changed = _set_priority(handle, NORMAL_PRIORITY_CLASS)
+        changed = _set_priority(handle, priority_class)
         if _set_io_priority(handle, IO_PRIORITY_NORMAL):
             changed = True
         return changed
     finally:
         _close(handle)
+
+
+def restore_foreground(pid: int) -> bool:
+    """游戏回到前台时把优先级全部恢复正常，这是流畅度的关键一步。"""
+    return _apply_priority(pid, NORMAL_PRIORITY_CLASS)
+
+
+def set_above_normal(pid: int) -> bool:
+    """自动优化的基础档：比普通进程多拿一点 CPU，但不会压过系统交互。"""
+    return _apply_priority(pid, ABOVE_NORMAL_PRIORITY_CLASS)
+
+
+def set_high(pid: int) -> bool:
+    """只在检测到游戏窗口卡住时短暂使用，恢复响应后立刻退回基础档。"""
+    return _apply_priority(pid, HIGH_PRIORITY_CLASS)
 
 
 def is_alive(pid: int) -> bool:
@@ -172,5 +188,24 @@ def is_foreground(pid: int, window: int = 0) -> bool:
         if not front:
             return False
         return _root(int(front)) == _root(int(window))
+    except Exception:
+        return False
+
+
+def is_hung(pid: int, window: int = 0) -> bool:
+    """游戏主窗口是否处于“未响应”状态。
+
+    IsHungAppWindow 只做一次轻量查询，不会向游戏线程投递消息，也不会像
+    SendMessageTimeout 那样在游戏真卡住时把调用方一起拖住。判断到卡顿后
+    由调用方连续观察几次再决定是否临时提优先级。
+    """
+    if not SUPPORTED or not pid:
+        return False
+    try:
+        user32 = _user32()
+        window = window or window_handle(pid)
+        if not window:
+            return False
+        return bool(user32.IsHungAppWindow(wintypes.HWND(int(window))))
     except Exception:
         return False

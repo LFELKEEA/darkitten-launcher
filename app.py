@@ -10,7 +10,7 @@ PROJECT_DIR = Path(__file__).resolve().parent
 if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
 
-from PySide6.QtCore import QTimer, Qt
+from PySide6.QtCore import QLibraryInfo, QLocale, QTimer, Qt, QTranslator
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QApplication
 
@@ -34,6 +34,36 @@ def _install_exception_hook() -> None:
         sys.__excepthook__(exc_type, exc_value, exc_tb)
 
     sys.excepthook = handler
+
+
+_TRANSLATORS: list[QTranslator] = []
+
+
+def _install_chinese_translations(app: QApplication) -> None:
+    """让 QColorDialog 等 Qt 标准对话框也显示中文。
+
+    启动器自己的文案早就是中文，之前右键取色器里出现“Basic colors /
+    Pick Screen Color / OK / Cancel”，是因为 Qt 自带的翻译没有加载。
+    """
+    path = QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)
+    for name in ("qtbase_zh_CN", "qt_zh_CN"):
+        translator = QTranslator(app)
+        if translator.load(name, path):
+            app.installTranslator(translator)
+            _TRANSLATORS.append(translator)
+    try:
+        QLocale.setDefault(QLocale(QLocale.Language.Chinese, QLocale.Country.China))
+    except Exception:
+        pass
+
+
+def _custom_theme_colors(config) -> dict[str, str]:
+    if not bool(getattr(config, "custom_theme_enabled", False)):
+        return {}
+    return {
+        key: str(getattr(config, f"custom_{key}", "") or "")
+        for key in ("bg", "card", "text")
+    }
 
 
 def _arg_value(name: str, default: str = "") -> str:
@@ -61,6 +91,7 @@ def main() -> int:
 
     _debug("creating QApplication")
     app = QApplication(sys.argv[:1])
+    _install_chinese_translations(app)
     # 全面禁止滚轮改值：滚轮只滚动页面，不再误改下拉框、滑杆和数字框。
     install_wheel_guard(app)
     app.setApplicationName(APP_NAME)
@@ -79,10 +110,12 @@ def main() -> int:
             return 0
 
     config = Config.load()
+    custom_colors = _custom_theme_colors(config)
     theme.set_current(
         config.theme,
         config.theme_palette,
         str(getattr(config, "theme_accent", "") or ""),
+        custom_colors,
     )
     app.setStyleSheet(
         theme.stylesheet(
@@ -90,6 +123,7 @@ def main() -> int:
             config.theme_palette,
             str(getattr(config, "theme_accent", "") or ""),
             int(getattr(config, "surface_opacity", 100) or 100),
+            custom_colors,
         )
     )
 

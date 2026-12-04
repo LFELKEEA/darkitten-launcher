@@ -15,7 +15,7 @@ APP_SHORT_NAME = "DKL"
 APP_TAGLINE = "恶魔小猫的秘密基地"
 APP_AUTHOR = "LFELKEEA"
 APP_EMAIL = "lfel278623@outlook.com"
-APP_VERSION = "1.21.6"
+APP_VERSION = "1.21.7"
 APP_ID = "DarkittenLauncher"
 DEFAULT_UPDATE_URL = "https://lfelkeea.github.io/darkitten-launcher/update.json"
 
@@ -102,6 +102,11 @@ class Config:
     # 个性化：主题配色（内置方案 ID）、自定义强调色、面板不透明度。
     theme_palette: str = "sakura"
     theme_accent: str = ""
+    # 自定义界面配色：底色 / 卡片 / 文字。关闭时完全跟随内置配色。
+    custom_theme_enabled: bool = False
+    custom_bg: str = ""
+    custom_card: str = ""
+    custom_text: str = ""
     surface_opacity: int = 100
     # 个性化：背景图路径、显示方式、缩放、位置。
     background_image: str = ""
@@ -112,6 +117,8 @@ class Config:
     background_y: int = 50
     # 游戏窗口到前台时恢复正常调度，切到后台时降优先级但不动工作集。
     launch_background: bool = True
+    # 游戏自动优化：启动后提升游戏优先级；检测到未响应时临时再提一档。
+    game_auto_optimize: bool = True
     last_version: str = ""
     player_name: str = "Steve"
     window_width: int = 1180
@@ -368,6 +375,12 @@ class Config:
         cfg.theme_accent = str(cfg.theme_accent or "").strip()
         if not _valid_hex_color(cfg.theme_accent):
             cfg.theme_accent = ""
+        cfg.custom_theme_enabled = bool(cfg.custom_theme_enabled)
+        for name in ("custom_bg", "custom_card", "custom_text"):
+            value = str(getattr(cfg, name) or "").strip()
+            setattr(cfg, name, value if _valid_hex_color(value) else "")
+        if not any((cfg.custom_bg, cfg.custom_card, cfg.custom_text)):
+            cfg.custom_theme_enabled = False
         try:
             cfg.surface_opacity = max(40, min(100, int(cfg.surface_opacity)))
         except Exception:
@@ -390,6 +403,7 @@ class Config:
             except Exception:
                 setattr(cfg, name, 50)
         cfg.launch_background = bool(cfg.launch_background)
+        cfg.game_auto_optimize = bool(cfg.game_auto_optimize)
         return cfg
 
     @property
