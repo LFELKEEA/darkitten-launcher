@@ -57,7 +57,7 @@
       <button class="nav-link" type="button" data-feedback-kind="bug">反馈</button>
     </nav>
     <div class="header-actions">
-      <span class="version-chip"><i></i><span>v<span data-version>1.21.5</span></span></span>
+      <span class="version-chip"><i></i><span>v<span data-version>1.21.6</span></span></span>
       <a class="btn btn-small" href="#download"><svg class="icon"><use href="#i-download"></use></svg>下载</a>
     </div>
   </header>
@@ -65,11 +65,11 @@
   <main>
     <section class="hero">
       <div class="hero-copy reveal">
-        <div class="eyebrow"><span class="pulse"></span>DKL <b data-version>1.21.5</b><span class="eyebrow-sep">/</span>LATEST BUILD</div>
+        <div class="eyebrow"><span class="pulse"></span>DKL <b data-version>1.21.6</b><span class="eyebrow-sep">/</span>LATEST BUILD</div>
         <h1>恶魔小猫的<br><em>秘密基地</em></h1>
         <p class="lede">从原版安装、Fabric / Forge / NeoForge 加载器，到 Mod、整合包、皮肤、P2P 联机、服务端和存档管理，全收进同一个猫窝。游戏助手还能查种子、生成指令、预测附魔。<strong>更新只换代码，存档、账户和配置原地不动。</strong></p>
         <div class="hero-actions">
-          <a class="btn btn-primary" href="downloads/DarkittenLauncher-1.21.5-source.zip" data-source-download download>
+          <a class="btn btn-primary" href="downloads/DarkittenLauncher-1.21.6-source.zip" data-source-download download>
             <svg class="icon"><use href="#i-download"></use></svg>
             <span>下载启动器</span>
             <small data-size>约 1.1 MB</small>
@@ -95,7 +95,7 @@
           <img src="assets/chibi_oc.png" alt="DKL 的恶魔小猫 OC 形象">
           <span class="scanline" aria-hidden="true"></span>
         </div>
-        <div class="float-chip chip-version"><span>LATEST</span><strong>v<span data-version>1.21.5</span></strong></div>
+        <div class="float-chip chip-version"><span>LATEST</span><strong>v<span data-version>1.21.6</span></strong></div>
         <div class="float-chip chip-safe"><svg class="icon"><use href="#i-shield"></use></svg><span>更新不动存档</span></div>
         <div class="float-chip chip-source"><span class="dot dot-a"></span><span class="dot dot-b"></span>Modrinth + CurseForge</div>
         <div class="art-caption">LFELKEEA's OC <span>/</span> 恶魔小猫</div>
@@ -107,7 +107,7 @@
       <div class="stat"><strong>03</strong><span>加载器生态</span></div>
       <div class="stat"><strong>05</strong><span>服务端类型</span></div>
       <div class="stat"><strong>10</strong><span>核心能力</span></div>
-      <div class="stat-note"><span class="pulse"></span>当前稳定版 v<span data-version>1.21.5</span> 已上线</div>
+      <div class="stat-note"><span class="pulse"></span>当前稳定版 v<span data-version>1.21.6</span> 已上线</div>
     </section>
 
     <section class="section gallery-section" id="gallery">
@@ -121,7 +121,7 @@
         <div class="shot-frame">
           <div class="shot-chrome">
             <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
-            <span class="shot-window-title">Darkitten Launcher · v<span data-version>1.21.5</span></span>
+            <span class="shot-window-title">Darkitten Launcher · v<span data-version>1.21.6</span></span>
             <button class="shot-zoom" type="button" data-shot-zoom>
               <svg class="icon"><use href="#i-zoom"></use></svg>放大
             </button>
@@ -359,7 +359,7 @@
     <section class="section release-section" id="release">
       <div class="section-head reveal">
         <span class="kicker">LATEST RELEASE</span>
-        <h2>这次更新，<br>Mod 可以打包搬家了。</h2>
+        <h2>这次更新，<br>版本和资源都能直接搬。</h2>
         <p>版本清单、更新包和校验值都由 update.json 驱动，启动器读取同一份清单。完整包、更新包和源码 TXT 统一放在下面的下载区。</p>
       </div>
 
@@ -367,17 +367,16 @@
         <div class="release-main">
           <div class="release-top">
             <span class="tag">STABLE</span>
-            <span class="release-date">发布于 <b data-date>2026-12-03</b></span>
+            <span class="release-date">发布于 <b data-date>2026-12-04</b></span>
           </div>
-          <h3><span class="release-v">v<span data-version>1.21.5</span></span><span class="release-name">Mod 跨版本复制 · 按版本保存启用方案</span></h3>
+          <h3><span class="release-v">v<span data-version>1.21.6</span></span><span class="release-name">服务端 Mod 同步 · 版本与加载器直改 · 滚轮防误触</span></h3>
           <ul class="release-notes" id="release-notes">
-            <li>Mod 页面新增跨版本复制 / 粘贴：点「批量选择」勾好要迁移的 Mod，点「复制所选」，切到另一个游戏版本再点「粘贴」，文件会直接复制过去。原来的启用 / 禁用状态会保留，中文介绍、来源和图标也一起带过去。</li>
-            <li>粘贴不会覆盖同名文件：目标版本里已经有同名 Mod 时会跳过并统计；源文件被删掉、复制失败也会逐条说明，不会静默漏掉。</li>
-            <li>每个游戏版本新增 Mod 配置：把当前启用的 Mod 存成一份命名方案，之后在下拉框里切换配置，保存过的 Mod 会自动启用，其它 Mod 全部关闭。</li>
-            <li>配置可以重命名、用当前启用的 Mod 覆盖更新、删除；删除只删除配置本身，不动任何 Mod 文件。配置按游戏版本分开保存，互不影响。</li>
-            <li>「管理」窗口里能看到每份配置启用了多少个 Mod，并直接应用、覆盖、重命名或删除；正在使用的配置会标出「使用中」。</li>
-            <li>游戏运行期间禁止切换配置和粘贴，避免改到正在加载的 Mod；手动启用 / 禁用、批量操作或应用更新后，下拉框会自动回到「自由搭配」，不会假装配置仍然匹配。</li>
-            <li>新增 22 项测试覆盖复制、配置校验与配置应用，全部 378 项测试通过。版本号更新到 1.21.5。</li>
+            <li>服务端的 Mod / 插件界面补上了客户端 Mod 页的整套功能：在「附加内容」里点批量选择，勾中的 Mod 或插件可以复制到另一台服务器再粘贴，文件连同 .jar.disabled 的禁用状态一起保留。同名文件不会被覆盖，源文件缺失或复制失败会逐条说明。</li>
+            <li>每台服务器都能保存自己的 Mod / 插件启用方案：把当前启用的项目存成一份命名配置，切换配置就按方案自动启用、其它全部关闭；支持重命名、用当前状态覆盖、删除和管理。运行中的服务器禁止粘贴与应用。</li>
+            <li>迁移对话框的「升级加载器」升级为「修改版本 / 加载器」：可以直接改目标 Minecraft 版本，再选原版、Fabric、NeoForge 或 Forge，界面上并排显示「当前 → 修改后」的版本与加载器对比。OptiFine 不参与处理。</li>
+            <li>目标 MC 未安装时会先自动装好原版；选「原版」会解除该 MC 版本上的加载器绑定，选加载器则装好新加载器并把版本绑定切换过去。已有内容不会重复下载，Mod 会按新的加载器与 MC 版本通过 Modrinth 重新匹配。</li>
+            <li>全启动器禁止滚轮改值：下拉框、分段选择、滑杆、数字框不再响应鼠标滚轮，滚动页面时不会意外改掉设置；滚轮照常滚动页面，滚动条本身不受影响。</li>
+            <li>新增迁移版本切换、服务端配置与滚轮防护的测试，全部 408 项测试通过。版本号更新到 1.21.6。</li>
           </ul>
           <a class="release-link" href="#download">查看完整包、更新包与源码 TXT <svg class="icon"><use href="#i-arrow"></use></svg></a>
         </div>
@@ -388,7 +387,7 @@
             <button class="copy-btn" type="button" data-copy-sha><svg class="icon"><use href="#i-copy"></use></svg>复制</button>
           </div>
           <div class="mini-row"><span>更新清单</span><a href="update.json">update.json</a></div>
-          <div class="mini-row"><span>当前版本</span><span>v<span data-version>1.21.5</span> · Windows</span></div>
+          <div class="mini-row"><span>当前版本</span><span>v<span data-version>1.21.6</span> · Windows</span></div>
           <p class="aside-note">启动器会先校验 SHA-256，再解压并替换代码。校验失败的文件会被删除；旧代码会备份到 updates/backup-*。</p>
         </aside>
       </div>
@@ -447,7 +446,7 @@
             <li>适合新机器、换机和完整备份</li>
           </ul>
           <div class="option-meta"><span>ZIP</span><span><strong data-size>约 1.1 MB</strong></span></div>
-          <a class="btn btn-primary" href="downloads/DarkittenLauncher-1.21.5-source.zip" data-source-download download>
+          <a class="btn btn-primary" href="downloads/DarkittenLauncher-1.21.6-source.zip" data-source-download download>
             <svg class="icon"><use href="#i-download"></use></svg>下载完整包
           </a>
         </article>
@@ -462,7 +461,7 @@
             <li>适合 1.20.1 及更早版本的更新器</li>
           </ul>
           <div class="option-meta"><span>ZIP</span><span><strong data-update-size>读取中…</strong></span></div>
-          <a class="btn btn-ghost" data-update-download href="downloads/DKL-1.21.5-update.zip" download>
+          <a class="btn btn-ghost" data-update-download href="downloads/DKL-1.21.6-update.zip" download>
             <svg class="icon"><use href="#i-download"></use></svg>下载更新包
           </a>
         </article>
@@ -477,7 +476,7 @@
             <li>适合审查和分享片段</li>
           </ul>
           <div class="option-meta"><span>TXT</span><span><strong data-source-txt-size>读取中…</strong></span></div>
-          <a class="btn btn-ghost" data-source-txt href="downloads/DarkittenLauncher-1.21.5-source.txt" download>
+          <a class="btn btn-ghost" data-source-txt href="downloads/DarkittenLauncher-1.21.6-source.txt" download>
             <svg class="icon"><use href="#i-download"></use></svg>下载源码 TXT
           </a>
         </article>
@@ -692,7 +691,7 @@
             </select>
           </label>
           <label>启动器版本
-            <input name="version" value="1.21.5" readonly>
+            <input name="version" value="1.21.6" readonly>
           </label>
         </div>
         <label>一句话标题
