@@ -47,6 +47,7 @@ from ...workers import (
 )
 from .. import icons, theme, wallpaper
 from ..account_dialog import BrowserLoginDialog, MicrosoftLoginDialog
+from ..backup_dialog import BackupManagerDialog
 from ..dialogs import ConfirmDialog
 from ..littleskin_dialog import LittleSkinLoginDialog
 from ..snapshot_dialog import SnapshotDialog
@@ -996,7 +997,8 @@ class SettingsPage(QWidget):
         layout.addLayout(
             self._card_header(
                 "世界与配置快照",
-                "把当前版本的世界、Mod 配置和选项打包备份，改崩了可以一键回到之前的状态。",
+                "把当前版本的世界、Mod 配置和选项打包备份，改崩了可以一键回到之前的状态。"
+                "所有版本的备份都能在「备份管理」里还原或清理。",
             )
         )
 
@@ -1008,7 +1010,7 @@ class SettingsPage(QWidget):
         self.snapshot_create_btn.setObjectName("Primary")
         self.snapshot_create_btn.setCursor(Qt.PointingHandCursor)
         self.snapshot_create_btn.clicked.connect(self._create_snapshot)
-        self.snapshot_manage_btn = QPushButton("查看 / 恢复")
+        self.snapshot_manage_btn = QPushButton("当前版本快照")
         self.snapshot_manage_btn.setObjectName("Secondary")
         self.snapshot_manage_btn.setCursor(Qt.PointingHandCursor)
         self.snapshot_manage_btn.clicked.connect(self._open_snapshot_dialog)
@@ -1016,9 +1018,15 @@ class SettingsPage(QWidget):
         self.snapshot_open_btn.setObjectName("Ghost")
         self.snapshot_open_btn.setCursor(Qt.PointingHandCursor)
         self.snapshot_open_btn.clicked.connect(self._open_snapshot_folder)
+        self.backup_manage_btn = QPushButton("备份管理")
+        self.backup_manage_btn.setObjectName("Secondary")
+        self.backup_manage_btn.setCursor(Qt.PointingHandCursor)
+        self.backup_manage_btn.setIcon(icons.icon("restore", colors()["text2"], 14))
+        self.backup_manage_btn.clicked.connect(self._open_backup_manager)
         row.addWidget(self.snapshot_create_btn)
         row.addWidget(self.snapshot_manage_btn)
         row.addWidget(self.snapshot_open_btn)
+        row.addWidget(self.backup_manage_btn)
         row.addStretch(1)
         layout.addWidget(buttons)
 
@@ -1146,6 +1154,12 @@ class SettingsPage(QWidget):
         folder = snapshot_dir(game_path)
         folder.mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+    def _open_backup_manager(self) -> None:
+        version_ids = [item.id for item in self.main.versions]
+        dialog = BackupManagerDialog(self, self.main.config, version_ids)
+        dialog.exec()
+        self._refresh_snapshot_hint()
 
     def _build_diagnostics_card(self) -> QWidget:
         card = Card()

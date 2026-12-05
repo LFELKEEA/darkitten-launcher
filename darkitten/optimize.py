@@ -674,10 +674,11 @@ class _ModInstaller:
             return None
         slug = str(project.get("slug") or ident)
         name = str(title or project.get("title") or slug)
-        self._mark(project)
+        # 先查重再登记：_mark 会把项目写进 known，写在前面会让每次安装都误判为“已安装”。
         if content_type == "mod" and self._project_known(project):
             self.progress(100, f"{name} 已安装")
             return None
+        self._mark(project)
 
         try:
             versions = self._pick_versions(

@@ -40,6 +40,7 @@ from PySide6.QtWidgets import (
 )
 
 from ... import chunkbase_registry as registry
+from ... import cubiomes_native
 from ... import game_assistant as ga
 from ... import game_catalog
 from ... import game_ids
@@ -1311,9 +1312,9 @@ class AssistantPage(QWidget):
         body.setSpacing(9)
         self._card_header(
             body,
-            "结构候选推算",
-            "按原版区域随机公式推算候选区块，再按距离排序；网格参数跟着上方种子版本走，"
-            "老版本的村庄密度、要塞判定会自动切换。",
+            "结构查找",
+            "先用区域随机公式算出候选点，再用 cubiomes（原版世界生成算法）按生物群系、"
+            "地形筛掉不会真正生成的位置；结果只剩实际存在的结构坐标。",
         )
         row = QHBoxLayout()
         row.setSpacing(8)
@@ -1327,7 +1328,7 @@ class AssistantPage(QWidget):
         self.structure_radius.setRange(1, 24)
         self.structure_radius.setValue(6)
         self.structure_radius.setPrefix("区域半径 ")
-        calc = self._button("推算候选", "search", "Primary")
+        calc = self._button("查找结构", "search", "Primary")
         calc.clicked.connect(self._find_structures)
         row.addWidget(QLabel("结构"))
         row.addWidget(self.structure_combo, 1)
@@ -1338,10 +1339,15 @@ class AssistantPage(QWidget):
         self.structure_output = self._output(180, "候选位置会出现在这里。")
         body.addWidget(self.structure_output)
         foot = QHBoxLayout()
-        note = QLabel(
-            "候选点不等于一定生成：村庄、神殿等还要满足生物群系；要塞仍由独立的环带算法生成，"
-            "不能用区域网格推算。"
+        note_text = (
+            "结果已按原版算法校验生物群系和地形，基本就是进游戏能看到的位置；"
+            "要塞仍由独立的环带算法生成，不能用区域网格推算。"
+            if cubiomes_native.available()
+            else
+            "当前设备没有加载到 cubiomes 校验库，结果只是候选点，"
+            "村庄、神殿等还要满足生物群系；要塞仍由独立的环带算法生成。"
         )
+        note = QLabel(note_text)
         note.setObjectName("Tiny")
         note.setWordWrap(True)
         foot.addWidget(note, 1)
@@ -1369,12 +1375,22 @@ class AssistantPage(QWidget):
         spacing, separation, salt, _kind = ga._resolve_structure(
             spec, ga._platform_version(platform)
         )
+        verified = bool(candidates) and candidates[0].verified
         lines = [
-            f"{spec.name} · {spec.dimension_name} · 区域半径 {radius}",
+            f"{spec.name} · {spec.dimension_name} · 区域半径 {radius}"
+            + (" · 已验证" if verified else ""),
             f"版本 {self.seed_version.currentText().strip()} · "
             f"spacing={spacing} separation={separation} salt={salt}",
             "",
         ]
+        if not candidates:
+            supported = cubiomes_native.structure_supported(platform, structure_id)
+            if supported is False:
+                lines.append("当前版本没有这种结构。")
+            elif verified:
+                lines.append("这个范围内没有会真正生成的位置，可以增大区域半径再试。")
+            else:
+                lines.append("没有推算到候选点，可以增大区域半径再试。")
         for item in candidates:
             lines.append(
                 f"区块 {item.chunk_text:<18} 大致方块 {item.block_text:<18} "
@@ -1400,9 +1416,13 @@ class AssistantPage(QWidget):
                 info.value, structure_id, int(self.structure_radius.value()), 1,
                 version=platform,
             )[0]
-        except (ValueError, IndexError):
+        except ValueError as error:
+            self.main.toast(str(error), "error")
             return
-        self._copy(candidate.tp_command, "最近候选的 /tp 已复制")
+        except IndexError:
+            self.main.toast("这个范围内没有可用的结构位置", "error")
+            return
+        self._copy(candidate.tp_command, "最近结构的 /tp 已复制")
 
     def _build_coord_card(self) -> QWidget:
         card = Card()

@@ -1,0 +1,116 @@
+"""优化 Mod 安装链路回归测试：查重顺序、下载、无适配版本跳过。"""
+
+from __future__ import annotations
+
+import hashlib
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from darkitten.game_context import LoaderContext  # noqa: E402
+from darkitten.optimize import _ModInstaller  # noqa: E402
+
+PROJECT = {
+    "id": "AABBCC",
+    "slug": "ferritecore",
+    "title": "FerriteCore",
+}
+JAR_NAME = "ferritecore-8.2.0-fabric.jar"
+JAR_BYTES = b"fake-jar-content"
+JAR_SHA1 = hashlib.sha1(JAR_BYTES).hexdigest()
+
+
+class OptimizeInstallerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._temp = tempfile.TemporaryDirectory()
+        self.root = Path(self._temp.name)
+        mods = self.root / "mods"
+        mods.mkdir()
+        self.context = LoaderContext(
+            version_id="1.21.11-Fabric 0.19.5",
+            launch_id="1.21.11-Fabric 0.19.5",
+            mc_version="1.21.11",
+            loader="Fabric",
+            loader_key="fabric",
+            game_dir=self.root,
+            mods_dir=mods,
+            resourcepacks_dir=self.root / "resourcepacks",
+            shaderpacks_dir=self.root / "shaderpacks",
+            options_path=self.root / "options.txt",
+        )
+
+    def tearDown(self) -> None:
+        self._temp.cleanup()
+
+    def _patch(self, versions):
+        def fake_download(version, target_dir, **kwargs):
+            path = Path(target_dir) / JAR_NAME
+            path.write_bytes(JAR_BYTES)
+            return path
+
+        return [
+            mock.patch(
+                "darkitten.optimize.modrinth.fetch_project",
+                return_value=dict(PROJECT),
+            ),
+            mock.patch(
+                "darkitten.optimize.modrinth.fetch_mod_versions",
+                return_value=list(versions),
+            ),
+            mock.patch(
+                "darkitten.optimize.modrinth.download_mod_file",
+                side_effect=fake_download,
+            ),
+            mock.patch(
+                "darkitten.optimize.modrinth.primary_file",
+                return_value={
+                    "filename": JAR_NAME,
+                    "hashes": {"sha1": JAR_SHA1},
+                },
+            ),
+            mock.patch(
+                "darkitten.optimize.modrinth.required_dependencies",
+                return_value=[],
+            ),
+        ]
+
+    def test_install_downloads_once_and_skips_duplicate(self) -> None:
+        installer = _ModInstaller(self.context)
+        patches = self._patch([{"id": "version-1", "files": []}])
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        path = installer.install_project("ferritecore", title="FerriteCore")
+        self.assertIsNotNone(path)
+        self.assertTrue((self.context.mods_dir / JAR_NAME).is_file())
+        self.assertEqual(len(installer.installed), 1)
+        self.assertEqual(installer.installed[0].filename, JAR_NAME)
+        self.assertEqual(installer.errors, [])
+
+        again = installer.install_project("ferritecore", title="FerriteCore")
+        self.assertIsNone(again)
+        self.assertEqual(len(installer.installed), 1)
+        self.assertEqual(installer.errors, [])
+
+    def test_missing_version_reports_skip(self) -> None:
+        installer = _ModInstaller(self.context)
+        patches = self._patch([])
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        path = installer.install_project("modernfix", title="ModernFix")
+        self.assertIsNone(path)
+        self.assertEqual(installer.installed, [])
+        self.assertTrue(
+            any("没有适配" in item and "ModernFix" in item for item in installer.errors)
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

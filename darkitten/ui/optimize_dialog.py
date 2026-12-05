@@ -347,7 +347,10 @@ class OptimizeDialog(StyledDialog):
         if not plan.has_loader:
             self.mods_label.setText("原版客户端没有可安装的优化 Mod，只会调整启动参数。")
         elif missing:
-            text = f"将安装：{missing}"
+            text = (
+                f"将安装：{missing}\n"
+                "没有适配当前版本的 Mod 会自动跳过，并在结果里说明原因。"
+            )
             if present:
                 text += f"\n已装：{present}"
             self.mods_label.setText(text)

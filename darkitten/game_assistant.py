@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from . import game_ids
+from . import cubiomes_native, game_ids
 from .config import APP_DIR
 
 # ---------------------------------------------------------------------------
@@ -377,6 +377,7 @@ class StructureCandidate:
     chunk_x: int
     chunk_z: int
     distance: float
+    verified: bool = False
 
     @property
     def block_x(self) -> int:
@@ -551,18 +552,43 @@ def structure_candidates(
 ) -> list[StructureCandidate]:
     """推算某个结构在若干区域内的候选区块。
 
-    算法逐步对应原版（cubiomes 校验过的）区域随机公式：不同结构的网格参数、
-    三角分布取数顺序、额外的一票否决判定都不一样。``version`` 传 Chunkbase 平台
-     ID，用来切换到老版本的网格参数。
+    优先走 cubiomes（原版世界生成算法）：先由区域随机公式给出候选点，
+    再用生物群系、地形校验筛掉不会真正生成的位置，结果里的 verified 为 True。
+    原生库不可用（非 Windows、缺 DLL、基岩版平台 ID）时回退到纯 Python 推算，
+    此时结果只是候选点，还需要进游戏确认。
 
-    这只是“区域随机数给出的候选点”。结构真正生成时还会检查生物群系、
-    地形和重叠，因此结果需要配合地图工具确认。
+    回退路径逐步对应原版（cubiomes 校验过的）区域随机公式：不同结构的网格
+    参数、三角分布取数顺序、额外的一票否决判定都不一样。
+    ``version`` 传 Chunkbase 平台 ID，用来切换到老版本或超大型生物群系的参数。
     """
     spec = STRUCTURE_BY_ID.get(structure_id)
     if spec is None:
         raise ValueError(f"未知结构：{structure_id}")
     radius = max(0, min(int(region_radius), 32))
     parsed = _platform_version(version)
+
+    native = cubiomes_native.find_structures(seed, structure_id, version, radius, limit)
+    if native is not None:
+        verified: list[StructureCandidate] = []
+        for block_x, block_z, region_x, region_z in native:
+            chunk_x = block_x >> 4
+            chunk_z = block_z >> 4
+            verified.append(
+                StructureCandidate(
+                    structure=spec.id,
+                    name=spec.name,
+                    dimension=spec.dimension,
+                    region_x=region_x,
+                    region_z=region_z,
+                    chunk_x=chunk_x,
+                    chunk_z=chunk_z,
+                    distance=math.hypot(chunk_center(chunk_x), chunk_center(chunk_z)),
+                    verified=True,
+                )
+            )
+        verified.sort(key=lambda item: (item.distance, item.chunk_x, item.chunk_z))
+        return verified[: max(1, int(limit))]
+
     spacing, separation, salt, kind = _resolve_structure(spec, parsed)
 
     if kind == "mineshaft":

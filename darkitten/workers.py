@@ -111,6 +111,15 @@ from .world_import import (
 )
 
 
+def safe_emit(signal, *args) -> bool:
+    """后台任务结束时界面可能已销毁，Qt 会抛 RuntimeError；静默忽略即可。"""
+    try:
+        signal.emit(*args)
+        return True
+    except RuntimeError:
+        return False
+
+
 class InstallWorker(QObject):
     progress = Signal(int, str)
     log_line = Signal(str)
@@ -3239,14 +3248,14 @@ class AIDiagnosisWorker(QObject):
         try:
             context = self.context_builder()
         except Exception as exc:
-            self.finished.emit(None, None, f"收集诊断信息失败：{exc}")
+            safe_emit(self.finished, None, None, f"收集诊断信息失败：{exc}")
             return
         try:
             diagnosis = diagnose(self.ai_config, context)
         except Exception as exc:
-            self.finished.emit(None, context, str(exc))
+            safe_emit(self.finished, None, context, str(exc))
         else:
-            self.finished.emit(diagnosis, context, "")
+            safe_emit(self.finished, diagnosis, context, "")
 
 
 class AISearchWorker(QObject):
@@ -3296,9 +3305,9 @@ class AISearchWorker(QObject):
                 )
                 warnings = [] if self.use_ai else ["未使用 AI，直接按描述搜索"]
         except Exception as exc:
-            self.finished.emit(None, None, [], str(exc))
+            safe_emit(self.finished, None, None, [], str(exc))
         else:
-            self.finished.emit(plan, candidates, warnings, "")
+            safe_emit(self.finished, plan, candidates, warnings, "")
 
 
 class AIInstallWorker(QObject):
@@ -3338,15 +3347,15 @@ class AIInstallWorker(QObject):
                 game_version=self.game_version,
                 loader=self.loader,
                 target_dir=self.target_dir,
-                progress_cb=lambda percent, message: self.progress.emit(
-                    max(0, min(100, int(percent))), message
+                progress_cb=lambda percent, message: safe_emit(
+                    self.progress, max(0, min(100, int(percent))), message
                 ),
                 cancel_event=self.cancel_event,
             )
         except Exception as exc:
-            self.finished.emit(None, str(exc))
+            safe_emit(self.finished, None, str(exc))
         else:
-            self.finished.emit(report, "")
+            safe_emit(self.finished, report, "")
 
 
 class AIDiagnosisApplyWorker(QObject):
@@ -3380,12 +3389,12 @@ class AIDiagnosisApplyWorker(QObject):
                 self.context,
                 self.actions,
                 config=self.config,
-                progress_cb=lambda percent, message: self.progress.emit(
-                    max(0, min(100, int(percent))), message
+                progress_cb=lambda percent, message: safe_emit(
+                    self.progress, max(0, min(100, int(percent))), message
                 ),
                 cancel_event=self.cancel_event,
             )
         except Exception as exc:
-            self.finished.emit([], str(exc))
+            safe_emit(self.finished, [], str(exc))
         else:
-            self.finished.emit(results, "")
+            safe_emit(self.finished, results, "")

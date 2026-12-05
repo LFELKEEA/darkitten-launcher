@@ -14,6 +14,7 @@ import sys
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -203,16 +204,18 @@ class StructureTests(unittest.TestCase):
 
     def test_pre_113_temples_share_one_grid(self):
         """1.13 之前沙漠神殿、丛林神庙、女巫小屋、雪屋共用 salt 14357617。"""
-        for structure_id in ("desert_pyramid", "jungle_temple", "swamp_hut", "igloo"):
-            old = ga.structure_candidates(0, structure_id, region_radius=1, limit=100,
-                                          version="java_1_12")
-            reference = ga.structure_candidates(0, "desert_pyramid", region_radius=1, limit=100,
-                                                version="java_1_12")
-            self.assertEqual(
-                {(item.chunk_x, item.chunk_z) for item in old},
-                {(item.chunk_x, item.chunk_z) for item in reference},
-                structure_id,
-            )
+        # 这里验证的是纯 Python 回退算法的网格参数，关掉原生校验。
+        with mock.patch.object(ga.cubiomes_native, "find_structures", return_value=None):
+            for structure_id in ("desert_pyramid", "jungle_temple", "swamp_hut", "igloo"):
+                old = ga.structure_candidates(0, structure_id, region_radius=1, limit=100,
+                                              version="java_1_12")
+                reference = ga.structure_candidates(0, "desert_pyramid", region_radius=1, limit=100,
+                                                    version="java_1_12")
+                self.assertEqual(
+                    {(item.chunk_x, item.chunk_z) for item in old},
+                    {(item.chunk_x, item.chunk_z) for item in reference},
+                    structure_id,
+                )
 
     def test_fortress_before_116_1_uses_attempt_seed(self):
         candidates = ga.structure_candidates(0, "nether_fortress", region_radius=4, limit=1000,
