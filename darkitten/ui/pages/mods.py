@@ -429,6 +429,9 @@ class ModsPage(QWidget):
         self._update_worker: ModUpdateCheckWorker | None = None
         self._updates: dict[str, ModUpdate] = {}
         self._health_worker: ModConflictCheckWorker | None = None
+        self._crash_health_worker: ModConflictCheckWorker | None = None
+        self._crash_args: dict = {}
+        self._crash_context: tuple[str, str, str] = ("", "", "")
         self._health_issues = []
         self._health_descriptors = []
         self._health_missing: list[str] = []
@@ -584,6 +587,30 @@ class ModsPage(QWidget):
         self.health_btn.setToolTip("检查 Mod 冲突、缺失前置和加载器混装")
         self.health_btn.clicked.connect(self._show_health)
         action_layout.addWidget(self.health_btn)
+
+        self.ai_diagnose_btn = QPushButton("AI 诊断")
+        self.ai_diagnose_btn.setObjectName("Ghost")
+        self.ai_diagnose_btn.setCursor(Qt.PointingHandCursor)
+        self.ai_diagnose_btn.setIcon(
+            icons.icon("sparkles", colors()["purple"], 14)
+        )
+        self.ai_diagnose_btn.setToolTip(
+            "接入 AI 后，结合 Mod 清单和完整日志分析崩溃原因，确认后一键处理"
+        )
+        self.ai_diagnose_btn.clicked.connect(self._open_ai_diagnosis)
+        action_layout.addWidget(self.ai_diagnose_btn)
+
+        self.ai_search_btn = QPushButton("AI 搜索")
+        self.ai_search_btn.setObjectName("Ghost")
+        self.ai_search_btn.setCursor(Qt.PointingHandCursor)
+        self.ai_search_btn.setIcon(
+            icons.icon("sparkles", colors()["purple"], 14)
+        )
+        self.ai_search_btn.setToolTip(
+            "描述想要的功能，让 AI 搜索 Mod 并给出中文说明，勾选后一键安装"
+        )
+        self.ai_search_btn.clicked.connect(self._open_ai_search)
+        action_layout.addWidget(self.ai_search_btn)
 
         self.update_all_btn = QPushButton("全部更新")
         self.update_all_btn.setObjectName("Primary")
@@ -1715,7 +1742,7 @@ class ModsPage(QWidget):
     def _open_health_dialog(self) -> None:
         game_version, loader = self._game_context()
         dialog = ModHealthDialog(
-            self,
+            self.main,
             self._health_issues,
             self._health_descriptors,
             mods_dir=self._mods_dir(),
@@ -1726,9 +1753,151 @@ class ModsPage(QWidget):
             logs_checked=self._health_logs,
         )
         dialog.exec()
-        if dialog.repair_backup is not None or dialog.dependency_fixes:
+        if (
+            dialog.repair_backup is not None
+            or dialog.dependency_fixes
+            or dialog.ai_applied
+        ):
             self.refresh_mods()
             self._check_health(auto=True)
+
+    def _open_ai_diagnosis(self) -> None:
+        from ...ai_diagnosis import collect_game_context
+        from ..ai_diagnosis_dialog import AIDiagnosisDialog
+
+        version_id = self.main.selected_version or ""
+        if not version_id:
+            self.main.toast("请先选择一个游戏版本", "info")
+            return
+        game_version, loader = self._game_context()
+        mods_dir = self._mods_dir()
+        game_dir = self.main.config.version_game_path(version_id)
+        memory = self.main.config.memory_for(version_id)
+
+        def build():
+            return collect_game_context(
+                mods_dir=mods_dir,
+                game_dir=game_dir,
+                log_dir=LOG_DIR,
+                version_id=version_id,
+                game_version=game_version,
+                loader=loader,
+                memory_mb=memory,
+            )
+
+        dialog = AIDiagnosisDialog(
+            self.main,
+            build,
+            title="AI 深度诊断",
+            intro=(
+                "AI 会读取当前版本的 Mod 清单、最近日志和环境检查结果，"
+                "给出原因与处理方案；勾选确认后才会执行，移出的文件会先备份。"
+            ),
+            main_config=self.main.config,
+        )
+        dialog.exec()
+        if dialog.applied_any:
+            self.refresh_mods()
+            self._check_health(auto=True)
+
+    def _open_ai_search(self) -> None:
+        from ..ai_search_dialog import AISearchDialog
+
+        version_id = self.main.selected_version or ""
+        if not version_id:
+            self.main.toast("请先选择一个游戏版本", "info")
+            return
+        game_version, loader = self._game_context()
+        dialog = AISearchDialog(
+            self.main,
+            kind="mod",
+            game_version=game_version,
+            loader=loader,
+            target_dir=self._mods_dir(),
+            target_label=f"{version_id} · Mod",
+            on_installed=lambda _report: (
+                self.refresh_mods(),
+                self._check_health(auto=True),
+            ),
+        )
+        dialog.exec()
+
+    def offer_crash_repair(
+        self, version_id: str, exit_code: int, runtime_seconds: float
+    ) -> None:
+        """游戏异常退出后，在后台检查该版本的 Mod 与日志并弹出修复对话框。"""
+        if self._crash_health_worker is not None:
+            return
+        version_id = str(version_id or "")
+        if not version_id:
+            return
+        summary = next(
+            (v for v in self.main.versions if v.id == version_id), None
+        )
+        game_version = (
+            (summary.base_id or summary.id) if summary else version_id
+        )
+        profile = self.main.loader_profile_for(version_id)
+        loader = profile.loader if profile else (
+            summary.loader if summary else ""
+        )
+        mods_dir = self.main.config.mods_path(version_id)
+        game_dir = self.main.config.version_game_path(version_id)
+        self._crash_args = {
+            "crash_mode": True,
+            "exit_code": exit_code,
+            "runtime_seconds": runtime_seconds,
+        }
+        self._crash_context = (game_version, loader, version_id)
+        self.main.toast("游戏异常退出，正在分析原因…", "warning")
+        worker = ModConflictCheckWorker(
+            mods_dir,
+            loader,
+            self,
+            game_dir=game_dir,
+            log_dir=LOG_DIR,
+        )
+        self._crash_health_worker = worker
+        worker.finished.connect(self._on_crash_health_checked)
+        worker.start()
+
+    def _on_crash_health_checked(
+        self,
+        issues,
+        descriptors,
+        error: str,
+        log_issues=None,
+        missing=None,
+        logs_checked=None,
+    ) -> None:
+        self._crash_health_worker = None
+        if error:
+            self.main.toast(f"崩溃分析失败：{error}", "error")
+            return
+        issues = list(issues or []) + list(log_issues or [])
+        game_version, loader, version_id = self._crash_context
+        dialog = ModHealthDialog(
+            self.main,
+            issues,
+            descriptors,
+            mods_dir=self.main.config.mods_path(version_id),
+            game_version=game_version,
+            loader=loader,
+            version_id=version_id,
+            log_missing=missing,
+            logs_checked=logs_checked,
+            **self._crash_args,
+        )
+        dialog.exec()
+        if (
+            dialog.repair_backup is not None
+            or dialog.dependency_fixes
+            or dialog.ai_applied
+        ):
+            if version_id == (self.main.selected_version or ""):
+                self.refresh_mods()
+                self._check_health(auto=True)
+            self.main.toast("崩溃修复已处理，建议再启动一次确认", "success")
 
     def _show_health(self) -> None:
         if self._health_worker is not None:

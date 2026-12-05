@@ -564,6 +564,8 @@ class ServerPage(QWidget):
         self._processes: dict[str, ServerProcess] = {}
         self._buffers: dict[str, list[str]] = {}
         self._expected_stop: set[str] = set()
+        self._server_started: dict[str, float] = {}
+        self._health_crash: dict[str, dict] = {}
         self._install_worker: ServerInstallWorker | None = None
         self._install_folder = ""
         self._addon_update_worker: ModUpdateCheckWorker | None = None
@@ -979,6 +981,26 @@ class ServerPage(QWidget):
         )
         self.addon_health_btn.clicked.connect(self._check_server_health)
         actions.addWidget(self.addon_health_btn)
+        self.addon_ai_btn = QPushButton("AI 诊断")
+        self.addon_ai_btn.setObjectName("Ghost")
+        self.addon_ai_btn.setCursor(Qt.PointingHandCursor)
+        self.addon_ai_btn.setIcon(icons.icon("sparkles", colors()["purple"], 14))
+        self.addon_ai_btn.setToolTip(
+            "接入 AI 后，结合插件/Mod 清单和完整日志分析崩溃原因，确认后一键处理"
+        )
+        self.addon_ai_btn.clicked.connect(self._open_server_ai_diagnosis)
+        actions.addWidget(self.addon_ai_btn)
+        self.addon_ai_search_btn = QPushButton("AI 搜索")
+        self.addon_ai_search_btn.setObjectName("Ghost")
+        self.addon_ai_search_btn.setCursor(Qt.PointingHandCursor)
+        self.addon_ai_search_btn.setIcon(
+            icons.icon("sparkles", colors()["purple"], 14)
+        )
+        self.addon_ai_search_btn.setToolTip(
+            "描述想要的功能，让 AI 搜索插件/Mod 并给出中文说明，勾选后一键安装"
+        )
+        self.addon_ai_search_btn.clicked.connect(self._open_server_ai_search)
+        actions.addWidget(self.addon_ai_search_btn)
         self.addon_check_btn = QPushButton("检查更新")
         self.addon_check_btn.setObjectName("Ghost")
         self.addon_check_btn.setCursor(Qt.PointingHandCursor)
@@ -1806,6 +1828,7 @@ class ServerPage(QWidget):
 
         self._processes[info.folder] = process
         self._expected_stop.discard(info.folder)
+        self._server_started[info.folder] = time.monotonic()
         self._buffers[info.folder] = []
         self.console.clear()
         self._append_console(info.folder, f"正在启动 {info.type_name} {info.mc_version}…")
@@ -1924,6 +1947,8 @@ class ServerPage(QWidget):
         name = info.name if info else folder
         expected = folder in self._expected_stop
         self._expected_stop.discard(folder)
+        started = self._server_started.pop(folder, 0.0)
+        runtime = max(0.0, time.monotonic() - started) if started else 0.0
         self._processes.pop(folder, None)
         self._append_console(
             folder, f"服务端进程已结束（退出代码 {code}）"
@@ -1934,10 +1959,27 @@ class ServerPage(QWidget):
             self.toast(f"{name} 已停止（代码 {code}）", "info")
         else:
             self.toast(f"{name} 异常退出（代码 {code}），请查看控制台", "error")
+            if info is not None:
+                self._offer_server_crash_repair(info, code, runtime)
         self._update_controls()
         self._refresh_rows_state()
         if info is not None:
             self._load_settings(info)
+
+    def _offer_server_crash_repair(
+        self, info: ServerInfo, code: int, runtime: float
+    ) -> None:
+        """服务端异常退出后自动检查插件/Mod 与日志，弹出修复对话框。"""
+        if self._server_health_worker is not None:
+            self.toast("正在检查服务端环境，稍后用“检查环境”查看结果", "info")
+            return
+        self.toast(f"{info.name} 异常退出，正在分析原因…", "warning")
+        self._health_crash[info.folder] = {
+            "crash_mode": True,
+            "exit_code": code,
+            "runtime_seconds": runtime,
+        }
+        self._start_server_health_check(info)
 
     def _refresh_rows_state(self) -> None:
         for row in self._rows:
@@ -2702,6 +2744,9 @@ class ServerPage(QWidget):
         if self._server_health_worker is not None:
             self.toast("正在检查服务端环境，请稍候", "info")
             return
+        self._start_server_health_check(info)
+
+    def _start_server_health_check(self, info: ServerInfo) -> None:
         self.addon_health_btn.setEnabled(False)
         self.addon_health_btn.setText("检查中…")
         worker = ServerHealthCheckWorker(info, self)
@@ -2717,18 +2762,70 @@ class ServerPage(QWidget):
         self._server_health_worker = None
         self.addon_health_btn.setEnabled(True)
         self.addon_health_btn.setText("检查环境")
-        info = self._current_info()
+        crash = self._health_crash.pop(folder, None) or {}
+        info = next(
+            (item for item in self.servers if item.folder == folder), None
+        )
         if isinstance(health, Exception):
             self.toast(f"环境检查失败：{health}", "error")
             return
-        if info is None or info.folder != folder:
+        if info is None:
             return
         running = info.folder in self._processes
-        dialog = ServerHealthDialog(self, health, running=running)
+        dialog = ServerHealthDialog(
+            self.main, health, running=running, **crash
+        )
         dialog.exec()
-        if dialog.repair_done:
+        if dialog.repair_done or dialog.ai_applied:
             self.refresh_addons()
             self.toast("服务端环境已处理，建议启动一次确认", "success")
+
+    def _open_server_ai_diagnosis(self) -> None:
+        from ...ai_diagnosis import collect_server_context
+        from ..ai_diagnosis_dialog import AIDiagnosisDialog
+
+        info = self._current_info()
+        if info is None:
+            self.toast("请先选择一个服务端", "info")
+            return
+
+        def build():
+            return collect_server_context(info)
+
+        dialog = AIDiagnosisDialog(
+            self.main,
+            build,
+            title="AI 深度诊断",
+            intro=(
+                "AI 会读取当前服务端的插件/Mod 清单和最近日志，"
+                "给出原因与处理方案；勾选确认后才会执行，移出的文件会先备份。"
+            ),
+            main_config=self.main.config,
+        )
+        dialog.exec()
+        if dialog.applied_any:
+            self.refresh_addons()
+            self.toast("AI 诊断方案已执行，建议启动一次确认", "success")
+
+    def _open_server_ai_search(self) -> None:
+        from ...servers import addons_dir
+        from ..ai_search_dialog import AISearchDialog
+
+        info = self._current_info()
+        if info is None:
+            self.toast("请先选择一个服务端", "info")
+            return
+        kind = "plugin" if info.is_plugin_server else "mod"
+        dialog = AISearchDialog(
+            self.main,
+            kind=kind,
+            game_version=info.mc_version,
+            loader=info.kind,
+            target_dir=addons_dir(info),
+            target_label=f"{info.name} · {info.addon_label}",
+            on_installed=lambda _report: self.refresh_addons(),
+        )
+        dialog.exec()
 
     def _check_addon_updates(self) -> None:
         info = self._current_info()

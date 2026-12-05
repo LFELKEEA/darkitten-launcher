@@ -28,7 +28,7 @@ from ..server_health import (
 from ..servers import addons_dir
 from .dialogs import ConfirmDialog, NoticeDialog, StyledDialog
 from .mod_health_dialog import _IssueRow
-from .widgets import badge, colors
+from .widgets import badge, colors, main_window_of
 
 
 class ServerHealthDialog(StyledDialog):
@@ -39,11 +39,19 @@ class ServerHealthDialog(StyledDialog):
         parent,
         health: ServerHealth,
         running: bool = False,
+        *,
+        crash_mode: bool = False,
+        exit_code: int | None = None,
+        runtime_seconds: float = 0.0,
     ) -> None:
         self.health = health
         self.info = health.info
         self.running = bool(running)
+        self.crash_mode = bool(crash_mode)
+        self.exit_code = exit_code
+        self.runtime_seconds = float(runtime_seconds or 0)
         self.repair_done = False
+        self.ai_applied = False
         self.moved_files: list[str] = []
         self.installed_plugins: list[str] = []
         self.dependency_fixes: list = []
@@ -52,16 +60,23 @@ class ServerHealthDialog(StyledDialog):
 
         errors = health.errors
         warnings = health.warnings
-        title = (
-            f"环境检查：{errors} 个错误 / {warnings} 个警告"
-            if health.issues
-            else "环境检查：没有发现问题"
-        )
+        if self.crash_mode:
+            title = (
+                f"服务端异常退出 · {errors} 个错误 / {warnings} 个警告"
+                if health.issues
+                else "服务端异常退出 · 未发现明确问题"
+            )
+        else:
+            title = (
+                f"环境检查：{errors} 个错误 / {warnings} 个警告"
+                if health.issues
+                else "环境检查：没有发现问题"
+            )
         super().__init__(
             parent,
             title,
-            "warning" if health.issues else "check",
-            colors()["red"] if errors else colors()["green"],
+            "warning" if (health.issues or self.crash_mode) else "check",
+            colors()["red"] if (errors or self.crash_mode) else colors()["green"],
             width=720,
         )
 
@@ -95,10 +110,24 @@ class ServerHealthDialog(StyledDialog):
         self.body.addWidget(scope_widget)
 
         intro = QLabel(
-            "读取插件 jar 里的 plugin.yml（或 Mod 的加载器声明），并解析最近"
-            "一次服务端日志里的真实报错。检查不会改动文件；一键修复只把重复"
-            "文件移入 .dkl-server-backups，缺的前置从 Modrinth 补装，"
-            "找不到匹配版本时保留提示，不会乱装。"
+            (
+                f"本次服务端以代码 {self.exit_code} 退出"
+                + (
+                    f"（运行约 {self.runtime_seconds:.0f} 秒）"
+                    if self.runtime_seconds
+                    else ""
+                )
+                + "。下面读取插件/Mod 声明并解析最近的运行日志；一键修复只把"
+                "重复文件移入 .dkl-server-backups，缺的前置从 Modrinth 补装，"
+                "找不到匹配版本时保留提示，不会乱装。"
+            )
+            if self.crash_mode
+            else (
+                "读取插件 jar 里的 plugin.yml（或 Mod 的加载器声明），并解析最近"
+                "一次服务端日志里的真实报错。检查不会改动文件；一键修复只把重复"
+                "文件移入 .dkl-server-backups，缺的前置从 Modrinth 补装，"
+                "找不到匹配版本时保留提示，不会乱装。"
+            )
         )
         intro.setObjectName("Muted")
         intro.setWordWrap(True)
@@ -114,8 +143,15 @@ class ServerHealthDialog(StyledDialog):
         self._add_plan_summary()
 
         if not health.issues:
-            empty = QLabel("当前服务端的插件/Mod 和最近的日志都没有检测到明显问题。")
+            empty = QLabel(
+                "日志里没有定位到明确原因。可以点“AI 深度诊断”，让模型结合"
+                "完整日志继续分析；也可以先提高服务端内存，或禁用最近安装的"
+                "插件/Mod 再试。"
+                if self.crash_mode
+                else "当前服务端的插件/Mod 和最近的日志都没有检测到明显问题。"
+            )
             empty.setObjectName("Muted")
+            empty.setWordWrap(True)
             empty.setAlignment(Qt.AlignCenter)
             empty.setMinimumHeight(160)
             self.body.addWidget(empty, 1)
@@ -139,6 +175,7 @@ class ServerHealthDialog(StyledDialog):
             self.add_button(
                 f"一键修复（{self._auto_count()}）", "Primary", self._repair
             )
+        self.add_button("AI 深度诊断", "Secondary", self._open_ai_diagnosis)
         self.add_button("复制检查报告", "Secondary", self._copy)
         self.add_button("关闭", "Secondary", self.reject)
 
@@ -403,6 +440,36 @@ class ServerHealthDialog(StyledDialog):
             lines.append("没有需要处理的项。")
         lines.append("现在启动一次服务端确认；如果还有问题，请查看控制台输出。")
         return "\n\n".join(lines)
+
+    def _open_ai_diagnosis(self) -> None:
+        from ..ai_diagnosis import collect_server_context
+        from .ai_diagnosis_dialog import AIDiagnosisDialog
+
+        info = self.info
+        main = main_window_of(self)
+        config = getattr(main, "config", None)
+
+        def build():
+            return collect_server_context(
+                info,
+                exit_code=self.exit_code,
+                runtime_seconds=self.runtime_seconds,
+            )
+
+        dialog = AIDiagnosisDialog(
+            self,
+            build,
+            title="AI 深度诊断",
+            intro=(
+                "AI 会读取当前服务端的插件/Mod 清单和最近日志，"
+                "给出原因与处理方案；勾选确认后才会执行，移出的文件会先备份。"
+            ),
+            main_config=config,
+        )
+        dialog.exec()
+        if dialog.applied_any:
+            self.ai_applied = True
+            self.accept()
 
     def _copy(self) -> None:
         lines = ["Darkitten Launcher 服务端环境检查"]

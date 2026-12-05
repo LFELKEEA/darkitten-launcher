@@ -3213,3 +3213,179 @@ class WorldImportWorker(QObject):
             else:
                 message = f"已导入「{result.source.name}」"
             self.finished.emit(True, message, result)
+
+
+class AIDiagnosisWorker(QObject):
+    """后台收集上下文并请求 AI 诊断，避免读日志/扫 jar 卡住界面。"""
+
+    finished = Signal(object, object, str)  # diagnosis, context, error
+
+    def __init__(
+        self,
+        config,
+        context_builder,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.ai_config = config
+        self.context_builder = context_builder
+
+    def start(self) -> None:
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self) -> None:
+        from .ai_diagnosis import diagnose
+
+        try:
+            context = self.context_builder()
+        except Exception as exc:
+            self.finished.emit(None, None, f"收集诊断信息失败：{exc}")
+            return
+        try:
+            diagnosis = diagnose(self.ai_config, context)
+        except Exception as exc:
+            self.finished.emit(None, context, str(exc))
+        else:
+            self.finished.emit(diagnosis, context, "")
+
+
+class AISearchWorker(QObject):
+    """AI 规划检索词 + Modrinth 搜索 + AI 复排。"""
+
+    finished = Signal(object, object, object, str)  # plan, candidates, warnings, error
+
+    def __init__(
+        self,
+        config,
+        description: str,
+        kind: str,
+        game_version: str,
+        loader: str,
+        use_ai: bool = True,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.ai_config = config
+        self.description = description
+        self.kind = kind
+        self.game_version = game_version
+        self.loader = loader
+        self.use_ai = bool(use_ai)
+
+    def start(self) -> None:
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self) -> None:
+        from .ai_search import search_with_ai, search_without_ai
+
+        try:
+            if self.use_ai and getattr(self.ai_config, "ready", False):
+                plan, candidates, warnings = search_with_ai(
+                    self.ai_config,
+                    self.description,
+                    kind=self.kind,
+                    game_version=self.game_version,
+                    loader=self.loader,
+                )
+            else:
+                plan, candidates = search_without_ai(
+                    self.description,
+                    kind=self.kind,
+                    game_version=self.game_version,
+                    loader=self.loader,
+                )
+                warnings = [] if self.use_ai else ["未使用 AI，直接按描述搜索"]
+        except Exception as exc:
+            self.finished.emit(None, None, [], str(exc))
+        else:
+            self.finished.emit(plan, candidates, warnings, "")
+
+
+class AIInstallWorker(QObject):
+    progress = Signal(int, str)
+    finished = Signal(object, str)  # InstallReport, error
+
+    def __init__(
+        self,
+        candidates: list,
+        kind: str,
+        game_version: str,
+        loader: str,
+        target_dir: Path,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.candidates = list(candidates)
+        self.kind = kind
+        self.game_version = game_version
+        self.loader = loader
+        self.target_dir = Path(target_dir)
+        self.cancel_event = threading.Event()
+
+    def start(self) -> None:
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+
+    def _run(self) -> None:
+        from .mod_install import install_hits
+
+        try:
+            report = install_hits(
+                [item.hit if hasattr(item, "hit") else item for item in self.candidates],
+                kind=self.kind,
+                game_version=self.game_version,
+                loader=self.loader,
+                target_dir=self.target_dir,
+                progress_cb=lambda percent, message: self.progress.emit(
+                    max(0, min(100, int(percent))), message
+                ),
+                cancel_event=self.cancel_event,
+            )
+        except Exception as exc:
+            self.finished.emit(None, str(exc))
+        else:
+            self.finished.emit(report, "")
+
+
+class AIDiagnosisApplyWorker(QObject):
+    progress = Signal(int, str)
+    finished = Signal(object, str)  # list[ActionResult], error
+
+    def __init__(
+        self,
+        context,
+        actions: list,
+        config=None,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.context = context
+        self.actions = list(actions)
+        self.config = config
+        self.cancel_event = threading.Event()
+
+    def start(self) -> None:
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+
+    def _run(self) -> None:
+        from .ai_diagnosis import execute_actions
+
+        try:
+            results = execute_actions(
+                self.context,
+                self.actions,
+                config=self.config,
+                progress_cb=lambda percent, message: self.progress.emit(
+                    max(0, min(100, int(percent))), message
+                ),
+                cancel_event=self.cancel_event,
+            )
+        except Exception as exc:
+            self.finished.emit([], str(exc))
+        else:
+            self.finished.emit(results, "")

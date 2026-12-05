@@ -3419,5 +3419,9 @@ class MainWindow(QWidget):
                     "error",
                 )
                 self.toggle_log_if_closed()
+                if hasattr(self, "mods_page"):
+                    self.mods_page.offer_crash_repair(
+                        session.instance_id, code, runtime
+                    )
         if hasattr(self, "mods_page"):
             self.mods_page.refresh_mods()

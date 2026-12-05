@@ -1813,3 +1813,15 @@ class DependencyBar(QWidget):
 
         self._layout.addStretch(1)
         self.setVisible(self._show_back or bool(self._deps) or self._loading)
+
+
+def main_window_of(widget):
+    """从页面 / 对话框往上找主窗口，供需要 config/toast 的子对话框使用。"""
+    node = widget
+    for _ in range(6):
+        if node is None:
+            return None
+        if hasattr(node, "config") and hasattr(node, "toast"):
+            return node
+        node = node.parent()
+    return None

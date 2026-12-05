@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -10,10 +11,11 @@ PROJECT_DIR = Path(__file__).resolve().parent
 if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
 
-from PySide6.QtCore import QLibraryInfo, QLocale, QTimer, Qt, QTranslator
-from PySide6.QtGui import QFont
+from PySide6.QtCore import QLibraryInfo, QLocale, QProcess, QTimer, Qt, QTranslator, QUrl
+from PySide6.QtGui import QDesktopServices, QFont
 from PySide6.QtWidgets import QApplication
 
+from darkitten import crash_guard
 from darkitten.bridge import BridgeServer
 from darkitten.config import APP_NAME, LOG_DIR, Config, ensure_dirs
 from darkitten.single_instance import SingleInstanceGuard
@@ -23,17 +25,98 @@ from darkitten.ui.main_window import MainWindow
 from darkitten.ui.wheel_guard import install_wheel_guard
 
 
+_CRASH_DIALOG_OPEN = False
+
+
+def _restart_launcher() -> None:
+    """崩溃后重启自己；冻结版和源码版传参方式不同。"""
+    program = sys.executable
+    arguments = sys.argv[1:] if getattr(sys, "frozen", False) else sys.argv
+    QProcess.startDetached(program, arguments, str(PROJECT_DIR))
+    app = QApplication.instance()
+    if app is not None:
+        app.quit()
+
+
+def _open_log_folder() -> None:
+    QDesktopServices.openUrl(QUrl.fromLocalFile(str(LOG_DIR)))
+
+
+def _show_crash_dialog(summary: str, text: str, log_path) -> None:
+    global _CRASH_DIALOG_OPEN
+    app = QApplication.instance()
+    if app is None or _CRASH_DIALOG_OPEN:
+        return
+    _CRASH_DIALOG_OPEN = True
+
+    def build() -> None:
+        global _CRASH_DIALOG_OPEN
+        try:
+            from darkitten.ui.crash_dialog import LauncherCrashDialog
+
+            dialog = LauncherCrashDialog(
+                None,
+                summary=summary,
+                detail=text,
+                log_path=log_path,
+                restart=_restart_launcher,
+                open_logs=_open_log_folder,
+            )
+            dialog.finished.connect(lambda _=0: _clear_crash_flag())
+            dialog.show()
+            dialog.raise_()
+            dialog.activateWindow()
+        except Exception:
+            _clear_crash_flag()
+
+    QTimer.singleShot(0, build)
+
+
+def _clear_crash_flag() -> None:
+    global _CRASH_DIALOG_OPEN
+    _CRASH_DIALOG_OPEN = False
+
+
 def _install_exception_hook() -> None:
     def handler(exc_type, exc_value, exc_tb):
-        text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        text = crash_guard.format_exception_text(exc_type, exc_value, exc_tb)
+        path = crash_guard.write_crash_log(
+            exc_type, exc_value, exc_tb, LOG_DIR
+        )
         try:
-            LOG_DIR.mkdir(parents=True, exist_ok=True)
-            (LOG_DIR / "crash.log").write_text(text, encoding="utf-8")
+            sys.__excepthook__(exc_type, exc_value, exc_tb)
         except Exception:
             pass
-        sys.__excepthook__(exc_type, exc_value, exc_tb)
+        _show_crash_dialog(
+            "启动器遇到了一个未处理的问题，已写入日志。",
+            text,
+            path,
+        )
+
+    def thread_handler(args) -> None:
+        name = args.thread.name if args.thread is not None else "unknown"
+        text = crash_guard.format_exception_text(
+            args.exc_type, args.exc_value, args.exc_traceback
+        )
+        path = crash_guard.write_crash_log(
+            args.exc_type,
+            args.exc_value,
+            args.exc_traceback,
+            LOG_DIR,
+            thread_name=name,
+        )
+        try:
+            threading.__excepthook__(args)
+        except Exception:
+            pass
+        _show_crash_dialog(
+            f"后台线程「{name}」出错，部分功能可能不可用。",
+            text,
+            path,
+        )
 
     sys.excepthook = handler
+    threading.excepthook = thread_handler
 
 
 _TRANSLATORS: list[QTranslator] = []
@@ -88,10 +171,21 @@ def main() -> int:
     os.environ.setdefault("QT_AUTO_SCREEN_SCALE_FACTOR", "1")
     ensure_dirs()
     _install_exception_hook()
+    # 原生崩溃（例如 Qt 访问冲突）不会走 Python 异常钩子，靠它留下线程栈。
+    crash_guard.install_faulthandler(LOG_DIR)
 
     _debug("creating QApplication")
     app = QApplication(sys.argv[:1])
     _install_chinese_translations(app)
+    # 主线程心跳：界面卡住超过阈值时自动把线程栈写进 launcher-stall.log。
+    watchdog = crash_guard.StallWatchdog(LOG_DIR / "launcher-stall.log")
+    watchdog.start()
+    heartbeat = QTimer(app)
+    heartbeat.setInterval(1000)
+    heartbeat.timeout.connect(watchdog.beat)
+    heartbeat.start()
+    app.aboutToQuit.connect(watchdog.stop)
+    app._stall_watchdog = watchdog  # 防止被回收
     # 全面禁止滚轮改值：滚轮只滚动页面，不再误改下拉框、滑杆和数字框。
     install_wheel_guard(app)
     app.setApplicationName(APP_NAME)

@@ -246,7 +246,11 @@ def build_messages(
     ]
 
 
-def chat(config: OCConfig, messages: list[dict[str, str]]) -> str:
+def chat(
+    config: OCConfig,
+    messages: list[dict[str, str]],
+    max_chars: int = 4000,
+) -> str:
     if not config.base_url:
         raise OCError("还没有配置 AI 接口地址")
     if not config.api_key:
@@ -294,4 +298,4 @@ def chat(config: OCConfig, messages: list[dict[str, str]]) -> str:
     text = str(content or "").strip()
     if not text:
         raise OCError("AI 返回了空内容")
-    return text[:4000]
+    return text[: max(100, int(max_chars))]

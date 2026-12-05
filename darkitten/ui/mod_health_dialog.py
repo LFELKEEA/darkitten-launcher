@@ -25,7 +25,7 @@ from ..mod_repair import (
     resolve_dependencies,
 )
 from .dialogs import ConfirmDialog, NoticeDialog, StyledDialog
-from .widgets import badge, colors
+from .widgets import badge, colors, main_window_of
 
 
 class _IssueRow(QFrame):
@@ -81,19 +81,29 @@ class ModHealthDialog(StyledDialog):
         version_id: str = "",
         log_missing: list[str] | None = None,
         logs_checked: list[str] | None = None,
+        crash_mode: bool = False,
+        exit_code: int | None = None,
+        runtime_seconds: float = 0.0,
     ) -> None:
         errors = sum(1 for item in issues if item.severity == "error")
         warnings = sum(1 for item in issues if item.severity == "warning")
-        title = (
-            f"环境检查：{errors} 个错误 / {warnings} 个警告"
-            if issues
-            else "环境检查：没有发现问题"
-        )
+        if crash_mode:
+            title = (
+                f"游戏异常退出 · {errors} 个错误 / {warnings} 个警告"
+                if issues
+                else "游戏异常退出 · 未发现明确问题"
+            )
+        else:
+            title = (
+                f"环境检查：{errors} 个错误 / {warnings} 个警告"
+                if issues
+                else "环境检查：没有发现问题"
+            )
         super().__init__(
             parent,
             title,
-            "warning" if issues else "check",
-            colors()["red"] if errors else colors()["green"],
+            "warning" if (issues or crash_mode) else "check",
+            colors()["red"] if (errors or crash_mode) else colors()["green"],
             width=720,
         )
         self.issues = list(issues)
@@ -101,6 +111,10 @@ class ModHealthDialog(StyledDialog):
         self.mods_dir = Path(mods_dir) if mods_dir else None
         self.game_version = str(game_version or "")
         self.loader = str(loader or "")
+        self.version_id = str(version_id or "")
+        self.crash_mode = bool(crash_mode)
+        self.exit_code = exit_code
+        self.runtime_seconds = float(runtime_seconds or 0)
         self.log_missing = [
             str(item) for item in (log_missing or []) if str(item).strip()
         ]
@@ -110,6 +124,7 @@ class ModHealthDialog(StyledDialog):
         self.repair_backup = None
         self.dependency_fixes: list = []
         self.remaining_errors: list[str] = []
+        self.ai_applied = False
 
         scope = QHBoxLayout()
         scope.setSpacing(6)
@@ -127,10 +142,20 @@ class ModHealthDialog(StyledDialog):
         self.body.addWidget(scope_widget)
 
         intro = QLabel(
-            "读取每个 Mod 的加载器、modId、前置与冲突声明，并解析最近一次"
-            "游戏日志里的真实报错（缺前置、Mixin 冲突、Java 版本等）。"
-            "检查本身不会改动文件；一键解决只把确认冲突的文件移入备份，"
-            "缺的前置按当前游戏版本和加载器补装，找不到匹配文件时不会乱装。"
+            (
+                f"本次游戏以代码 {self.exit_code} 退出"
+                + (f"（运行约 {self.runtime_seconds:.0f} 秒）" if self.runtime_seconds else "")
+                + "。下面读取 Mod 声明并解析最近的游戏日志；"
+                "一键解决只把确认冲突的文件移入备份，缺的前置按当前版本补装，"
+                "找不到匹配文件时不会乱装。"
+            )
+            if self.crash_mode
+            else (
+                "读取每个 Mod 的加载器、modId、前置与冲突声明，并解析最近一次"
+                "游戏日志里的真实报错（缺前置、Mixin 冲突、Java 版本等）。"
+                "检查本身不会改动文件；一键解决只把确认冲突的文件移入备份，"
+                "缺的前置按当前游戏版本和加载器补装，找不到匹配文件时不会乱装。"
+            )
         )
         intro.setObjectName("Muted")
         intro.setWordWrap(True)
@@ -194,8 +219,14 @@ class ModHealthDialog(StyledDialog):
             self.body.addWidget(note)
 
         if not issues and not self.log_missing:
-            empty = QLabel("当前 mods 文件夹和最近的游戏日志都没有检测到明显问题，猫猫盖章。")
+            empty = QLabel(
+                "日志里没有定位到明确原因。可以点“AI 深度诊断”，让模型结合完整"
+                "日志继续分析；也可以先提高游戏内存，或禁用最近安装的 Mod 再试。"
+                if self.crash_mode
+                else "当前 mods 文件夹和最近的游戏日志都没有检测到明显问题，猫猫盖章。"
+            )
             empty.setObjectName("Muted")
+            empty.setWordWrap(True)
             empty.setAlignment(Qt.AlignCenter)
             empty.setMinimumHeight(160)
             self.body.addWidget(empty, 1)
@@ -221,6 +252,7 @@ class ModHealthDialog(StyledDialog):
                 "Primary",
                 self._repair,
             )
+        self.add_button("AI 深度诊断", "Secondary", self._open_ai_diagnosis)
         self.add_button("复制检查报告", "Secondary", self._copy)
         self.add_button("关闭", "Secondary", self.reject)
 
@@ -364,6 +396,51 @@ class ModHealthDialog(StyledDialog):
             progress.close()
         self.dependency_fixes = list(fixes)
         self.remaining_errors = list(errors)
+
+    def _open_ai_diagnosis(self) -> None:
+        from ..ai_diagnosis import collect_game_context
+        from ..config import LOG_DIR
+        from .ai_diagnosis_dialog import AIDiagnosisDialog
+
+        if self.mods_dir is None:
+            return
+        main = main_window_of(self)
+        config = getattr(main, "config", None)
+        mods_dir = self.mods_dir
+
+        def build():
+            memory = 0
+            if config is not None and self.version_id:
+                try:
+                    memory = int(config.memory_for(self.version_id) or 0)
+                except Exception:
+                    memory = 0
+            return collect_game_context(
+                mods_dir=mods_dir,
+                game_dir=mods_dir.parent,
+                log_dir=LOG_DIR,
+                version_id=self.version_id,
+                game_version=self.game_version,
+                loader=self.loader,
+                memory_mb=memory,
+                exit_code=self.exit_code,
+                runtime_seconds=self.runtime_seconds,
+            )
+
+        dialog = AIDiagnosisDialog(
+            self,
+            build,
+            title="AI 深度诊断",
+            intro=(
+                "AI 会读取当前版本的 Mod 清单、最近日志和环境检查结果，"
+                "给出原因与处理方案；勾选确认后才会执行，移出的文件会先备份。"
+            ),
+            main_config=config,
+        )
+        dialog.exec()
+        if dialog.applied_any:
+            self.ai_applied = True
+            self.accept()
 
     def _copy(self) -> None:
         lines = ["Darkitten Launcher Mod 环境检查"]

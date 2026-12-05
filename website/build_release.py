@@ -36,6 +36,7 @@ EXCLUDED_NAMES = {
     "judgement.json",
     "oc_ai.json",
     "oc_memory.json",
+    "ai_assistant.json",
 }
 EXCLUDED_PARTS = {
     "__pycache__",
