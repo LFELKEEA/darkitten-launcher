@@ -57,7 +57,7 @@
       <button class="nav-link" type="button" data-feedback-kind="bug">反馈</button>
     </nav>
     <div class="header-actions">
-      <span class="version-chip"><i></i><span>v<span data-version>1.22.1</span></span></span>
+      <span class="version-chip"><i></i><span>v<span data-version>1.22.2</span></span></span>
       <a class="btn btn-small" href="#download"><svg class="icon"><use href="#i-download"></use></svg>下载</a>
     </div>
   </header>
@@ -65,11 +65,11 @@
   <main>
     <section class="hero">
       <div class="hero-copy reveal">
-        <div class="eyebrow"><span class="pulse"></span>DKL <b data-version>1.22.1</b><span class="eyebrow-sep">/</span>LATEST BUILD</div>
+        <div class="eyebrow"><span class="pulse"></span>DKL <b data-version>1.22.2</b><span class="eyebrow-sep">/</span>LATEST BUILD</div>
         <h1>恶魔小猫的<br><em>秘密基地</em></h1>
         <p class="lede">从原版安装、Fabric / Forge / NeoForge 加载器，到 Mod、整合包、皮肤、P2P 联机、服务端和存档管理，全收进同一个猫窝。游戏助手还能查种子、生成指令、预测附魔。<strong>更新只换代码，存档、账户和配置原地不动。</strong></p>
         <div class="hero-actions">
-          <a class="btn btn-primary" href="downloads/DarkittenLauncher-1.22.1-source.zip" data-source-download download>
+          <a class="btn btn-primary" href="downloads/DarkittenLauncher-1.22.2-source.zip" data-source-download download>
             <svg class="icon"><use href="#i-download"></use></svg>
             <span>下载启动器</span>
             <small data-size>约 1.1 MB</small>
@@ -95,7 +95,7 @@
           <img src="assets/chibi_oc.png" alt="DKL 的恶魔小猫 OC 形象">
           <span class="scanline" aria-hidden="true"></span>
         </div>
-        <div class="float-chip chip-version"><span>LATEST</span><strong>v<span data-version>1.22.1</span></strong></div>
+        <div class="float-chip chip-version"><span>LATEST</span><strong>v<span data-version>1.22.2</span></strong></div>
         <div class="float-chip chip-safe"><svg class="icon"><use href="#i-shield"></use></svg><span>更新不动存档</span></div>
         <div class="float-chip chip-source"><span class="dot dot-a"></span><span class="dot dot-b"></span>Modrinth + CurseForge</div>
         <div class="art-caption">LFELKEEA's OC <span>/</span> 恶魔小猫</div>
@@ -107,7 +107,7 @@
       <div class="stat"><strong>03</strong><span>加载器生态</span></div>
       <div class="stat"><strong>05</strong><span>服务端类型</span></div>
       <div class="stat"><strong>10</strong><span>核心能力</span></div>
-      <div class="stat-note"><span class="pulse"></span>当前稳定版 v<span data-version>1.22.1</span> 已上线</div>
+      <div class="stat-note"><span class="pulse"></span>当前稳定版 v<span data-version>1.22.2</span> 已上线</div>
     </section>
 
     <section class="section gallery-section" id="gallery">
@@ -121,7 +121,7 @@
         <div class="shot-frame">
           <div class="shot-chrome">
             <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
-            <span class="shot-window-title">Darkitten Launcher · v<span data-version>1.22.1</span></span>
+            <span class="shot-window-title">Darkitten Launcher · v<span data-version>1.22.2</span></span>
             <button class="shot-zoom" type="button" data-shot-zoom>
               <svg class="icon"><use href="#i-zoom"></use></svg>放大
             </button>
@@ -359,8 +359,8 @@
     <section class="section release-section" id="release">
       <div class="section-head reveal">
         <span class="kicker">LATEST RELEASE</span>
-        <h2>这次更新，<br>P2P 也有好友邀请卡了。</h2>
-        <p>P2P 直连补齐好友邀请卡：房间号、游戏版本和 Mod 清单一次带走。版本清单、更新包和校验值仍由 update.json 驱动，完整包、更新包和源码 TXT 统一放在下面的下载区。</p>
+        <h2>这次更新，<br>结构查找更准，备份也能自己管。</h2>
+        <p>种子地图的结构查找改用 cubiomes 原版算法校验生物群系和地形，只保留真正会生成的位置；设置里新增备份管理，世界快照、优化、Mod 修复等所有启动器备份都能还原或清理。更新包和校验值仍由 update.json 驱动。</p>
       </div>
 
       <div class="release-card reveal">
@@ -369,14 +369,14 @@
             <span class="tag">STABLE</span>
             <span class="release-date">发布于 <b data-date>2026-12-05</b></span>
           </div>
-          <h3><span class="release-v">v<span data-version>1.22.1</span></span><span class="release-name">P2P 好友邀请卡 · 一键加入</span></h3>
+          <h3><span class="release-v">v<span data-version>1.22.2</span></span><span class="release-name">精确结构查找 · 备份管理</span></h3>
           <ul class="release-notes" id="release-notes">
-            <li>P2P 开房间新增「好友邀请卡」：一键复制房间号、游戏版本和房主 Mod 清单，好友粘贴整张卡就能加入。</li>
-            <li>加入侧自动识别 DKLF1 邀请卡，填入房间号、切到房主版本并显示 Mod 数量；缺少对应版本会直接提示，不会带错版本进游戏。</li>
-            <li>加入侧新增「同步房主 Mod」：按邀请卡清单补齐缺失文件，不删除已有 Mod，不改世界和配置。</li>
-            <li>房间号会同步到个人资料，关房、断网或游戏退出自动清空；好友簿里的 U/ 房间号现在会自动切到 P2P 直连面板加入。</li>
-            <li>邀请卡支持最长 20 万字符的长文本，清单在后台整理并显示进度，生成时界面不卡。</li>
-            <li>新增邀请卡解析、缺版本拒绝、邀请卡生成和好友加入路由测试，全部 456 项测试通过；版本号更新到 1.22.1。</li>
+            <li>结构查找改用 cubiomes 原版算法，按生物群系和地形筛掉不会真正生成的位置，区域对了却找不到结构的情况不会再出现。</li>
+            <li>支持 Java 1.7–26.4 与超大型生物群系；没有校验库或选择基岩版时自动回退，并明确标注「未校验」。</li>
+            <li>设置页新增「备份管理」：世界快照、一键优化、Mod 修复、AI 诊断、Mod/插件更新、服务端检查等备份统一列出。</li>
+            <li>备份支持还原单份、批量删除和一键删除全部；删除一律进系统回收站，可随时找回。</li>
+            <li>修复一键优化把已装 Mod 误判为未装、导致反复装不上的问题；没有适配当前版本的 Mod 会自动跳过并说明原因。</li>
+            <li>修复 AI 诊断与 AI 安装后台任务结束时界面已关闭引发的信号崩溃；全部 476 项测试通过，版本号更新到 1.22.2。</li>
           </ul>
           <a class="release-link" href="#download">查看完整包、更新包与源码 TXT <svg class="icon"><use href="#i-arrow"></use></svg></a>
         </div>
@@ -387,8 +387,8 @@
             <button class="copy-btn" type="button" data-copy-sha><svg class="icon"><use href="#i-copy"></use></svg>复制</button>
           </div>
           <div class="mini-row"><span>更新清单</span><a href="update.json">update.json</a></div>
-          <div class="mini-row"><span>当前版本</span><span>v<span data-version>1.22.1</span> · Windows</span></div>
-          <p class="aside-note">启动器会先校验 SHA-256，再解压并替换代码。校验失败的文件会被删除；旧代码会备份到 updates/backup-*。</p>
+          <div class="mini-row"><span>当前版本</span><span>v<span data-version>1.22.2</span> · Windows</span></div>
+          <p class="aside-note">启动器会先校验 SHA-256，再解压并替换代码。校验失败的文件会被删除；旧代码会备份到 updates/backup-*，可在设置 → 备份管理里还原或清理。</p>
         </aside>
       </div>
     </section>
@@ -446,7 +446,7 @@
             <li>适合新机器、换机和完整备份</li>
           </ul>
           <div class="option-meta"><span>ZIP</span><span><strong data-size>约 1.1 MB</strong></span></div>
-          <a class="btn btn-primary" href="downloads/DarkittenLauncher-1.22.1-source.zip" data-source-download download>
+          <a class="btn btn-primary" href="downloads/DarkittenLauncher-1.22.2-source.zip" data-source-download download>
             <svg class="icon"><use href="#i-download"></use></svg>下载完整包
           </a>
         </article>
@@ -461,7 +461,7 @@
             <li>适合 1.20.1 及更早版本的更新器</li>
           </ul>
           <div class="option-meta"><span>ZIP</span><span><strong data-update-size>读取中…</strong></span></div>
-          <a class="btn btn-ghost" data-update-download href="downloads/DKL-1.22.1-update.zip" download>
+          <a class="btn btn-ghost" data-update-download href="downloads/DKL-1.22.2-update.zip" download>
             <svg class="icon"><use href="#i-download"></use></svg>下载更新包
           </a>
         </article>
@@ -476,7 +476,7 @@
             <li>适合审查和分享片段</li>
           </ul>
           <div class="option-meta"><span>TXT</span><span><strong data-source-txt-size>读取中…</strong></span></div>
-          <a class="btn btn-ghost" data-source-txt href="downloads/DarkittenLauncher-1.22.1-source.txt" download>
+          <a class="btn btn-ghost" data-source-txt href="downloads/DarkittenLauncher-1.22.2-source.txt" download>
             <svg class="icon"><use href="#i-download"></use></svg>下载源码 TXT
           </a>
         </article>
@@ -691,7 +691,7 @@
             </select>
           </label>
           <label>启动器版本
-            <input name="version" value="1.22.1" readonly>
+            <input name="version" value="1.22.2" readonly>
           </label>
         </div>
         <label>一句话标题
