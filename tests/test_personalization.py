@@ -317,6 +317,32 @@ class SliderUsabilityTests(unittest.TestCase):
         self.assertGreaterEqual(page.bg_zoom_slider.height(), 24)
         self.assertGreaterEqual(page.surface_slider.height(), 24)
 
+    def test_dragging_opacity_does_not_rebuild_theme(self) -> None:
+        page = self._page()
+        applied: list[tuple] = []
+        saved: list[int] = []
+        page.main.apply_theme = lambda *a, **k: applied.append(a)
+        page.main.config.save = lambda *a, **k: saved.append(1)
+        page.surface_slider.setSliderDown(True)
+        page.surface_slider.setValue(70)
+        self.app.processEvents()
+        # 拖动过程中绝不能重建全局样式表，否则每次停顿都会卡一下。
+        self.assertEqual(applied, [])
+        self.assertFalse(page._surface_timer.isActive())
+        page.surface_slider.setSliderDown(False)
+        self.app.processEvents()
+        self.assertEqual(len(applied), 1)
+        self.assertTrue(saved)
+
+    def test_dragging_background_uses_fast_preview(self) -> None:
+        page = self._page()
+        page.main.config.save = lambda *a, **k: None
+        page.bg_zoom_slider.setSliderDown(True)
+        page.bg_zoom_slider.setValue(140)
+        self.assertTrue(page.main._bg_preview_fast)
+        page.bg_zoom_slider.setSliderDown(False)
+        self.assertFalse(page.main._bg_preview_fast)
+
 
 if __name__ == "__main__":
     unittest.main()

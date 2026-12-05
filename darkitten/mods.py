@@ -143,9 +143,12 @@ def write_mod_meta(
         icon_temp = icon_path.with_name(icon_path.name + ".tmp")
         icon_temp.write_bytes(icon_bytes)
         icon_temp.replace(icon_path)
+    # 元数据更新后列表缓存要失效，否则还会拿旧的名称/图标。
+    _LIST_CACHE.pop(str(mods_dir), None)
 
 
 def forget_mod_meta(mods_dir: Path, filename: str) -> None:
+    mods_dir = Path(mods_dir)
     for name in _meta_candidates(filename):
         for path in (
             mod_meta_json_path(mods_dir, name),
@@ -155,6 +158,7 @@ def forget_mod_meta(mods_dir: Path, filename: str) -> None:
                 path.unlink(missing_ok=True)
             except OSError:
                 pass
+    _LIST_CACHE.pop(str(mods_dir), None)
 
 
 def _clean(value: object, fallback: str = "") -> str:
@@ -576,6 +580,37 @@ def remember_downloaded_mod(
 _MOD_CACHE: dict[tuple[str, bool], tuple[tuple, ModInfo]] = {}
 _MOD_CACHE_LIMIT = 512
 
+# 目录级缓存：ModsPage 切回页面、主题刷新、健康检查都会重新 list_mods，
+# 每次都把上百个 jar 重新 stat 一遍要 80ms 以上。只要文件名、大小和
+# 修改时间都没变，就直接复用上一次的解析结果。
+_LIST_CACHE: dict[str, tuple[tuple, list[ModInfo]]] = {}
+_LIST_CACHE_LIMIT = 8
+
+
+def mods_dir_signature(mods_dir: Path) -> tuple:
+    """列出可用于判断 mods 目录是否变化的轻量签名。"""
+    mods_dir = Path(mods_dir)
+    if not mods_dir.exists():
+        return ()
+    try:
+        entries = list(mods_dir.iterdir())
+    except OSError:
+        return ()
+    items: list[tuple[str, int, int]] = []
+    for path in entries:
+        lower = path.name.lower()
+        if not (lower.endswith(".jar") or lower.endswith(".jar.disabled")):
+            continue
+        try:
+            if not path.is_file():
+                continue
+            stat = path.stat()
+        except OSError:
+            continue
+        items.append((path.name, stat.st_size, stat.st_mtime_ns))
+    items.sort()
+    return tuple(items)
+
 
 def _file_signature(path: Path) -> tuple[int, int] | None:
     try:
@@ -712,6 +747,11 @@ def list_mods(mods_dir: Path) -> list[ModInfo]:
     mods_dir = Path(mods_dir)
     if not mods_dir.exists():
         return []
+    signature = mods_dir_signature(mods_dir)
+    cached = _LIST_CACHE.get(str(mods_dir))
+    if cached is not None and cached[0] == signature:
+        # 浅拷贝一份，避免调用方改动对象状态污染缓存。
+        return [replace(info) for info in cached[1]]
     result: list[ModInfo] = []
     try:
         entries = list(mods_dir.iterdir())
@@ -724,6 +764,9 @@ def list_mods(mods_dir: Path) -> list[ModInfo]:
         if lower.endswith(".jar") or lower.endswith(".jar.disabled"):
             result.append(read_mod(path))
     result.sort(key=lambda m: (not m.enabled, m.name.lower()))
+    if len(_LIST_CACHE) >= _LIST_CACHE_LIMIT:
+        _LIST_CACHE.pop(next(iter(_LIST_CACHE)))
+    _LIST_CACHE[str(mods_dir)] = (signature, [replace(info) for info in result])
     return result
 
 

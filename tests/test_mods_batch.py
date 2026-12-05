@@ -14,9 +14,9 @@ if str(ROOT) not in sys.path:
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 import darkitten.workers as workers_mod  # noqa: E402
-from darkitten.mods import list_mods  # noqa: E402
+from darkitten.mods import list_mods, mods_dir_signature  # noqa: E402
 from darkitten.ui.pages import mods as mods_page  # noqa: E402
-from darkitten.workers import BatchDeleteWorker  # noqa: E402
+from darkitten.workers import BatchDeleteWorker, ModListScanWorker  # noqa: E402
 
 APP = QApplication.instance() or QApplication([])
 
@@ -78,6 +78,49 @@ class BatchSelectionTests(unittest.TestCase):
         row.set_selectable(True)
         row.check.setChecked(True)
         self.assertEqual(seen, [(mod.filename, True)])
+
+
+class ModsScanCachingTests(unittest.TestCase):
+    """目录签名用于判断能否复用上次扫描结果，避免切页时反复读 jar。"""
+
+    def test_signature_changes_when_mods_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mods_dir = Path(tmp)
+            (mods_dir / "alpha.jar").write_bytes(b"A")
+            before = mods_dir_signature(mods_dir)
+            (mods_dir / "alpha.jar").write_bytes(b"AB")
+            after = mods_dir_signature(mods_dir)
+            self.assertNotEqual(before, after)
+
+    def test_list_mods_returns_fresh_after_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mods_dir = Path(tmp)
+            (mods_dir / "alpha.jar").write_bytes(b"A")
+            self.assertEqual([m.filename for m in list_mods(mods_dir)], ["alpha.jar"])
+            (mods_dir / "beta.jar").write_bytes(b"B")
+            self.assertEqual(
+                [m.filename for m in list_mods(mods_dir)],
+                ["alpha.jar", "beta.jar"],
+            )
+
+    def test_scan_worker_reports_mods_and_stamp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mods_dir = Path(tmp)
+            (mods_dir / "alpha.jar").write_bytes(b"A")
+            result: list[tuple] = []
+            worker = ModListScanWorker(mods_dir)
+            worker.finished.connect(
+                lambda mods, stamp, path, error: result.append(
+                    (mods, stamp, path, error)
+                )
+            )
+            worker._run()
+            self.assertEqual(len(result), 1)
+            mods, stamp, path, error = result[0]
+            self.assertEqual([m.filename for m in mods], ["alpha.jar"])
+            self.assertEqual(stamp, mods_dir_signature(mods_dir))
+            self.assertEqual(Path(path), mods_dir)
+            self.assertEqual(error, "")
 
 
 class BatchDeleteWorkerTests(unittest.TestCase):

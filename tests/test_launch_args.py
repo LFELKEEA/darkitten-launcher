@@ -10,8 +10,26 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from darkitten.launch import _server_launch_args, _singleplayer_launch_args  # noqa: E402
+from darkitten.launch import (  # noqa: E402
+    _server_launch_args,
+    _singleplayer_launch_args,
+    memory_args,
+)
 from darkitten.versions import ResolvedVersion  # noqa: E402
+
+
+class MemoryArgsTests(unittest.TestCase):
+    """初始堆要小于最大堆，否则 JVM 启动时会先提交一大块内存。"""
+
+    def test_common_config_starts_small(self):
+        self.assertEqual(memory_args(4096), ["-Xmx4096M", "-Xms512M"])
+
+    def test_small_config_does_not_exceed_limit(self):
+        self.assertEqual(memory_args(256), ["-Xmx256M", "-Xms256M"])
+
+    def test_tiny_config_is_raised_to_minimum(self):
+        self.assertEqual(memory_args(128), ["-Xmx256M", "-Xms256M"])
+
 
 
 class ServerLaunchArgsTests(unittest.TestCase):

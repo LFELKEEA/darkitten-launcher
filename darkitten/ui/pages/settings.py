@@ -98,9 +98,10 @@ class SettingsPage(QWidget):
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
         self._save_timer.timeout.connect(self.main.config.save)
-        # 面板不透明度要重建整份 QSS，逐格拖会明显掉帧；拖动时只更新数字，
-        # 手停下来（或松开滑块）后再落盘并应用一次。下面的背景参数同理，
-        # 拖动期间只重绘主窗口，不写磁盘、不重载图片。
+        # 面板不透明度要重建整份 QSS，逐格拖会明显掉帧；拖动期间只更新数字，
+        # 松开滑块后才落盘并应用一次。背景参数同理，拖动期间只重绘主窗口，
+        # 不写磁盘、不重载图片。定时器只服务键盘和点击滑槽这类非拖动操作，
+        # 拖动中一律不启动，避免手停一下就被当成“松手”触发全局重建。
         self._surface_timer = QTimer(self)
         self._surface_timer.setSingleShot(True)
         self._surface_timer.timeout.connect(self._commit_surface_opacity)
@@ -1974,13 +1975,20 @@ class SettingsPage(QWidget):
         setattr(self.main.config, field, value)
         # 拖动中只让主窗口按新参数重绘（paintEvent 直接读配置），
         # 不重新读图片、不写 config.json，避免每一格都卡一下。
+        # 缩放预览用快速插值，松手后再做一次高质量重绘。
+        preview = bool(slider.isSliderDown())
+        self.main._bg_preview_fast = preview
         self.main.update()
-        if hasattr(self, "_bg_save_timer"):
-            self._bg_save_timer.start(400)
+        # 与面板不透明度相同：拖动期间不启动保存定时器，松手才落盘。
+        if not preview and hasattr(self, "_bg_save_timer"):
+            self._bg_save_timer.start(300)
 
     def _commit_bg_tuning(self) -> None:
         if hasattr(self, "_bg_save_timer"):
             self._bg_save_timer.stop()
+        # 松手后按最高质量重绘一次，把拖动期间的快速插值替换掉。
+        self.main._bg_preview_fast = False
+        self.main.update()
         self.main.config.save()
 
     def _save_bg_zoom(self, value: int) -> None:
@@ -2143,12 +2151,24 @@ class SettingsPage(QWidget):
             return
         # 先记到配置里，真正重建 QSS 要等手停下来；拖动过程中只刷新数字。
         self.main.config.surface_opacity = value
+        # 拖动中绝不能启动定时器：手速一慢就会触发全局 setStyleSheet，
+        # 整个窗口重新算样式，表现为拖动一顿一顿的。只有点击滑槽或
+        # 键盘改值（isSliderDown() 为 False）才走延迟提交。
+        slider = getattr(self, "surface_slider", None)
+        if slider is not None and slider.isSliderDown():
+            return
         if hasattr(self, "_surface_timer"):
-            self._surface_timer.start(320)
+            self._surface_timer.start(200)
 
     def _commit_surface_opacity(self) -> None:
         if hasattr(self, "_surface_timer"):
             self._surface_timer.stop()
+        value = int(getattr(self.main.config, "surface_opacity", 100) or 100)
+        applied = getattr(self.main, "_applied_theme_key", None)
+        # 拖了一圈又回到原值，或者界面已经应用了这个不透明度，就只补保存。
+        if applied is not None and len(applied) > 3 and applied[3] == value:
+            self.main.config.save()
+            return
         self.main.config.save()
         self.main.apply_theme(self.main.config.theme, self.main.config.theme_palette)
 
@@ -2225,8 +2245,11 @@ class SettingsPage(QWidget):
         # 背景图已经加载在 MainWindow 里，改可见度只需重绘，不用重新读文件。
         if getattr(self.main, "_bg_image", None) is not None:
             self.main.update()
+        slider = getattr(self, "wallpaper_opacity", None)
+        if slider is not None and slider.isSliderDown():
+            return
         if hasattr(self, "_wallpaper_save_timer"):
-            self._wallpaper_save_timer.start(400)
+            self._wallpaper_save_timer.start(300)
 
     def _commit_wallpaper_opacity(self) -> None:
         if hasattr(self, "_wallpaper_save_timer"):

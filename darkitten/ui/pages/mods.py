@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import time
 from functools import lru_cache
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QImage, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -28,6 +29,7 @@ from ...mods import (
     forget_mod_meta,
     list_mods,
     mod_base_name,
+    mods_dir_signature,
     toggle_mod,
 )
 from ...mod_repair import (
@@ -40,6 +42,7 @@ from ...workers import (
     BatchDeleteWorker,
     DeleteWorker,
     ModConflictCheckWorker,
+    ModListScanWorker,
     ModUpdateApplyWorker,
     ModUpdateCheckWorker,
 )
@@ -416,6 +419,12 @@ class ModsPage(QWidget):
         super().__init__(parent)
         self.main = main
         self._mods: list[ModInfo] = []
+        self._mods_worker: ModListScanWorker | None = None
+        self._mods_pending: tuple[Path, tuple, bool] | None = None
+        self._mods_scan_key: tuple[str, tuple] | None = None
+        self._mods_loaded = False
+        self._loaded_stamp = None
+        self._health_pending = False
         self._delete_worker: DeleteWorker | None = None
         self._update_worker: ModUpdateCheckWorker | None = None
         self._updates: dict[str, ModUpdate] = {}
@@ -431,6 +440,15 @@ class ModsPage(QWidget):
         self._selected: set[str] = set()
         self._select_mode = False
         self._batch_worker: BatchDeleteWorker | None = None
+        # 搜索框每敲一个字都重建上百行会很卡，输入停顿后再刷新。
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.timeout.connect(self.refresh_mods)
+        # 记住上次构建列表时的内容签名，切页/改主题时没变就直接复用控件。
+        self._mods_signature = None
+        self._mods_dir_stamp = None
+        self._health_signature = None
+        self._build_token = 0
         # 跨版本迁移用的启动器内剪贴板，只保存文件路径；粘贴时再复制。
         self._clipboard: list[Path] = []
         self._preset_syncing = False
@@ -438,7 +456,8 @@ class ModsPage(QWidget):
         self._build()
         self.main.versions_changed.connect(self._update_version_label)
         self.main.selection_changed.connect(self._on_selection_changed)
-        self.refresh_mods()
+        # 构造时不扫描 mods 目录：启动器启动阶段不必为隐藏页面读上百个 jar，
+        # 首次切到模组页时 on_show 会刷新。
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -522,7 +541,7 @@ class ModsPage(QWidget):
             icons.icon("search", colors()["muted"], 15), QLineEdit.LeadingPosition
         )
         self.search.setFixedWidth(240)
-        self.search.textChanged.connect(lambda _: self.refresh_mods())
+        self.search.textChanged.connect(lambda _: self._search_timer.start(180))
         top_row.addWidget(self.search)
 
         self._filters = SegmentedControl()
@@ -842,9 +861,69 @@ class ModsPage(QWidget):
         self._filter = value
         self.refresh_mods()
 
-    def refresh_mods(self) -> None:
+    def refresh_mods(self, force: bool = False) -> None:
         self._refresh_repair_banner()
-        self._mods = list_mods(self._mods_dir())
+        mods_dir = self._mods_dir()
+        stamp = mods_dir_signature(mods_dir)
+        self._mods_dir_stamp = stamp
+        if self._mods_loaded and stamp == self._loaded_stamp:
+            # 目录没变：直接用内存里的列表重建（主题/筛选变化时才真正重画）。
+            self._render_mods(force=force)
+            return
+        self._scan_mods(mods_dir, stamp, force)
+
+    def _scan_mods(self, mods_dir: Path, stamp: tuple, force: bool = False) -> None:
+        """把读 jar 的活丢到后台线程，页面先响应用户操作。"""
+        key = (str(mods_dir), stamp)
+        if self._mods_worker is not None:
+            # 同一个目录、同一份签名已经在扫了：切页回来不需要再扫一遍。
+            if self._mods_scan_key == key:
+                return
+            # 已经有扫描在跑且目录变了：记下来，等它结束后再扫最新目录。
+            self._mods_pending = (mods_dir, stamp, force)
+            return
+        if not self._mods_loaded:
+            # 首次进入不要显示“文件夹是空的”，那会让用户以为 Mod 没了。
+            self.empty.setVisible(True)
+            self.scroll.setVisible(False)
+            self.empty_title.setText("正在读取 Mod…")
+        worker = ModListScanWorker(mods_dir, self)
+        self._mods_worker = worker
+        self._mods_scan_key = key
+        self._mods_pending = None
+        worker.finished.connect(self._on_mods_scanned)
+        worker.start()
+
+    def _on_mods_scanned(
+        self, mods, stamp, mods_dir, error: str
+    ) -> None:
+        self._mods_worker = None
+        self._mods_scan_key = None
+        pending = self._mods_pending
+        self._mods_pending = None
+        current = self._mods_dir()
+        if str(error):
+            # 不标记为已加载：下次刷新会重新尝试扫描，而不是一直停在失败态。
+            self._mods = []
+            self._mods_loaded = False
+            self._loaded_stamp = None
+            self.empty.setVisible(True)
+            self.scroll.setVisible(False)
+            self.empty_title.setText("读取 Mod 列表失败")
+            self.main.toast(f"读取 Mod 列表失败：{error}", "error")
+        elif Path(mods_dir) == current:
+            self._mods = list(mods or [])
+            self._mods_loaded = True
+            self._loaded_stamp = stamp
+            self._update_version_label()
+            self._render_mods()
+            if self._health_pending:
+                self._health_pending = False
+                self._check_health(auto=True)
+        if pending is not None:
+            self._scan_mods(*pending)
+
+    def _render_mods(self, force: bool = False) -> None:
         query = self.search.text().strip().lower()
         visible = []
         for mod in self._mods:
@@ -862,6 +941,36 @@ class ModsPage(QWidget):
             visible.append(mod)
 
         self.count_label.setText(f"{len(visible)} / {len(self._mods)}")
+        # 行控件很贵（每行十来个 QWidget），切页、改主题、选中状态变化时
+        # 只要内容没变就复用现有行，不再整列表推倒重建。
+        signature = (
+            int(getattr(self.main, "_theme_revision", 0)),
+            self._filter,
+            query,
+            self._mods_dir_stamp,
+            tuple(
+                (
+                    m.filename,
+                    m.enabled,
+                    m.name,
+                    m.version,
+                    m.description_zh or m.description,
+                )
+                for m in visible
+            ),
+            tuple(
+                sorted(
+                    (name, getattr(update, "version_label", ""))
+                    for name, update in self._updates.items()
+                )
+            ),
+        )
+        if not force and signature == self._mods_signature:
+            self._sync_batch_bar()
+            return
+        self._mods_signature = signature
+        self._build_token = getattr(self, "_build_token", 0) + 1
+        token = self._build_token
         self._reflow_toolbar()
         self._rows = []
         while self.list_layout.count() > 1:
@@ -886,24 +995,45 @@ class ModsPage(QWidget):
             self._sync_batch_bar()
             return
 
-        for mod in visible:
-            update = self._updates.get(mod.filename)
-            row = ModRow(mod, update=update)
-            row.toggled.connect(self._toggle_mod)
-            row.delete_requested.connect(self._delete_mod)
-            row.update_requested.connect(self._update_one)
-            row.details_requested.connect(self.main.open_mod_info)
-            row.selection_changed.connect(self._on_row_selected)
-            row.set_selectable(self._select_mode)
-            if mod.filename in self._selected:
-                row.set_selected(True)
-            self._rows.append(row)
-            self.list_layout.insertWidget(self.list_layout.count() - 1, row)
         self.update_all_btn.setVisible(bool(self._updates))
         if self._updates:
             self.update_all_btn.setText(f"全部更新 ({len(self._updates)})")
-        self._reflow_toolbar()
-        self._sync_batch_bar()
+
+        # 上百个 Mod 时一次性创建所有行要几百毫秒。先建一批让页面立刻
+        # 有内容，剩下的在事件循环空闲时分批补上，打开页面不再整窗卡住。
+        # 每批按耗时切分（约 12ms），机器快就多建几行、慢就少建几行，
+        # 避免固定行数在低配机器上又变成一次明显停顿。
+        batch_budget = 0.012
+
+        def build_batch(start: int) -> None:
+            if token != self._build_token:
+                return
+            begin = time.perf_counter()
+            index = start
+            while index < len(visible):
+                mod = visible[index]
+                update = self._updates.get(mod.filename)
+                row = ModRow(mod, update=update)
+                row.toggled.connect(self._toggle_mod)
+                row.delete_requested.connect(self._delete_mod)
+                row.update_requested.connect(self._update_one)
+                row.details_requested.connect(self.main.open_mod_info)
+                row.selection_changed.connect(self._on_row_selected)
+                row.set_selectable(self._select_mode)
+                if mod.filename in self._selected:
+                    row.set_selected(True)
+                self._rows.append(row)
+                self.list_layout.insertWidget(self.list_layout.count() - 1, row)
+                index += 1
+                if time.perf_counter() - begin >= batch_budget:
+                    break
+            if index < len(visible):
+                QTimer.singleShot(0, lambda: build_batch(index))
+            else:
+                self._reflow_toolbar()
+                self._sync_batch_bar()
+
+        build_batch(0)
 
     # ------------------------------------------------------------------
     # 批量选择
@@ -1501,7 +1631,19 @@ class ModsPage(QWidget):
             if not auto:
                 self._health_auto = False
             return
+        if auto and self._mods_worker is not None:
+            # 模组列表还在后台扫描：等它结束再查环境，避免同时读两遍 jar。
+            self._health_pending = True
+            return
+        # 自动检查只在这个目录上次检查后又变过时才重跑；切回页面、改主题
+        # 都会触发 on_show，但没必要每次都把上百个 jar 重新读一遍。
+        stamp = getattr(self, "_mods_dir_stamp", None)
+        if auto and stamp is not None and stamp == getattr(
+            self, "_health_signature", None
+        ):
+            return
         self._health_auto = bool(auto)
+        self._health_check_stamp = stamp
         self.health_badge.setText("检查中…")
         self.health_badge.setProperty("badge", "blue")
         repolish(self.health_badge)
@@ -1529,6 +1671,7 @@ class ModsPage(QWidget):
         logs_checked=None,
     ) -> None:
         self._health_worker = None
+        self._health_signature = getattr(self, "_health_check_stamp", None)
         self._health_descriptors = list(descriptors or [])
         self._health_missing = [
             str(item) for item in (missing or []) if str(item).strip()

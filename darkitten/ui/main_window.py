@@ -660,8 +660,11 @@ class MainWindow(QWidget):
             )
         self._applied_theme_key = key
         if style_only:
+            # 只改面板不透明度时 QSS 已经重新应用，行控件不用重建。
             self.update()
             return
+        # 主题版本号给模组列表之类的重型页面用：没变就不用重建行控件。
+        self._theme_revision = int(getattr(self, "_theme_revision", 0)) + 1
         refresh_themed_icons()
         self._update_nav(self.current_page)
         self._update_window_icons()
@@ -671,7 +674,9 @@ class MainWindow(QWidget):
             self.download_page.refresh_theme()
         if hasattr(self, "loader_page"):
             self.loader_page.refresh_theme()
-        if hasattr(self, "mods_page"):
+        # 模组页有上百行控件，启动阶段和后台换主题时不必为隐藏页面重建；
+        # 等真正切过去时 on_show 会按新的主题版本号刷新。
+        if hasattr(self, "mods_page") and self.current_page == "mods":
             self.mods_page.refresh_mods()
         if hasattr(self, "skin_page"):
             self.skin_page.refresh_theme()
@@ -769,6 +774,7 @@ class MainWindow(QWidget):
             zoom=int(getattr(config, "background_zoom", 100) or 100),
             offset_x=int(getattr(config, "background_x", 50)),
             offset_y=int(getattr(config, "background_y", 50)),
+            fast=bool(getattr(self, "_bg_preview_fast", False)),
         )
 
     def apply_background(self) -> None:

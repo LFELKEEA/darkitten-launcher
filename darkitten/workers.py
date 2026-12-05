@@ -1942,6 +1942,30 @@ class ModVersionsWorker(QObject):
             self.ready.emit(data, "")
 
 
+class ModListScanWorker(QObject):
+    """在后台扫描 mods 目录，避免打开模组页时同步读上百个 jar。"""
+
+    finished = Signal(object, object, object, str)  # mods, stamp, mods_dir, error
+
+    def __init__(self, mods_dir: Path, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.mods_dir = Path(mods_dir)
+
+    def start(self) -> None:
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self) -> None:
+        from .mods import list_mods, mods_dir_signature
+
+        try:
+            stamp = mods_dir_signature(self.mods_dir)
+            mods = list_mods(self.mods_dir)
+        except Exception as exc:
+            self.finished.emit([], (), self.mods_dir, str(exc))
+        else:
+            self.finished.emit(mods, stamp, self.mods_dir, "")
+
+
 class ModConflictCheckWorker(QObject):
     """扫描 Mod 元数据并解析最近的游戏日志，找出真正导致崩溃的原因。"""
 

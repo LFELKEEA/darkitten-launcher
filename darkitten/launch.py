@@ -232,6 +232,12 @@ def _check_files(game_dir: Path, resolved: ResolvedVersion) -> list[str]:
     return missing
 
 
+def memory_args(memory_mb: int) -> list[str]:
+    """JVM 堆参数：初始堆从 512M 起步，而不是直接按最大堆预留/提交。"""
+    limit = max(256, int(memory_mb))
+    return [f"-Xmx{limit}M", f"-Xms{min(512, limit)}M"]
+
+
 def prepare_launch(
     game_dir: Path,
     version_id: str,
@@ -355,11 +361,7 @@ def prepare_launch(
     command: list[str] = [java.path]
     memory_mb = cfg.memory_for(instance_id or version_id)
     jvm_args = cfg.jvm_args_for(instance_id or version_id)
-    command.append(f"-Xmx{memory_mb}M")
-    # 初始堆和最大堆取同一个值：堆在游戏中途扩大要暂停所有线程去 commit，
-    # 表现为玩着玩着突然卡一下。关闭了 AlwaysPreTouch，页面按需调入，
-    # 所以这里不会额外吃物理内存。
-    command.append(f"-Xms{memory_mb}M")
+    command.extend(memory_args(memory_mb))
 
     default_jvm = _extract_args(resolved.default_user_jvm, placeholder)
     default_jvm = _ignore_client_jar(default_jvm, client_jar.name)

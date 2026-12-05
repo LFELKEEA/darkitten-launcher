@@ -20,11 +20,15 @@ MODES = {
 
 _CACHE: dict[tuple[str, float], QImage] = {}
 _CACHE_MAX = 3
-# 缩放结果缓存：拖滑块时每次 valueChanged 都会重绘，而 SmoothTransformation
-# 缩一张 4K 原图要几十毫秒，逐格拖动就会一顿一顿的。这里把"原图 + 目标尺寸
-# + 缩放系数"缓存起来，同一组参数只算一次。
-_SCALED: dict[tuple, QImage] = {}
-_SCALED_MAX = 6
+# 基础缩放缓存：只和窗口尺寸、显示方式有关，与 zoom 无关。
+# 拖缩放滑块时如果每格都从 4K 原图重新 Smooth 缩放，一张图就要几十毫秒，
+# 表现就是滑块一卡一卡；先把“窗口尺寸的底图”缓存住，zoom 只在这张小图上
+# 再缩一次，成本从几十毫秒降到几毫秒。
+_BASE: dict[tuple, tuple[QImage, QImage]] = {}
+_BASE_MAX = 4
+# 缩放结果缓存：同一组参数只算一次。
+_SCALED: dict[tuple, tuple[QImage, QImage]] = {}
+_SCALED_MAX = 8
 
 
 def is_supported(path: str | Path) -> bool:
@@ -56,14 +60,14 @@ def load_image(path: str | Path) -> QImage | None:
 
 def clear_cache() -> None:
     _CACHE.clear()
+    _BASE.clear()
     _SCALED.clear()
 
 
-def _scaled(image: QImage, size, mode: str, zoom: int) -> QImage:
-    """按目标尺寸和缩放系数算一次缩放结果，命中缓存直接返回。"""
-    zoom = max(50, min(200, int(zoom)))
-    key = (id(image), int(size.width()), int(size.height()), mode, zoom)
-    cached = _SCALED.get(key)
+def _base_scaled(image: QImage, size, mode: str) -> QImage:
+    """把原图缩到窗口尺寸，结果与 zoom 无关，可以反复复用。"""
+    key = (id(image), int(size.width()), int(size.height()), mode)
+    cached = _BASE.get(key)
     # 值里带着原图引用，保证 id(image) 在条目存活期间不会被回收复用。
     if cached is not None and cached[0] is image:
         return cached[1]
@@ -72,13 +76,28 @@ def _scaled(image: QImage, size, mode: str, zoom: int) -> QImage:
         Qt.KeepAspectRatioByExpanding if mode == "cover" else Qt.KeepAspectRatio,
         Qt.SmoothTransformation,
     )
+    if len(_BASE) >= _BASE_MAX:
+        _BASE.pop(next(iter(_BASE)))
+    _BASE[key] = (image, base)
+    return base
+
+
+def _scaled(image: QImage, size, mode: str, zoom: int, fast: bool = False) -> QImage:
+    """按目标尺寸和缩放系数算一次缩放结果，命中缓存直接返回。"""
+    zoom = max(50, min(200, int(zoom)))
+    key = (id(image), int(size.width()), int(size.height()), mode, zoom, bool(fast))
+    cached = _SCALED.get(key)
+    # 值里带着原图引用，保证 id(image) 在条目存活期间不会被回收复用。
+    if cached is not None and cached[0] is image:
+        return cached[1]
+    base = _base_scaled(image, size, mode)
     scale = zoom / 100.0
     if abs(scale - 1.0) > 0.001:
         base = base.scaled(
             max(1, int(base.width() * scale)),
             max(1, int(base.height() * scale)),
             Qt.IgnoreAspectRatio,
-            Qt.SmoothTransformation,
+            Qt.FastTransformation if fast else Qt.SmoothTransformation,
         )
     if len(_SCALED) >= _SCALED_MAX:
         _SCALED.pop(next(iter(_SCALED)))
@@ -96,6 +115,7 @@ def paint_background(
     zoom: int = 100,
     offset_x: int = 50,
     offset_y: int = 50,
+    fast: bool = False,
 ) -> None:
     """把背景图画到控件上，再盖一层底色压住对比度。"""
     if image is None or image.isNull():
@@ -107,7 +127,7 @@ def paint_background(
 
     painter = QPainter(widget)
     painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
-    base = _scaled(image, rect.size(), mode, zoom)
+    base = _scaled(image, rect.size(), mode, zoom, fast=fast)
     # 偏移按“可移动余量”的百分比算：50 是正中，0 贴左/上，100 贴右/下。
     slack_x = rect.width() - base.width()
     slack_y = rect.height() - base.height()

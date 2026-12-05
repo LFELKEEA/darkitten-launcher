@@ -63,10 +63,24 @@ def _sha256_file(path: Path) -> str:
         return ""
 
 
+# 每个启动器进程只校验一次 authlib-injector：文件大小和修改时间都没变就
+# 不再重复读 350KB 算 SHA-256，启动游戏时能少一次磁盘读取。
+_AUTHLIB_VERIFIED: tuple[str, int, int] | None = None
+
+
 def ensure_authlib_jar(
     status_cb: Callable[[str], None] | None = None,
 ) -> Path:
+    global _AUTHLIB_VERIFIED
+    try:
+        stat = AUTHLIB_JAR.stat()
+        stamp = (str(AUTHLIB_JAR), stat.st_size, stat.st_mtime_ns)
+    except OSError:
+        stamp = None
+    if stamp is not None and _AUTHLIB_VERIFIED == stamp:
+        return AUTHLIB_JAR
     if AUTHLIB_JAR.is_file() and _sha256_file(AUTHLIB_JAR) == AUTHLIB_SHA256:
+        _AUTHLIB_VERIFIED = stamp
         return AUTHLIB_JAR
     AUTHLIB_DIR.mkdir(parents=True, exist_ok=True)
     errors: list[str] = []
