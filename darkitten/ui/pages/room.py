@@ -1689,6 +1689,14 @@ class RoomPage(QWidget):
             self.main, self._invite_manifest, version_id
         ).exec()
 
+    def open_p2p_room(self, room_code: str, version_id: str = "") -> None:
+        """好友簿里的 P2P 房间号：切到 P2P 面板后直接加入。"""
+        if hasattr(self, "mode_tabs"):
+            self.mode_tabs.set_value("p2p")
+        self._switch_mode("p2p")
+        if hasattr(self, "easytier_panel"):
+            self.easytier_panel.join_friend_room(room_code, version_id)
+
     def join_friend_room(self, room_code: str, version_id: str = "") -> None:
         """从好友簿进入房间：填好房间号和版本，直接走客人启动流程。"""
         if self.main.game_running and (

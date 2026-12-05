@@ -2657,6 +2657,12 @@ class MainWindow(QWidget):
             self.toast("有任务正在进行，请稍候", "info")
             return
         self.switch_page("room")
+        if str(room_code).strip().upper().startswith("U/"):
+            QTimer.singleShot(
+                0,
+                lambda: self.room_page.open_p2p_room(room_code, room_version),
+            )
+            return
         QTimer.singleShot(
             0, lambda: self.room_page.join_friend_room(room_code, room_version)
         )

@@ -27,8 +27,10 @@ from ..easytier import (
     RoomCode,
     parse_room_code,
 )
+from ..room_sync import RoomManifest, RoomSyncError, decode_manifest
 from ..sakura import detect_game_lan_ports, preferred_lan_port
-from ..workers import EasyTierHostWorker, EasyTierJoinWorker
+from ..social import INVITE_PREFIX, SocialError, parse_invite
+from ..workers import EasyTierHostWorker, EasyTierJoinWorker, RoomInviteWorker
 from ..worlds import scan_worlds
 from . import icons
 from .widgets import Card, badge, colors, hline, icon_button, repolish, Switch
@@ -54,6 +56,10 @@ class EasyTierPanel(QWidget):
         self._join_log_worker: EasyTierJoinWorker | None = None
         self._host_session = None
         self._guest_session = None
+        self._invite_worker: RoomInviteWorker | None = None
+        self._invite_manifest: RoomManifest | None = None
+        self._invite_room_code = ""
+        self._host_version_id = ""
         self._busy = False
         self._host_status_kind = "muted"
         self._guest_status_kind = "muted"
@@ -292,7 +298,7 @@ class EasyTierPanel(QWidget):
         layout.setContentsMargins(14, 11, 14, 11)
         layout.setSpacing(4)
 
-        caption = QLabel("房间号（发给朋友即可）")
+        caption = QLabel("房间号 / 好友邀请卡（发给朋友即可）")
         caption.setObjectName("Tiny")
         layout.addWidget(caption)
 
@@ -310,6 +316,19 @@ class EasyTierPanel(QWidget):
         self.copy_code_btn.setIcon(icons.icon("copy", "#FFFFFF", 14))
         self.copy_code_btn.clicked.connect(self._copy_room_code)
         code_row.addWidget(self.copy_code_btn)
+
+        self.copy_invite_btn = QPushButton("好友邀请卡")
+        self.copy_invite_btn.setObjectName("Soft")
+        self.copy_invite_btn.setCursor(Qt.PointingHandCursor)
+        self.copy_invite_btn.setIcon(
+            icons.icon("users", colors()["accent"], 14)
+        )
+        self.copy_invite_btn.setToolTip(
+            "复制带房间号、游戏版本和 Mod 清单的邀请卡，"
+            "好友粘贴后可以直接加入并同步 Mod"
+        )
+        self.copy_invite_btn.clicked.connect(self._copy_invite_card)
+        code_row.addWidget(self.copy_invite_btn)
         layout.addLayout(code_row)
 
         self.code_detail = QLabel("")
@@ -339,29 +358,37 @@ class EasyTierPanel(QWidget):
         header.addWidget(self.guest_badge)
         layout.addLayout(header)
 
-        sub = QLabel("粘贴房主发来的房间号，选择相同版本后自动组网并启动游戏。")
+        sub = QLabel(
+            "粘贴房主发来的房间号或好友邀请卡，选择相同版本后自动组网并启动游戏。"
+        )
         sub.setObjectName("Tiny")
         sub.setWordWrap(True)
         layout.addWidget(sub)
 
-        code_caption = QLabel("房间号")
+        code_caption = QLabel("房间号 / 好友邀请卡")
         code_caption.setStyleSheet("font-weight: 600;")
         layout.addWidget(code_caption)
 
         code_row = QHBoxLayout()
         code_row.setSpacing(6)
         self.code_edit = QLineEdit()
-        self.code_edit.setPlaceholderText("U/XXXX-XXXX-XXXX-XXXX")
+        self.code_edit.setPlaceholderText(
+            "U/XXXX-XXXX-XXXX-XXXX 或 DKLF1: 邀请卡"
+        )
+        # 邀请卡可能携带上百 KB 的 Mod 清单，先完整接收再解析。
+        self.code_edit.setMaxLength(200_000)
         self.code_edit.setClearButtonEnabled(True)
         self.code_edit.textChanged.connect(self._update_code_hint)
         self.code_edit.returnPressed.connect(self.join_room)
         code_row.addWidget(self.code_edit, 1)
-        paste_btn = icon_button("copy", "从剪贴板粘贴房间号")
+        paste_btn = icon_button("copy", "从剪贴板粘贴房间号或邀请卡")
         paste_btn.clicked.connect(self._paste_code)
         code_row.addWidget(paste_btn)
         layout.addLayout(code_row)
 
-        self.code_hint = QLabel("也可以直接粘贴一整段聊天消息，会自动找出房间号。")
+        self.code_hint = QLabel(
+            "可以直接粘贴好友邀请卡，会自动读取房间号、版本和 Mod 清单。"
+        )
         self.code_hint.setObjectName("Tiny")
         self.code_hint.setWordWrap(True)
         layout.addWidget(self.code_hint)
@@ -378,6 +405,17 @@ class EasyTierPanel(QWidget):
         version_hint.setObjectName("Tiny")
         version_hint.setWordWrap(True)
         layout.addWidget(version_hint)
+
+        self.sync_mods_btn = QPushButton("同步房主 Mod")
+        self.sync_mods_btn.setObjectName("Soft")
+        self.sync_mods_btn.setCursor(Qt.PointingHandCursor)
+        self.sync_mods_btn.setIcon(icons.icon("users", colors()["accent"], 15))
+        self.sync_mods_btn.setToolTip(
+            "粘贴房主邀请卡后，按卡里的 Mod 清单补齐当前版本缺少的文件"
+        )
+        self.sync_mods_btn.setEnabled(False)
+        self.sync_mods_btn.clicked.connect(self._open_mod_sync)
+        layout.addWidget(self.sync_mods_btn)
 
         self.join_btn = QPushButton("组网并启动游戏")
         self.join_btn.setObjectName("Primary")
@@ -434,7 +472,7 @@ class EasyTierPanel(QWidget):
         step_data = [
             ("1", "选择存档启动", "选择版本和存档，一键启动并直接进入世界。"),
             ("2", "对局域网开放", "游戏里按 Esc → 对局域网开放，启动器自动检测端口。"),
-            ("3", "自动创建房间", "检测到端口后自动建房，把房间号发给朋友即可。"),
+            ("3", "发送好友邀请卡", "检测到端口后自动建房，把邀请卡发给朋友即可直接加入。"),
         ]
         for number, step_title, step_desc in step_data:
             box = QFrame()
@@ -466,6 +504,7 @@ class EasyTierPanel(QWidget):
         layout.addLayout(steps)
 
         note = QLabel(
+            "好友邀请卡会带上房间号、游戏版本和 Mod 清单，朋友粘贴后可直接加入。"
             "P2P 模式不需要樱花账户，但需要能连上至少一个公共节点。"
             "如果双方都在严格 NAT 后面，可能要等待几秒钟打洞，"
             "或允许通过公共节点中继。公共节点由社区维护，"
@@ -506,6 +545,12 @@ class EasyTierPanel(QWidget):
         self.create_btn.setIcon(icons.icon("bolt", "#FFFFFF", 16))
         self.join_btn.setIcon(icons.icon("play", "#FFFFFF", 16))
         self.copy_code_btn.setIcon(icons.icon("copy", "#FFFFFF", 14))
+        self.copy_invite_btn.setIcon(
+            icons.icon("users", colors()["accent"], 14)
+        )
+        self.sync_mods_btn.setIcon(
+            icons.icon("users", colors()["accent"], 15)
+        )
         self.copy_address_btn.setIcon(
             icons.icon("copy", colors()["text2"], 13)
         )
@@ -814,6 +859,11 @@ class EasyTierPanel(QWidget):
                 )
                 if session is not None:
                     self._host_session_key = session.key
+        self._host_version_id = str(
+            self.host_version_combo.currentData()
+            or self.main.selected_version
+            or ""
+        )
         port = int(self.port_spin.value())
         config = self.main.config
         config.easytier_last_port = port
@@ -913,9 +963,15 @@ class EasyTierPanel(QWidget):
         self._set_badge(self.host_badge, "房间开启", "green")
         self._set_status(
             self.host_status,
-            "P2P 房间已开启。把房间号发给朋友，保持游戏和启动器运行。",
+            "P2P 房间已开启。把好友邀请卡发给朋友，保持游戏和启动器运行。",
             "success",
         )
+        try:
+            self.main.social_store.set_room(
+                session.code.code, self._host_version_id
+            )
+        except Exception:
+            pass
         self.room_code_label.setText(session.code.code)
         self.code_detail.setText(
             f"房间服务端口 {session.service_port} · "
@@ -970,6 +1026,7 @@ class EasyTierPanel(QWidget):
         if session.lost:
             self._host_timer.stop()
             message = session.error or "EasyTier 网络已断开。"
+            self._clear_social_room(session.code.code)
             self._host_session = None
             self._dispose_session(session)
             self._busy = False
@@ -999,12 +1056,30 @@ class EasyTierPanel(QWidget):
             f"公共节点 {max(0, session.connected_nodes)} 个"
         )
 
+    def _clear_social_room(self, code: str) -> None:
+        if not code:
+            return
+        try:
+            if self.main.social_store.profile.room_code == code:
+                self.main.social_store.set_room("", "")
+        except Exception:
+            pass
+
     def close_room(self, checked: bool = False, message: str = "") -> None:
         worker = self._host_worker
         if worker is not None:
             worker.cancel()
             self._host_worker = None
+        invite_worker = self._invite_worker
+        if invite_worker is not None:
+            invite_worker.cancel()
+            self._invite_worker = None
+        if hasattr(self, "copy_invite_btn"):
+            self.copy_invite_btn.setEnabled(True)
+            self.copy_invite_btn.setText("好友邀请卡")
         session = self._host_session
+        if session is not None:
+            self._clear_social_room(session.code.code)
         self._host_session = None
         self._host_log_worker = None
         self._dispose_session(session)
@@ -1037,14 +1112,28 @@ class EasyTierPanel(QWidget):
     def _update_code_hint(self) -> None:
         text = self.code_edit.text().strip()
         if not text:
+            self._clear_invite_manifest()
             self.code_hint.setText(
-                "也可以直接粘贴一整段聊天消息，会自动找出房间号。"
+                "可以直接粘贴好友邀请卡，会自动读取房间号、版本和 Mod 清单。"
             )
+            self._sync_controls()
             return
+        if text.startswith(INVITE_PREFIX):
+            self._apply_invite(text)
+            return
+        if (
+            self._invite_manifest is not None
+            and self._invite_room_code
+            and text != self._invite_room_code
+        ):
+            self._clear_invite_manifest()
         try:
             code = parse_room_code(text)
         except ValueError:
-            self.code_hint.setText("继续输入完整的 U/XXXX-XXXX-XXXX-XXXX 房间号…")
+            self.code_hint.setText(
+                "继续输入完整的 U/XXXX-XXXX-XXXX-XXXX 房间号，或粘贴好友邀请卡…"
+            )
+            self._sync_controls()
             return
         self.code_hint.setText(f"将加入房间 {code.code}")
         if text != code.code:
@@ -1052,6 +1141,106 @@ class EasyTierPanel(QWidget):
             self.code_edit.blockSignals(True)
             self.code_edit.setText(code.code)
             self.code_edit.blockSignals(False)
+        self._sync_controls()
+
+    def _apply_invite(self, text: str) -> None:
+        """解析好友邀请卡：填房间号、切到房主版本，并准备 Mod 清单。"""
+        try:
+            invite = parse_invite(text)
+        except SocialError as exc:
+            self._clear_invite_manifest()
+            self.code_hint.setText(str(exc))
+            self._set_status(self.guest_status, str(exc), "error")
+            self._sync_controls()
+            return
+        manifest = None
+        manifest_error = ""
+        if invite.mod_manifest:
+            try:
+                manifest = decode_manifest(invite.mod_manifest)
+            except RoomSyncError as exc:
+                manifest_error = str(exc)
+        self._invite_manifest = manifest
+        self._invite_room_code = invite.room_code
+        version_missing = ""
+        if invite.room_version:
+            index = self.version_combo.findData(invite.room_version)
+            if index >= 0:
+                self.version_combo.setCurrentIndex(index)
+            else:
+                version_missing = invite.room_version
+        if not invite.room_code:
+            self._clear_invite_manifest()
+            self.code_hint.setText(
+                "邀请卡里没有房间号，房主可能还没创建房间。"
+            )
+            self._set_status(
+                self.guest_status,
+                "邀请卡里没有房间号，请让房主开好房间后重新发一张。",
+                "error",
+            )
+            if self.code_edit.text().strip() == text:
+                self.code_edit.blockSignals(True)
+                self.code_edit.clear()
+                self.code_edit.blockSignals(False)
+            self._sync_controls()
+            return
+        # 邀请卡已解析出房间号，输入框整理成标准房间号。
+        self.code_edit.blockSignals(True)
+        self.code_edit.setText(invite.room_code)
+        self.code_edit.blockSignals(False)
+        detail = f"邀请卡来自 {invite.name or '好友'} · 房间 {invite.room_code}"
+        if manifest is not None:
+            detail += f" · 房主清单 {manifest.mod_count} 个 Mod"
+        if manifest_error:
+            detail += f" · Mod 清单无法读取：{manifest_error}"
+        if version_missing:
+            detail += f" · 你还没有安装 {version_missing}，请先安装相同版本"
+        self.code_hint.setText(detail)
+        if version_missing:
+            self._set_status(
+                self.guest_status,
+                f"缺少版本 {version_missing}，请先安装和房主相同的版本。",
+                "error",
+            )
+        else:
+            self._set_status(
+                self.guest_status,
+                "邀请卡有效，可以直接组网启动；需要时可先同步房主 Mod。",
+                "success",
+            )
+        self._update_sync_button()
+        self._sync_controls()
+
+    def _clear_invite_manifest(self) -> None:
+        if self._invite_manifest is None and not self._invite_room_code:
+            return
+        self._invite_manifest = None
+        self._invite_room_code = ""
+        self._update_sync_button()
+
+    def _update_sync_button(self) -> None:
+        if not hasattr(self, "sync_mods_btn"):
+            return
+        count = self._invite_manifest.mod_count if self._invite_manifest else 0
+        self.sync_mods_btn.setText(
+            f"同步房主 Mod（{count}）" if count else "同步房主 Mod"
+        )
+        self.sync_mods_btn.setEnabled(
+            self._invite_manifest is not None
+            and self._guest_session is None
+            and self._join_worker is None
+            and not self._busy
+        )
+
+    def _open_mod_sync(self) -> None:
+        if self._invite_manifest is None:
+            self.toast("先粘贴房主的好友邀请卡，卡里才会带 Mod 清单", "info")
+            return
+        from .mod_sync_dialog import ModSyncDialog
+
+        version_id = str(self.version_combo.currentData() or "")
+        ModSyncDialog(self.main, self._invite_manifest, version_id).exec()
 
     def _paste_code(self) -> None:
         text = QApplication.clipboard().text().strip()
@@ -1059,7 +1248,35 @@ class EasyTierPanel(QWidget):
             self.toast("剪贴板为空", "info")
             return
         self.code_edit.setText(text)
-        self._update_code_hint()
+
+    def join_friend_room(self, room_code: str, version_id: str = "") -> None:
+        """从好友簿进入 P2P 房间：填好房间号和版本后直接加入。"""
+        text = str(room_code or "").strip()
+        if not text:
+            self.toast("好友还没有分享房间号", "info")
+            return
+        if self._guest_session is not None:
+            self.toast("已经连接到 P2P 房间", "info")
+            return
+        self.code_edit.setText(text)
+        if self._parse_code() is None:
+            self._set_status(
+                self.guest_status, "好友房间号无效，请让对方重新发一张邀请卡。", "error"
+            )
+            return
+        if version_id:
+            index = self.version_combo.findData(version_id)
+            if index < 0:
+                self._set_status(
+                    self.guest_status,
+                    f"好友房间使用 {version_id}，你还没有安装这个版本。"
+                    "请先安装相同版本再加入。",
+                    "error",
+                )
+                self.toast(f"缺少版本 {version_id}", "error")
+                return
+            self.version_combo.setCurrentIndex(index)
+        self.join_room()
 
     def join_room(self) -> None:
         if self._busy:
@@ -1249,6 +1466,75 @@ class EasyTierPanel(QWidget):
         QApplication.clipboard().setText(session.code.code)
         self.toast("房间号已复制", "success")
 
+    def _copy_invite_card(self) -> None:
+        if self._invite_worker is not None:
+            return
+        session = self._host_session
+        if session is None:
+            self.toast("房间还没有准备好，稍等一下喵", "info")
+            return
+        try:
+            profile = self.main.social_store.ensure_profile(
+                self.main.display_name()
+            )
+        except Exception as exc:
+            self.toast(f"生成邀请卡失败：{exc}", "error")
+            return
+        worker = RoomInviteWorker(
+            profile,
+            session.code.code,
+            self._host_version_id
+            or str(self.host_version_combo.currentData() or ""),
+            self.main.config,
+            self.main.versions,
+            self,
+        )
+        self._invite_worker = worker
+        self.copy_invite_btn.setEnabled(False)
+        self.copy_invite_btn.setText("整理 Mod 清单…")
+        worker.progress.connect(
+            lambda percent, message, w=worker: self._on_invite_progress(
+                w, percent, message
+            )
+        )
+        worker.finished.connect(
+            lambda success, message, text, w=worker: self._on_invite_ready(
+                w, success, message, text
+            )
+        )
+        worker.start()
+
+    def _on_invite_progress(
+        self, worker: RoomInviteWorker, percent: int, message: str
+    ) -> None:
+        if self._invite_worker is not worker:
+            return
+        self.copy_invite_btn.setText(
+            f"整理清单 {max(0, min(99, int(percent)))}%"
+        )
+
+    def _on_invite_ready(
+        self,
+        worker: RoomInviteWorker,
+        success: bool,
+        message: str,
+        text: str,
+    ) -> None:
+        if self._invite_worker is not worker:
+            return
+        self._invite_worker = None
+        if not hasattr(self, "copy_invite_btn"):
+            return
+        self.copy_invite_btn.setEnabled(True)
+        self.copy_invite_btn.setText("好友邀请卡")
+        if self._closing:
+            return
+        if not success:
+            self.toast(message or "生成邀请卡失败", "error")
+            return
+        QApplication.clipboard().setText(text)
+        self.toast(message or "好友邀请卡已复制", "success")
+
     def close_guest(self, checked: bool = False) -> None:
         worker = self._join_worker
         if worker is not None:
@@ -1306,6 +1592,12 @@ class EasyTierPanel(QWidget):
         )
         self.create_btn.setEnabled(not self._busy and not room_active)
         self.close_btn.setVisible(room_active)
+        if hasattr(self, "copy_invite_btn"):
+            self.copy_invite_btn.setEnabled(
+                self._host_session is not None
+                and self._invite_worker is None
+            )
+        self._update_sync_button()
         self.direct_switch.setEnabled(not room_active and not self._busy)
         self.hide_switch.setEnabled(not room_active and not self._busy)
         self.port_spin.setEnabled(not room_active and not self._busy)
@@ -1359,6 +1651,10 @@ class EasyTierPanel(QWidget):
         self._lan_timer.stop()
         self._auto_host_flow = False
         self._host_session_key = ""
+        invite_worker = self._invite_worker
+        if invite_worker is not None:
+            invite_worker.cancel()
+            self._invite_worker = None
         host_worker = self._host_worker
         if host_worker is not None:
             host_worker.cancel()

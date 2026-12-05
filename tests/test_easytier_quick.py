@@ -44,6 +44,47 @@ class FakeConfig:
         pass
 
 
+class FakeSocialStore:
+    def __init__(self) -> None:
+        self.profile = SimpleNamespace(
+            id="DKL-ABCD1234", name="Tester", room_code="", room_version=""
+        )
+
+    def ensure_profile(self, name: str):
+        self.profile.name = name
+        return self.profile
+
+
+class FakeInviteWorker(QObject):
+    progress = Signal(int, str)
+    finished = Signal(bool, str, str)
+    created: list["FakeInviteWorker"] = []
+
+    def __init__(
+        self,
+        profile,
+        room_code: str,
+        version_id: str,
+        config,
+        versions,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.profile = profile
+        self.room_code = room_code
+        self.version_id = version_id
+        self.config = config
+        self.versions = versions
+        self.cancelled = False
+        FakeInviteWorker.created.append(self)
+
+    def start(self) -> None:
+        pass
+
+    def cancel(self) -> None:
+        self.cancelled = True
+
+
 class FakeMain(QObject):
     versions_changed = Signal()
     selection_changed = Signal(str)
@@ -61,6 +102,8 @@ class FakeMain(QObject):
         self.launched: list[dict] = []
         self.toasts: list[str] = []
         self.selected: list[str] = []
+        self.versions: list = []
+        self.social_store = FakeSocialStore()
         self.home_page = SimpleNamespace(select_version=self.selected.append)
 
     def display_name(self) -> str:
@@ -188,6 +231,77 @@ class EasyTierQuickTests(unittest.TestCase):
         self.assertFalse(self.panel._auto_host_flow)
         self.assertFalse(self.panel._lan_timer.isActive())
         self.assertEqual(self.panel._host_session_key, "")
+
+    def test_invite_card_fills_room_code_version_and_manifest(self) -> None:
+        from darkitten.room_sync import RoomManifest, encode_manifest
+        from darkitten.social import SocialProfile, encode_invite
+
+        code = "U/AAAA-BBBB-CCCC-DDDD"
+        manifest = RoomManifest(name="Tester", version_id=VERSION)
+        invite = encode_invite(
+            SocialProfile(id="DKL-ABCD1234", name="Tester"),
+            code,
+            VERSION,
+            mod_manifest=encode_manifest(manifest),
+        )
+        self.panel.code_edit.setText(invite)
+        self.assertEqual(self.panel.code_edit.text(), code)
+        self.assertEqual(self.panel.version_combo.currentData(), VERSION)
+        self.assertIsNotNone(self.panel._invite_manifest)
+        self.assertEqual(self.panel._invite_room_code, code)
+        self.assertTrue(self.panel.sync_mods_btn.isEnabled())
+        self.assertIn("邀请卡来自 Tester", self.panel.code_hint.text())
+
+    def test_invite_card_without_room_reports_error(self) -> None:
+        from darkitten.social import SocialProfile, encode_invite
+
+        invite = encode_invite(
+            SocialProfile(id="DKL-ABCD1234", name="Tester"), "", VERSION
+        )
+        self.panel.code_edit.setText(invite)
+        self.assertIn("没有房间号", self.panel.code_hint.text())
+        self.assertFalse(self.panel.sync_mods_btn.isEnabled())
+
+    def test_broken_invite_reports_error(self) -> None:
+        self.panel.code_edit.setText("DKLF1:broken")
+        self.assertIn("损坏", self.panel.code_hint.text())
+        self.assertFalse(self.panel.sync_mods_btn.isEnabled())
+
+    def test_join_friend_room_fills_code_and_version(self) -> None:
+        called: list[bool] = []
+        self.panel.join_room = lambda: called.append(True)
+        self.panel.join_friend_room("U/AAAA-BBBB-CCCC-DDDD", VERSION)
+        self.assertEqual(self.panel.code_edit.text(), "U/AAAA-BBBB-CCCC-DDDD")
+        self.assertEqual(self.panel.version_combo.currentData(), VERSION)
+        self.assertEqual(called, [True])
+
+    def test_join_friend_room_rejects_missing_version(self) -> None:
+        called: list[bool] = []
+        self.panel.join_room = lambda: called.append(True)
+        self.panel.join_friend_room("U/AAAA-BBBB-CCCC-DDDD", "1.20.1-Forge")
+        self.assertEqual(called, [])
+        self.assertIn("还没有安装", self.panel.guest_status.text())
+
+    def test_host_copies_invite_card(self) -> None:
+        FakeInviteWorker.created.clear()
+        code = "U/EEEE-FFFF-GGGG-HHHH"
+        self.panel._host_session = SimpleNamespace(
+            code=SimpleNamespace(code=code)
+        )
+        self.panel._host_version_id = VERSION
+        with mock.patch.object(
+            panel_module, "RoomInviteWorker", FakeInviteWorker
+        ):
+            self.panel._copy_invite_card()
+        worker = FakeInviteWorker.created[-1]
+        self.assertEqual(worker.room_code, code)
+        self.assertEqual(worker.version_id, VERSION)
+        self.assertFalse(self.panel.copy_invite_btn.isEnabled())
+        worker.finished.emit(True, "邀请卡已复制", "DKLF1:test")
+        self.assertTrue(self.panel.copy_invite_btn.isEnabled())
+        self.assertEqual(
+            QApplication.clipboard().text(), "DKLF1:test"
+        )
 
 
 if __name__ == "__main__":
