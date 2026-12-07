@@ -8,7 +8,7 @@
       "name": "QQ 桥接（SnowLuma）",
       "tagline": "把 QQ 私聊、群聊和空间接进桌宠，带人格、记忆和语音。",
       "category": "social",
-      "version": "1.9.0",
+      "version": "1.9.1",
       "author": "LFELKEEA",
       "description": "通过 SnowLuma 把 QQ 私聊和群聊接进桌宠：可视化设置面板、人格卡、长期记忆、黑话库、可加备注的白名单、盯人即时回复、习惯化回复、收藏表情、QQ 空间与评论自动回复、SnowLuma 自动启停、聊天图片识别，以及 Windows 本地语音 / GPT-SoVITS 自定义音色的 TTS 语音回复。1.6.0 起 GPT-SoVITS 也能自动探测安装目录、后台无窗口启动，并在设置面板里切换参考音色。1.7.0 起可以接入「活人感内核」：回复会带上她当前的状态、最近的自我认识和按话题召回的记忆，聊天也会写回内核，成为下一次重逢的素材；1.8.0 起提示词进一步接入身份核心、工作记忆、能力边界和隐私规则，群聊默认不召回私聊内容，消息按 message_id 幂等写回，避免重复记账；1.9.0 起表情包和 QQ 收藏表情支持缩略图预览、大图查看、勾选可用、Ctrl/Shift 多选、删除所选和一键清空，并可为每张填写“怎么用”的注释；AI 会根据注释在回复里定向挑选表情包或收藏表情。同时收紧群聊触发：选择“需要 @ 或叫名字”后，盯人名单也不会在群里绕过触发条件。没安装内核时完全按原来的逻辑工作。",
       "api_version": 1,
@@ -162,9 +162,9 @@
       },
       "bundled": false,
       "featured": true,
-      "file": "plugins/lfelkeea.qq_bridge-1.9.0.zip",
-      "size": 112525,
-      "sha256": "99b0d23c7b4e7ab2f3257f896680805fccd75ad971d3e6af6f113d102eae42ed"
+      "file": "plugins/lfelkeea.qq_bridge-1.9.1.zip",
+      "size": 112714,
+      "sha256": "f699d51253866e35f00944328f114113132c145ead9fe9b2dcf191bb8b4fa29a"
     },
     {
       "id": "lfelkeea.focus_guard",
