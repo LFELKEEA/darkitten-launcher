@@ -391,6 +391,9 @@ def main() -> int:
             window.apply_theme(forced_theme)
         if page in ("home", "download", "mods", "skin", "room", "server", "settings"):
             window.switch_page(page)
+        section = _arg_value("--settings-section")
+        if page == "settings" and section:
+            window.settings_page.show_section(section)
 
         def prepare() -> None:
             _debug("capturing screenshot")

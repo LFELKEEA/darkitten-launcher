@@ -688,6 +688,10 @@ class MainWindow(QWidget):
             self.server_page.refresh_theme()
         if hasattr(self, "assistant_page"):
             self.assistant_page.refresh_theme()
+        if hasattr(self, "settings_page") and hasattr(
+            self.settings_page, "refresh_theme"
+        ):
+            self.settings_page.refresh_theme()
         if hasattr(self, "account_chip"):
             self.account_chip.avatar.refresh()
         if hasattr(self, "download_chip"):
@@ -2503,12 +2507,15 @@ class MainWindow(QWidget):
             self.open_download_tasks()
         elif command_id == "snapshot":
             self.switch_page("settings")
+            self.settings_page.show_section("data")
             self.settings_page._create_snapshot()
         elif command_id == "diagnostics-bundle":
             self.switch_page("settings")
+            self.settings_page.show_section("support")
             self.settings_page._create_diagnostics()
         elif command_id == "diagnostics-copy":
             self.switch_page("settings")
+            self.settings_page.show_section("support")
             self.settings_page._copy_diagnostics()
         elif command_id == "check-update":
             self.check_for_updates(manual=True)

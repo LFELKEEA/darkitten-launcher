@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSlider,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -54,6 +55,7 @@ from ..snapshot_dialog import SnapshotDialog
 from ..widgets import (
     Card,
     ChibiCompanion,
+    NavButton,
     SegmentedControl,
     Switch,
     badge,
@@ -124,41 +126,98 @@ class SettingsPage(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        container = QWidget()
-        scroll.setWidget(container)
-        outer.addWidget(scroll)
-
-        layout = QVBoxLayout(container)
-        layout.setContentsMargins(22, 18, 22, 22)
-        layout.setSpacing(14)
-
         header = QHBoxLayout()
+        header.setContentsMargins(22, 18, 22, 2)
         titles = QVBoxLayout()
         titles.setSpacing(2)
         title = QLabel("猫猫的窝")
         title.setObjectName("PageTitle")
-        sub = QLabel("Java、内存和下载偏好都收在这里，改完自动保存，不用按保存键。")
+        sub = QLabel("左边选一项，改完自动保存，不用按保存键。")
         sub.setObjectName("Muted")
         titles.addWidget(title)
         titles.addWidget(sub)
         header.addLayout(titles, 1)
         header.addWidget(ChibiCompanion(60, "settings"), 0, Qt.AlignTop)
-        layout.addLayout(header)
+        outer.addLayout(header)
 
-        layout.addWidget(self._build_account_card())
-        layout.addWidget(self._build_game_card())
-        layout.addWidget(self._build_launcher_card())
-        layout.addWidget(self._build_snapshot_card())
-        layout.addWidget(self._build_diagnostics_card())
-        layout.addWidget(self._build_about_card())
-        layout.addWidget(self._build_developer_card())
-        layout.addStretch(1)
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+        outer.addLayout(body, 1)
+
+        self.section_nav = QWidget()
+        self.section_nav.setObjectName("SettingsNav")
+        self.section_nav.setAttribute(Qt.WA_StyledBackground, True)
+        self.section_nav.setFixedWidth(172)
+        nav_layout = QVBoxLayout(self.section_nav)
+        nav_layout.setContentsMargins(12, 10, 4, 16)
+        nav_layout.setSpacing(4)
+
+        self.section_stack = QStackedWidget()
+        self._sections: dict[str, tuple[NavButton, QScrollArea]] = {}
+
+        groups = (
+            ("account", "游戏账户", "user", [self._build_account_card()]),
+            ("game", "游戏与性能", "cube", [self._build_game_card()]),
+            ("appearance", "外观与背景", "image", [self._build_appearance_card()]),
+            ("download", "下载与更新", "download", [self._build_launcher_card()]),
+            ("behavior", "行为与优化", "settings", [self._build_behavior_card()]),
+            ("data", "数据与备份", "package", [self._build_snapshot_card()]),
+            ("support", "诊断与支持", "heart", [self._build_diagnostics_card()]),
+            (
+                "about",
+                "关于与开发者",
+                "paw",
+                [self._build_about_card(), self._build_developer_card()],
+            ),
+        )
+        accent = colors()["accent"]
+        for key, label, icon_name, cards in groups:
+            button = NavButton(label, icon_name, accent)
+            button.setFixedHeight(36)
+            button.clicked.connect(lambda _=False, name=key: self.show_section(name))
+            nav_layout.addWidget(button)
+            page = self._make_page(cards)
+            self.section_stack.addWidget(page)
+            self._sections[key] = (button, page)
+        nav_layout.addStretch(1)
+
+        body.addWidget(self.section_nav)
+        body.addWidget(self.section_stack, 1)
+
+        self.show_section("account")
         self.refresh_account()
         self.refresh_shortcut_state()
         self.refresh_update_state()
+
+    def _make_page(self, cards: list[QWidget]) -> QScrollArea:
+        """每个分类单独一个滚动区，切换分类时各自的滚动位置互不影响。"""
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        container = QWidget()
+        scroll.setWidget(container)
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(18, 8, 22, 22)
+        layout.setSpacing(14)
+        for card in cards:
+            layout.addWidget(card)
+        layout.addStretch(1)
+        return scroll
+
+    def show_section(self, key: str) -> None:
+        """切到指定分类；供侧边栏和外部快捷动作调用。"""
+        entry = self._sections.get(key)
+        if entry is None:
+            return
+        self._current_section = key
+        for name, (button, _page) in self._sections.items():
+            button.set_active(name == key)
+        self.section_stack.setCurrentWidget(entry[1])
+
+    def refresh_theme(self) -> None:
+        """换主题后重新取强调色，选中项的高亮不会留在旧配色上。"""
+        self.show_section(getattr(self, "_current_section", "account"))
 
     def _card_header(self, title: str, subtitle: str = "") -> QVBoxLayout:
         layout = QVBoxLayout()
@@ -495,7 +554,10 @@ class SettingsPage(QWidget):
         layout = QVBoxLayout(card)
         layout.setContentsMargins(20, 16, 20, 10)
         layout.setSpacing(0)
-        layout.addLayout(self._card_header("启动器设置"))
+        layout.addLayout(
+            self._card_header("下载与更新", "下载源、线程和启动器自身的更新。")
+        )
+        layout.addSpacing(4)
 
         self.source_combo = QComboBox()
         self.source_combo.setFixedWidth(280)
@@ -642,6 +704,17 @@ class SettingsPage(QWidget):
             )
         )
         layout.addWidget(hline())
+        return card
+
+    def _build_appearance_card(self) -> QWidget:
+        card = Card()
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(20, 16, 20, 10)
+        layout.setSpacing(0)
+        layout.addLayout(
+            self._card_header("外观与背景", "主题、配色和背景图，改完立即生效。")
+        )
+        layout.addSpacing(4)
 
         theme_box = QWidget()
         theme_layout = QHBoxLayout(theme_box)
@@ -900,6 +973,17 @@ class SettingsPage(QWidget):
             )
         )
         layout.addWidget(hline())
+        return card
+
+    def _build_behavior_card(self) -> QWidget:
+        card = Card()
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(20, 16, 20, 10)
+        layout.setSpacing(0)
+        layout.addLayout(
+            self._card_header("行为与优化", "关窗方式、托盘和游戏进程调整。")
+        )
+        layout.addSpacing(4)
 
         game_bg_box = QWidget()
         game_bg_layout = QHBoxLayout(game_bg_box)
@@ -1327,11 +1411,13 @@ class SettingsPage(QWidget):
         texts.addLayout(title_row)
         desc = QLabel("恶魔小猫的秘密基地 · 叼回版本、藏好模组、顺手打包")
         desc.setObjectName("Tiny")
+        desc.setWordWrap(True)
         texts.addWidget(desc)
         contact = QLabel(
             f"开发者：{APP_AUTHOR} · 邮箱：{APP_EMAIL} · 非 Mojang 或 Microsoft 官方产品。"
         )
         contact.setObjectName("Tiny")
+        contact.setWordWrap(True)
         contact.setTextInteractionFlags(Qt.TextSelectableByMouse)
         texts.addWidget(contact)
         layout.addLayout(texts, 1)

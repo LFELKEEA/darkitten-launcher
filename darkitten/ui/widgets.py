@@ -226,6 +226,9 @@ class NavButton(QPushButton):
     def set_active(self, active: bool) -> None:
         self._active = active
         c = colors()
+        # 强调色可能在运行中被改过（设置页的配色按钮），每次都按当前配色取，
+        # 否则选中态会停留在旧颜色上。
+        self._accent = c["accent"]
         icon_color = self._accent if active else c["text2"]
         self.setIcon(icons.icon(self._icon_name, icon_color, 16))
         self._refresh_style()
