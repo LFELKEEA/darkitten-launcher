@@ -15,7 +15,7 @@ from PySide6.QtCore import QLibraryInfo, QLocale, QProcess, QTimer, Qt, QTransla
 from PySide6.QtGui import QDesktopServices, QFont
 from PySide6.QtWidgets import QApplication
 
-from darkitten import crash_guard
+from darkitten import crash_guard, self_heal, supervisor
 from darkitten.bridge import BridgeServer
 from darkitten.config import APP_NAME, LOG_DIR, Config, ensure_dirs
 from darkitten.single_instance import SingleInstanceGuard
@@ -26,26 +26,55 @@ from darkitten.ui.wheel_guard import install_wheel_guard
 
 
 _CRASH_DIALOG_OPEN = False
+# 被 supervisor 守护时，子进程用这个退出码表示「请重新拉起我」。
+RESTART_EXIT_CODE = 71
+# 未处理异常弹出说明后，用户长时间不操作就自动重启，避免卡在坏状态。
+CRASH_AUTO_RESTART_MS = 20_000
+SAFE_BOOT = "--safe-boot"
 
 
 def _restart_launcher() -> None:
-    """崩溃后重启自己；冻结版和源码版传参方式不同。"""
+    """崩溃后重启自己。
+
+    被父进程守护时只退出并交回退出码，让 supervisor 统一重启，避免
+    同时出现两个启动器；没有被守护（调试、截图或用户禁用了守护）时
+    直接拉起新进程。
+    """
+    app = QApplication.instance()
+    if os.environ.get("DKL_SUPERVISED") == "1":
+        if app is not None:
+            app.exit(RESTART_EXIT_CODE)
+        else:
+            os._exit(RESTART_EXIT_CODE)
+        return
     program = sys.executable
     arguments = sys.argv[1:] if getattr(sys, "frozen", False) else sys.argv
     QProcess.startDetached(program, arguments, str(PROJECT_DIR))
-    app = QApplication.instance()
     if app is not None:
         app.quit()
+    else:
+        os._exit(0)
 
 
 def _open_log_folder() -> None:
     QDesktopServices.openUrl(QUrl.fromLocalFile(str(LOG_DIR)))
 
 
-def _show_crash_dialog(summary: str, text: str, log_path) -> None:
+def _show_crash_dialog(
+    summary: str, text: str, log_path, *, auto_restart: bool = True
+) -> None:
+    """弹出崩溃说明；界面起不来时直接自动重启。
+
+    ``auto_restart=False`` 用于后台线程的偶发错误：只记录并提示，
+    不打断正在使用的启动器。
+    """
     global _CRASH_DIALOG_OPEN
     app = QApplication.instance()
-    if app is None or _CRASH_DIALOG_OPEN:
+    if app is None:
+        if auto_restart:
+            _restart_launcher()
+        return
+    if _CRASH_DIALOG_OPEN:
         return
     _CRASH_DIALOG_OPEN = True
 
@@ -66,10 +95,29 @@ def _show_crash_dialog(summary: str, text: str, log_path) -> None:
             dialog.show()
             dialog.raise_()
             dialog.activateWindow()
+            if auto_restart:
+                QTimer.singleShot(
+                    CRASH_AUTO_RESTART_MS,
+                    lambda: _auto_restart_if_open(dialog),
+                )
         except Exception:
             _clear_crash_flag()
+            if auto_restart:
+                _restart_launcher()
 
     QTimer.singleShot(0, build)
+
+
+def _auto_restart_if_open(dialog) -> None:
+    """弹窗一直没人处理时自动重启；用户已经关掉就什么都不做。"""
+    if not _CRASH_DIALOG_OPEN:
+        return
+    try:
+        visible = bool(dialog.isVisible())
+    except RuntimeError:
+        visible = False
+    if visible:
+        _restart_launcher()
 
 
 def _clear_crash_flag() -> None:
@@ -113,6 +161,7 @@ def _install_exception_hook() -> None:
             f"后台线程「{name}」出错，部分功能可能不可用。",
             text,
             path,
+            auto_restart=False,
         )
 
     sys.excepthook = handler
@@ -163,12 +212,27 @@ def _debug(message: str) -> None:
 
 
 def main() -> int:
+    # 崩溃守护：正常情况下当前进程变成父进程，真正的界面跑在子进程里。
+    # 子进程异常退出（包括 Qt 原生崩溃）会被自动拉起；连续崩溃会切到
+    # 安全启动，超过上限则用系统原生弹窗说明情况。
+    guarded_code = supervisor.maybe_take_over()
+    if guarded_code is not None:
+        return guarded_code
+
+    safe_boot = SAFE_BOOT in sys.argv
+    if safe_boot:
+        # 安全启动：软件渲染 + 跳过在线预热，绕开显卡驱动和缓存问题。
+        os.environ.setdefault("QT_OPENGL", "software")
+        os.environ.setdefault("QT_QUICK_BACKEND", "software")
+
     if "--debug" in sys.argv:
         import faulthandler
 
         faulthandler.dump_traceback_later(25, exit=True)
 
     os.environ.setdefault("QT_AUTO_SCREEN_SCALE_FACTOR", "1")
+    # 先把上次运行留下的坏配置、坏缓存收拾干净，再读取配置。
+    heal_report = self_heal.run_startup_heal()
     ensure_dirs()
     _install_exception_hook()
     # 原生崩溃（例如 Qt 访问冲突）不会走 Python 异常钩子，靠它留下线程栈。
@@ -222,7 +286,8 @@ def main() -> int:
     )
 
     shot = _arg_value("--screenshot")
-    use_splash = not shot and "--no-splash" not in sys.argv
+    # 安全启动时连动画也省掉，尽量少碰显卡相关代码。
+    use_splash = not shot and "--no-splash" not in sys.argv and not safe_boot
     if use_splash:
         # splash 是启动阶段唯一的可见窗口，先关闭自动退出，避免它收尾时
         # 触发 quitOnLastWindowClosed 把整个启动器带走。
@@ -239,10 +304,17 @@ def main() -> int:
 
     # 后台提前握手 CurseForge 镜像：镜像 TLS 握手要 1.5-2 秒，先把连接
     # 放进连接池，用户点开 Mod 搜索时就不用再等这一步。
-    if not shot and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
-        from darkitten import curseforge
+    # 安全启动时跳过一切联网预热，先保证界面能起来。
+    if (
+        not shot
+        and not safe_boot
+        and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen"
+    ):
+        from darkitten import curseforge, net_tune
 
         curseforge.warm_up()
+        # 后台先测一次网络档位，用户开始下载时就能直接用合适的并发和超时。
+        net_tune.prewarm()
 
     # 工坊联动桥：只在正常运行时启动，截图/离屏模式不写 bridge.json。
     bridge: BridgeServer | None = None
@@ -268,6 +340,17 @@ def main() -> int:
             return
         QTimer.singleShot(900, window.offer_shortcut_once)
 
+    def announce_startup_notes() -> None:
+        """把自检修复和安全启动的结果用一句话告诉用户。"""
+        notes: list[str] = []
+        if safe_boot:
+            notes.append("已使用安全启动：关闭显卡加速和在线预热")
+        heal_text = self_heal.short_text(heal_report)
+        if heal_text:
+            notes.append(heal_text)
+        if notes:
+            window.toast("；".join(notes), "info")
+
     if use_splash and splash is not None:
         revealed = False
 
@@ -287,6 +370,7 @@ def main() -> int:
             # 后台运行时窗口只是隐藏，不能让“最后一个窗口关闭”把进程带走。
             app.setQuitOnLastWindowClosed(not window.background_active())
             offer_shortcut()
+            QTimer.singleShot(1500, announce_startup_notes)
 
         splash.finished.connect(reveal)
         # finished 依赖淡出动画收尾，极端情况下可能不再发出，这里兜底。
@@ -297,6 +381,7 @@ def main() -> int:
         window.raise_()
         window.activateWindow()
         offer_shortcut()
+        QTimer.singleShot(1500, announce_startup_notes)
     _debug("window shown")
     if shot:
         page = _arg_value("--page", "home")

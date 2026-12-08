@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import sys
 import uuid
 from dataclasses import asdict, dataclass, field, fields
@@ -15,7 +16,7 @@ APP_SHORT_NAME = "DKL"
 APP_TAGLINE = "恶魔小猫的秘密基地"
 APP_AUTHOR = "LFELKEEA"
 APP_EMAIL = "lfel278623@outlook.com"
-APP_VERSION = "1.22.2"
+APP_VERSION = "1.23.0"
 APP_ID = "DarkittenLauncher"
 DEFAULT_UPDATE_URL = "https://lfelkeea.github.io/darkitten-launcher/update.json"
 
@@ -32,6 +33,26 @@ LOG_FILE = LOG_DIR / "launcher.log"
 def default_game_dir() -> str:
     """新安装默认把游戏目录放在启动器文件夹内。"""
     return str(APP_DIR / "minecraft")
+
+
+def _backup_config() -> None:
+    """覆盖配置前保存一份可解析的副本，供 self_heal 恢复时使用。
+
+    只在现有文件是合法 JSON 时才备份，避免把已经损坏的内容覆盖到
+    唯一一份好备份上。
+    """
+    if not CONFIG_PATH.exists():
+        return
+    try:
+        json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    try:
+        shutil.copyfile(
+            CONFIG_PATH, CONFIG_PATH.with_name(CONFIG_PATH.name + ".bak")
+        )
+    except Exception:
+        pass
 
 
 # 个性化主题配色。ID 与 ui/theme.py 的调色板一一对应。
@@ -420,6 +441,9 @@ class Config:
     def save(self) -> None:
         try:
             CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            # 写新配置前先留一份可用的旧配置。断电或磁盘写入失败时，
+            # self_heal 可以从 config.json.bak 把用户的设置找回来。
+            _backup_config()
             tmp = CONFIG_PATH.with_name(CONFIG_PATH.name + ".tmp")
             tmp.write_text(
                 json.dumps(asdict(self), ensure_ascii=False, indent=2),

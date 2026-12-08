@@ -50,6 +50,7 @@ from ..developer import developer_mode, feedback_table_url, set_developer_mode
 from ..feedback import FeedbackListWorker
 from ..updater import restart_executable, schedule_apply
 from ..java import pick_java
+from .. import game_guard
 from ..mod_repair import mark_repair_finished, mark_repair_launched
 from ..launch import (
     GameProcess,
@@ -58,6 +59,7 @@ from ..launch import (
 )
 from ..safe_mode import (
     enable_safe_mode,
+    is_safe_mode,
     restore_pending,
     restore_safe_mode,
 )
@@ -2986,23 +2988,32 @@ class MainWindow(QWidget):
             self.toast("请先安装一个游戏版本", "info")
             return
         mods_dir = self.config.mods_path(self.selected_version)
+        if not self._activate_safe_mode(mods_dir):
+            return
+        self.launch_selected()
+
+    def _activate_safe_mode(self, mods_dir: Path, reason: str = "") -> bool:
+        """临时禁用指定目录的 Mod；游戏退出后由 _restore_safe_mode_mods 恢复。"""
         try:
             moved = enable_safe_mode(mods_dir)
         except Exception as exc:
             self.toast(f"无法进入安全模式：{exc}", "error")
-            return
+            return False
         self._safe_mode_mods_dir = mods_dir
         if hasattr(self, "mods_page"):
             self.mods_page.refresh_mods()
+        prefix = f"{reason} · " if reason else ""
         if moved:
             self.log(
-                f"安全模式：临时禁用 {len(moved)} 个 Mod，游戏退出后自动恢复"
+                f"{prefix}安全模式：临时禁用 {len(moved)} 个 Mod，游戏退出后自动恢复"
             )
-            self.toast(f"安全模式 · 已临时禁用 {len(moved)} 个 Mod", "info")
+            self.toast(
+                f"{prefix}安全模式 · 已临时禁用 {len(moved)} 个 Mod", "info"
+            )
         else:
-            self.log("安全模式：当前版本没有可禁用的 Mod")
-            self.toast("安全模式 · 当前版本没有可禁用的 Mod", "info")
-        self.launch_selected()
+            self.log(f"{prefix}安全模式：当前版本没有可禁用的 Mod")
+            self.toast(f"{prefix}安全模式 · 当前版本没有可禁用的 Mod", "info")
+        return True
 
     def _restore_safe_mode_mods(self) -> None:
         mods_dir = self._safe_mode_mods_dir
@@ -3041,6 +3052,27 @@ class MainWindow(QWidget):
         if not self.selected_version:
             self.toast("请先安装一个游戏版本", "info")
             return ""
+
+        version = self.selected_version
+        mods_dir = self.config.mods_path(version)
+        # 连续异常退出：这一次直接按安全模式启动，先让用户能进游戏；
+        # 退出后仍由原有逻辑恢复被临时禁用的 Mod。
+        try:
+            need_safe = (
+                game_guard.should_use_safe_mode(version)
+                and not is_safe_mode(mods_dir)
+            )
+        except Exception:
+            need_safe = False
+        if need_safe and not self._activate_safe_mode(
+            mods_dir, "连续崩溃自动修复"
+        ):
+            return ""
+        warning = game_guard.disk_warning(
+            self.config.version_game_path(version)
+        )
+        if warning:
+            self.toast(warning, "warning")
 
         self.launch_active = True
         self._launch_cancel_requested = False
@@ -3381,6 +3413,19 @@ class MainWindow(QWidget):
                 )
             except Exception:
                 pass
+        crash_count = 0
+        if code == 0:
+            try:
+                game_guard.clear_crashes(session.instance_id)
+            except Exception:
+                pass
+        else:
+            try:
+                crash_count = game_guard.record_crash(
+                    session.instance_id, code, runtime
+                )
+            except Exception:
+                crash_count = 0
         self._restore_safe_mode_mods()
         if session.log_file is not None:
             try:
@@ -3424,10 +3469,18 @@ class MainWindow(QWidget):
                     f"{session.version} 异常退出（代码 {code}），请查看日志",
                     "error",
                 )
+                if crash_count >= game_guard.SAFE_MODE_THRESHOLD:
+                    self.toast(
+                        "连续异常退出，下次启动会自动使用安全模式",
+                        "warning",
+                    )
                 self.toggle_log_if_closed()
                 if hasattr(self, "mods_page"):
                     self.mods_page.offer_crash_repair(
-                        session.instance_id, code, runtime
+                        session.instance_id,
+                        code,
+                        runtime,
+                        crash_count=crash_count,
                     )
         if hasattr(self, "mods_page"):
             self.mods_page.refresh_mods()

@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Callable
 
 from .config import APP_VERSION
+from . import net_tune
 
 USER_AGENT = f"DarkittenLauncher/{APP_VERSION} (Minecraft Launcher)"
 # 256 KiB 一块：既能保持吞吐，又能让“长时间无数据”看门狗及时拿到
@@ -554,35 +555,45 @@ def _probe(
     cancel_event: threading.Event | None,
     guard: _DownloadGuard | None = None,
 ) -> tuple[int, bool]:
-    """探测文件大小与是否支持 Range；失败时返回未知大小。"""
-    _check_cancel(cancel_event)
-    try:
-        with http_open(
-            url, timeout=12, headers={"Range": "bytes=0-0"}, guard=guard
-        ) as resp:
-            status = int(getattr(resp, "status", 200) or 200)
-            total = 0
-            content_range = str(resp.headers.get("Content-Range") or "")
-            match = re.match(r"bytes\s+\d+-\d+/(\d+)", content_range)
-            if match:
-                total = int(match.group(1))
-            elif status == 200:
-                total = int(resp.headers.get("Content-Length") or 0)
-            accept_ranges = (
-                str(resp.headers.get("Accept-Ranges") or "").lower() == "bytes"
-            )
-            if status == 206:
-                try:
-                    resp.read(1)
-                    if guard is not None:
-                        guard.touch()
-                except Exception:
-                    pass
-            return total, accept_ranges or status == 206
-    except DownloadCancelled:
-        raise
-    except Exception:
-        return 0, False
+    """探测文件大小与是否支持 Range；失败时返回未知大小。
+
+    弱网下单次探测很容易被丢包打断，如果直接放弃就会退回单流下载，
+    所以这里固定做两次短重试。
+    """
+    for attempt in range(2):
+        _check_cancel(cancel_event)
+        try:
+            with http_open(
+                url,
+                timeout=net_tune.manifest_timeout(),
+                headers={"Range": "bytes=0-0"},
+                guard=guard,
+            ) as resp:
+                status = int(getattr(resp, "status", 200) or 200)
+                total = 0
+                content_range = str(resp.headers.get("Content-Range") or "")
+                match = re.match(r"bytes\s+\d+-\d+/(\d+)", content_range)
+                if match:
+                    total = int(match.group(1))
+                elif status == 200:
+                    total = int(resp.headers.get("Content-Length") or 0)
+                accept_ranges = (
+                    str(resp.headers.get("Accept-Ranges") or "").lower() == "bytes"
+                )
+                if status == 206:
+                    try:
+                        resp.read(1)
+                        if guard is not None:
+                            guard.touch()
+                    except Exception:
+                        pass
+                return total, accept_ranges or status == 206
+        except DownloadCancelled:
+            raise
+        except Exception:
+            if attempt == 0:
+                time.sleep(0.3)
+    return 0, False
 
 
 def _segment_path(part: Path, index: int) -> Path:
@@ -677,11 +688,13 @@ def _download_segment(
     end: int,
     cancel_event: threading.Event | None,
     on_bytes: Callable[[int], None],
-    attempts: int = 3,
+    attempts: int = 0,
     guard: _DownloadGuard | None = None,
-    timeout: float = DEFAULT_TIMEOUT,
+    timeout: float | None = None,
 ) -> None:
     expected = end - start + 1
+    attempts = max(1, int(attempts or net_tune.attempts()))
+    timeout = float(timeout or net_tune.timeout())
     last_error: Exception | None = None
     for attempt in range(attempts):
         _check_cancel(cancel_event)
@@ -755,10 +768,12 @@ def _download_single(
     expected: int,
     cancel_event: threading.Event | None,
     on_bytes: Callable[[int], None],
-    attempts: int = 3,
+    attempts: int = 0,
     guard: _DownloadGuard | None = None,
-    timeout: float = DEFAULT_TIMEOUT,
+    timeout: float | None = None,
 ) -> tuple[str, int]:
+    attempts = max(1, int(attempts or net_tune.attempts()))
+    timeout = float(timeout or net_tune.timeout())
     last_error: Exception | None = None
     for attempt in range(attempts):
         _check_cancel(cancel_event)
@@ -854,9 +869,9 @@ def _download_to_file_impl(
     size: int = 0,
     cancel_event: threading.Event | None = None,
     progress_cb: BytesCallback | None = None,
-    connections: int = 4,
+    connections: int | None = None,
     probe: bool | None = None,
-    timeout: float = DEFAULT_TIMEOUT,
+    timeout: float | None = None,
     guard: _DownloadGuard | None = None,
 ) -> int:
     """下载到目标文件，支持多连接分段、跨会话续传、取消与 SHA1 校验。
@@ -868,6 +883,9 @@ def _download_to_file_impl(
     URL 再次调用会自动从断点继续；只有 SHA1 校验失败才清理损坏数据。
     """
     cancel_event = cancel_event or threading.Event()
+    # 参数没显式指定时按当前网络档位取：弱网少并发、长超时、多重试。
+    timeout = float(timeout or net_tune.timeout())
+    connections = net_tune.connections(4 if connections is None else connections)
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")
@@ -1058,10 +1076,12 @@ def _download_to_file_impl(
         _remove_quietly(_part_meta_path(part))
         if progress_cb is not None:
             progress_cb(actual or total, actual or total)
+        net_tune.note_success()
         return actual
     except DownloadCancelled:
         raise
     except Exception as exc:
+        net_tune.note_failure()
         if isinstance(exc, TransferError) and "SHA1" in str(exc):
             # 校验失败说明断点数据已损坏，不能继续复用。
             _remove_partial_state(part)
@@ -1076,14 +1096,18 @@ def download_to_file(
     size: int = 0,
     cancel_event: threading.Event | None = None,
     progress_cb: BytesCallback | None = None,
-    connections: int = 4,
+    connections: int | None = None,
     probe: bool | None = None,
-    timeout: float = DEFAULT_TIMEOUT,
-    stall_timeout: float = DEFAULT_STALL_TIMEOUT,
+    timeout: float | None = None,
+    stall_timeout: float | None = None,
 ) -> int:
     """下载到目标文件，带取消看门狗与长时间无数据保护。"""
     cancel_event = cancel_event or threading.Event()
-    guard = _DownloadGuard(cancel_event, stall_timeout)
+    # 首次下载前确认一次网络档位；后续调用直接用缓存结果，不会反复测速。
+    net_tune.ensure_profile()
+    guard = _DownloadGuard(
+        cancel_event, stall_timeout or net_tune.stall_timeout()
+    )
     try:
         return _download_to_file_impl(
             url,
@@ -1134,6 +1158,9 @@ def download_batch(
     task_list = list(tasks)
     if not task_list:
         return 0, []
+    net_tune.ensure_profile()
+    connections = net_tune.connections(connections)
+    max_workers = net_tune.workers(max_workers)
 
     start_pct, end_pct = percent_range
     total_bytes = sum(max(0, int(task.size or 0)) for task in task_list)

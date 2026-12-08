@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from ...config import LOG_DIR
+from ... import game_guard
 from ...mod_updates import ModUpdate
 from ...mods import (
     ModInfo,
@@ -1823,7 +1824,11 @@ class ModsPage(QWidget):
         dialog.exec()
 
     def offer_crash_repair(
-        self, version_id: str, exit_code: int, runtime_seconds: float
+        self,
+        version_id: str,
+        exit_code: int,
+        runtime_seconds: float,
+        crash_count: int = 0,
     ) -> None:
         """游戏异常退出后，在后台检查该版本的 Mod 与日志并弹出修复对话框。"""
         if self._crash_health_worker is not None:
@@ -1847,6 +1852,7 @@ class ModsPage(QWidget):
             "crash_mode": True,
             "exit_code": exit_code,
             "runtime_seconds": runtime_seconds,
+            "crash_count": int(crash_count or 0),
         }
         self._crash_context = (game_version, loader, version_id)
         self.main.toast("游戏异常退出，正在分析原因…", "warning")
@@ -1876,6 +1882,37 @@ class ModsPage(QWidget):
             return
         issues = list(issues or []) + list(log_issues or [])
         game_version, loader, version_id = self._crash_context
+        mods_dir = self.main.config.mods_path(version_id)
+        # 有确定结论的问题直接自动处理，不再等用户点“一键修复”：
+        # 对应文件移入修复备份，可随时还原。长时间游玩后的偶发崩溃
+        # 只在连续崩溃时才动 Mod，避免误伤。
+        runtime = float(self._crash_args.get("runtime_seconds") or 0)
+        crash_count = int(self._crash_args.get("crash_count") or 0)
+        if (
+            runtime < game_guard.STABLE_RUN_SECONDS
+            or crash_count >= game_guard.SAFE_MODE_THRESHOLD
+        ):
+            auto_result = game_guard.auto_repair(mods_dir, descriptors, loader)
+            if auto_result.changed:
+                moved = set(auto_result.files)
+                descriptors = [
+                    item
+                    for item in descriptors
+                    if getattr(item, "path", None) is not None
+                    and Path(item.path).exists()
+                ]
+                issues = [
+                    item
+                    for item in issues
+                    if str(getattr(item, "filename", "")) not in moved
+                ]
+                if version_id == (self.main.selected_version or ""):
+                    self.refresh_mods()
+                self.main.toast(auto_result.summary(), "success")
+            elif auto_result.error:
+                self.main.log(f"崩溃自动修复未执行：{auto_result.error}")
+        dialog_args = dict(self._crash_args)
+        dialog_args.pop("crash_count", None)
         dialog = ModHealthDialog(
             self.main,
             issues,
@@ -1886,7 +1923,7 @@ class ModsPage(QWidget):
             version_id=version_id,
             log_missing=missing,
             logs_checked=logs_checked,
-            **self._crash_args,
+            **dialog_args,
         )
         dialog.exec()
         if (

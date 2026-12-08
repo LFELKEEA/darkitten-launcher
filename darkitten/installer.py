@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .config import APP_DIR
+from . import net_tune
 from .downloader import (
     DownloadCancelled,
     download_to_file,
@@ -147,8 +148,10 @@ def mirror_urls(url: str, source: str) -> list[str]:
     return urls
 
 
-def fetch_json(url: str, timeout: int = 30) -> dict[str, Any]:
-    with _http_open(url, timeout=timeout) as resp:
+def fetch_json(url: str, timeout: float | None = None) -> dict[str, Any]:
+    with _http_open(
+        url, timeout=float(timeout or net_tune.timeout())
+    ) as resp:
         raw = resp.read()
     data = json.loads(raw.decode("utf-8"))
     if not isinstance(data, dict):
@@ -162,13 +165,23 @@ def get_manifest(
     log: LogCallback | None = None,
 ) -> dict[str, Any]:
     """获取版本清单，优先网络，失败时回退到本地缓存。"""
-    if not force and MANIFEST_CACHE.exists():
+    cached: dict[str, Any] | None = None
+    cache_age = 1e9
+    if MANIFEST_CACHE.exists():
         try:
-            age = time.time() - MANIFEST_CACHE.stat().st_mtime
-            if age < 900:
-                return json.loads(MANIFEST_CACHE.read_text(encoding="utf-8"))
+            cache_age = time.time() - MANIFEST_CACHE.stat().st_mtime
+            cached = json.loads(MANIFEST_CACHE.read_text(encoding="utf-8"))
         except Exception:
-            pass
+            cached = None
+
+    # 完全离线时直接用旧缓存，不再为一份清单干等十几秒超时。
+    if (
+        cached is not None
+        and isinstance(cached.get("versions"), list)
+        and not force
+        and (cache_age < 900 or net_tune.prefer_cache())
+    ):
+        return cached
 
     by_source = {OFFICIAL: MANIFEST_URL, BMCLAPI: BMCL_MANIFEST_URL}
     urls = [
@@ -177,9 +190,10 @@ def get_manifest(
     ]
 
     last_error: Exception | None = None
+    manifest_timeout = net_tune.manifest_timeout()
     for url in urls:
         try:
-            data = fetch_json(url, timeout=12)
+            data = fetch_json(url, timeout=manifest_timeout)
             if isinstance(data.get("versions"), list):
                 CACHE_DIR.mkdir(parents=True, exist_ok=True)
                 MANIFEST_CACHE.write_text(
@@ -191,12 +205,12 @@ def get_manifest(
         except Exception as exc:
             last_error = exc
 
-    if MANIFEST_CACHE.exists():
+    if cached is not None:
         try:
-            data = json.loads(MANIFEST_CACHE.read_text(encoding="utf-8"))
-            if log:
-                log("网络不可用，已使用本地缓存的版本清单")
-            return data
+            if isinstance(cached.get("versions"), list):
+                if log:
+                    log("网络不可用，已使用本地缓存的版本清单")
+                return cached
         except Exception:
             pass
 
@@ -637,7 +651,9 @@ class Installer:
 
         if total:
             with ThreadPoolExecutor(
-                max_workers=max(8, min(20, self.threads + 4))
+                max_workers=net_tune.workers(
+                    max(4, min(20, self.threads + 4))
+                )
             ) as pool:
                 futures = [pool.submit(worker, art) for art in all_arts]
                 try:
@@ -795,7 +811,9 @@ class Installer:
         if tasks:
             self.log(f"需要下载 {len(tasks)} 个资源文件")
             with ThreadPoolExecutor(
-                max_workers=max(8, min(32, self.threads * 3))
+                max_workers=net_tune.workers(
+                    max(4, min(32, self.threads * 3))
+                )
             ) as pool:
                 futures = [pool.submit(worker, task) for task in tasks]
                 try:

@@ -19,7 +19,7 @@ from .accounts import Account, offline_uuid, valid_player_name
 from .config import APP_NAME, APP_VERSION, Config
 from .java import JavaInfo, detect_java_installs, pick_java
 from .paths import version_game_dir
-from . import proc_tune
+from . import game_guard, proc_tune
 from .versions import (
     OS_NAME,
     ResolvedVersion,
@@ -360,6 +360,9 @@ def prepare_launch(
 
     command: list[str] = [java.path]
     memory_mb = cfg.memory_for(instance_id or version_id)
+    memory_mb, memory_note = game_guard.clamp_memory(memory_mb)
+    if memory_note:
+        early_warnings.append(memory_note)
     jvm_args = cfg.jvm_args_for(instance_id or version_id)
     command.extend(memory_args(memory_mb))
 
