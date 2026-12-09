@@ -222,6 +222,27 @@ class LaunchWorker(QObject):
     def _cancelled(self) -> bool:
         return self.cancel_event.is_set()
 
+    def _ensure_java(self, required_major: int):
+        """没有可用 Java 时下载到启动器目录，供启动流程直接使用。"""
+        from .java_runtime import ensure_java_runtime
+
+        try:
+            info = ensure_java_runtime(
+                required_major,
+                status_cb=self.status.emit,
+                cancel_event=self.cancel_event,
+            )
+        except DownloadCancelled:
+            return None
+        except Exception as exc:
+            self.status.emit(f"自动下载 Java 失败：{exc}")
+            return None
+        if info is not None:
+            self.installs = [
+                item for item in self.installs if item.path != info.path
+            ] + [info]
+        return info
+
     def _run(self) -> None:
         try:
             account = self.account
@@ -273,6 +294,7 @@ class LaunchWorker(QObject):
                 singleplayer_world=self.quick_world,
                 instance_id=self.instance_id,
                 status_cb=self.status.emit,
+                java_provider=self._ensure_java,
             )
             if self._cancelled():
                 close_plan = getattr(plan, "close", None)
@@ -300,6 +322,37 @@ class LaunchWorker(QObject):
                 self.failed.emit(f"启动失败：{exc}")
         else:
             self.ready.emit(plan, account)
+
+
+class JavaRuntimeWorker(QObject):
+    """没有可用 Java 时，把合适的运行环境下载到启动器目录。"""
+
+    status = Signal(str)
+    finished = Signal(object, str)
+
+    def __init__(self, required_major: int, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.required_major = int(required_major or 8)
+
+    def start(self) -> None:
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self) -> None:
+        from .java_runtime import ensure_java_runtime
+
+        try:
+            info = ensure_java_runtime(
+                self.required_major, status_cb=self.status.emit
+            )
+        except Exception as exc:
+            safe_emit(self.finished, None, str(exc))
+            return
+        if info is None:
+            safe_emit(
+                self.finished, None, "没有下载到合适的 Java 运行环境"
+            )
+        else:
+            safe_emit(self.finished, info, "")
 
 
 class DeleteWorker(QObject):

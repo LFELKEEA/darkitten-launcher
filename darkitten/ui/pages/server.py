@@ -69,6 +69,7 @@ from ...sakura import (
     remove_tunnel_config,
 )
 from ...workers import (
+    JavaRuntimeWorker,
     ModUpdateApplyWorker,
     ModUpdateCheckWorker,
     SakuraLoginWorker,
@@ -352,10 +353,15 @@ class AddonRow(QFrame):
     toggled = Signal(object, bool)
     details_requested = Signal(object)
     delete_requested = Signal(object)
+    update_requested = Signal(object, object)
     selection_changed = Signal(object, bool)
 
     def __init__(
-        self, addon: AddonFile, is_plugin: bool, parent: QWidget | None = None
+        self,
+        addon: AddonFile,
+        is_plugin: bool,
+        parent: QWidget | None = None,
+        update=None,
     ) -> None:
         super().__init__(parent)
         self.addon = addon
@@ -422,6 +428,20 @@ class AddonRow(QFrame):
         info_btn = icon_button("message", "查看介绍", colors()["accent"], 28, 14)
         info_btn.clicked.connect(lambda _=False: self.details_requested.emit(self.addon))
         layout.addWidget(info_btn)
+
+        update_btn = None
+        if update is not None:
+            update_btn = QPushButton("更新")
+            update_btn.setObjectName("Soft")
+            update_btn.setCursor(Qt.PointingHandCursor)
+            update_btn.setToolTip(
+                f"{addon.filename} → {getattr(update, 'file_name', '')}\n"
+                f"来源：{getattr(update, 'source_label', '')}"
+            )
+            update_btn.clicked.connect(
+                lambda _=False: self.update_requested.emit(self.addon, update)
+            )
+            layout.addWidget(update_btn)
 
         delete_btn = icon_button("trash", "卸载并移入回收站", colors()["muted"], 28, 14)
         delete_btn.clicked.connect(
@@ -569,12 +589,14 @@ class ServerPage(QWidget):
         self._install_worker: ServerInstallWorker | None = None
         self._install_folder = ""
         self._addon_update_worker: ModUpdateCheckWorker | None = None
+        self._java_worker: JavaRuntimeWorker | None = None
         self._server_health_worker: ServerHealthCheckWorker | None = None
         self._addon_selected: set[str] = set()
         self._addon_select_mode = False
         self._addon_clipboard: list[Path] = []
         self._addon_rows: list[AddonRow] = []
         self._addon_files: list[AddonFile] = []
+        self._addon_updates: dict[str, object] = {}
         self._addon_view_folder = ""
         self._addon_preset_syncing = False
         self._active_preset = ""
@@ -1846,17 +1868,60 @@ class ServerPage(QWidget):
             if java is not None
             else "没有检测到可用的 Java。"
         )
-        dialog = NoticeDialog(
+        dialog = ConfirmDialog(
             self,
             "需要 Java",
             f"{info.type_name} {info.mc_version} 需要 Java {required} 或更高版本。"
-            f"{found}请先在设置页配置合适的 Java。",
-            button_text="打开设置",
-            icon_name="warning",
+            f"{found}",
+            primary_text=f"自动下载 Java {required}",
             secondary_text="取消",
+            icon_name="download",
+            icon_color=colors()["accent"],
+            details=(
+                "启动器会把 Java 下载到自己的 runtime 目录，不会改动系统环境。"
+                "下载完成后会自动开始启动这个服务端；"
+                "也可以稍后到设置页手动选择其它 Java。"
+            ),
         )
-        if dialog.exec() and dialog.action_clicked:
-            self.main.switch_page("settings")
+        if not dialog.exec():
+            return
+        self._download_java_for_server(info, required)
+
+    def _download_java_for_server(self, info: ServerInfo, required: int) -> None:
+        if self._java_worker is not None:
+            self.toast("正在下载 Java，请稍候", "info")
+            return
+        worker = JavaRuntimeWorker(required, parent=self)
+        self._java_worker = worker
+        self.java_hint.setText(f"正在准备 Java {required}…")
+        worker.status.connect(self._on_java_runtime_status)
+        worker.finished.connect(
+            lambda runtime, error, folder=info.folder: self._on_java_runtime_ready(
+                folder, runtime, error
+            )
+        )
+        worker.start()
+
+    def _on_java_runtime_status(self, message: str) -> None:
+        self.main.set_status(message, "busy")
+
+    def _on_java_runtime_ready(self, folder: str, runtime, error: str) -> None:
+        self._java_worker = None
+        info = self._current_info()
+        if info is not None and info.folder == folder:
+            self._update_java_hint(info)
+        if runtime is None:
+            self.main.set_status("就绪", "idle")
+            self.toast(f"自动下载 Java 失败：{error}", "error")
+            return
+        if not any(item.path == runtime.path for item in self.main.java_installs):
+            self.main.java_installs.append(runtime)
+            self.main.java_installs_changed.emit(self.main.java_installs)
+        self.toast(
+            f"Java {runtime.major} 已下载到启动器目录，正在启动服务端",
+            "success",
+        )
+        QTimer.singleShot(0, self.start_server)
 
     def _accept_eula_clicked(self) -> None:
         info = self._current_info()
@@ -2055,6 +2120,7 @@ class ServerPage(QWidget):
             self._addon_selected.clear()
             self._addon_select_mode = False
             self._active_preset = ""
+            self._addon_updates.clear()
         while self.addon_layout.count():
             item = self.addon_layout.takeAt(0)
             widget = item.widget()
@@ -2089,7 +2155,11 @@ class ServerPage(QWidget):
             return
         self.addon_empty.setVisible(False)
         for addon in addons:
-            row = AddonRow(addon, info.is_plugin_server)
+            row = AddonRow(
+                addon,
+                info.is_plugin_server,
+                update=self._addon_updates.get(addon.filename),
+            )
             row.toggled.connect(
                 lambda item, checked, i=info: self._toggle_addon(i, item, checked)
             )
@@ -2098,6 +2168,9 @@ class ServerPage(QWidget):
             )
             row.delete_requested.connect(
                 lambda item, i=info: self._delete_addon(i, item)
+            )
+            row.update_requested.connect(
+                lambda item, update, i=info: self._update_addon_one(i, update)
             )
             row.selection_changed.connect(self._on_addon_selection_changed)
             row.set_select_mode(self._addon_select_mode)
@@ -2870,6 +2943,8 @@ class ServerPage(QWidget):
         if info is None or info.folder != folder:
             return
         found = list(updates or [])
+        self._addon_updates = {u.mod.filename: u for u in found}
+        self.refresh_addons()
         checked = f"已检查 {total or len(found)} 个{info.addon_label}"
         detail = ""
         if errors:
@@ -2893,6 +2968,10 @@ class ServerPage(QWidget):
         )
         if dialog.exec():
             self._apply_addon_updates(info, dialog.selected)
+
+    def _update_addon_one(self, info: ServerInfo, update) -> None:
+        """列表行里的单独更新按钮：只更新这一个插件/Mod。"""
+        self._apply_addon_updates(info, [update])
 
     def _apply_addon_updates(self, info: ServerInfo, updates) -> None:
         updates = list(updates or [])
@@ -2933,6 +3012,7 @@ class ServerPage(QWidget):
     ) -> None:
         if success:
             self._mark_preset_custom()
+            self._addon_updates.clear()
         self.refresh_addons()
         self.main.toast(message, "success" if success else "error")
         if success and info.folder in self._processes:

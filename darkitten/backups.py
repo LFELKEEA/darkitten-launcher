@@ -799,6 +799,10 @@ def delete_entry(entry: BackupEntry, recycle: Callable[[Path], None] = recycle_p
     if not path.exists():
         return False
     recycle(path)
+    if path.exists():
+        raise BackupError(
+            f"「{entry.title}」没有真正移入回收站，可能正被其他程序占用"
+        )
     return True
 
 

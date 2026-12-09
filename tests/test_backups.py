@@ -249,6 +249,20 @@ class BackupTests(unittest.TestCase):
         self.assertFalse(first.exists())
         self.assertFalse(second.exists())
 
+    def test_delete_entry_reports_when_path_survives(self) -> None:
+        folder = self.game_dir / ".dkl-mod-backups" / "stuck"
+        folder.mkdir(parents=True)
+        entry = backups.BackupEntry(
+            kind="ai_game",
+            path=folder,
+            title="卡住的备份",
+            target="x",
+            created_at=0,
+        )
+        with self.assertRaises(backups.BackupError):
+            backups.delete_entry(entry, recycle=lambda _path: None)
+        self.assertTrue(folder.exists())
+
     def test_scan_launcher_backup(self) -> None:
         app_dir = self.root / "app"
         update = app_dir / "updates" / "backup-1.0.0-20260101-000000" / "darkitten"

@@ -439,6 +439,7 @@ class HomePage(QWidget):
         self._game_versions = versions
 
         had_selection = self._selected
+        previous = str(self.main.config.last_version or "")
         if versions:
             valid_ids = {v.id for v in versions}
             target = had_selection if had_selection in valid_ids else ""
@@ -446,6 +447,12 @@ class HomePage(QWidget):
                 target = self.main.config.last_version
             if not target:
                 target = versions[0].id
+            if previous and previous not in valid_ids:
+                shown = self.main.config.version_name(target) or target
+                self.main.toast(
+                    f"找不到上次玩的版本「{previous}」，已切换到「{shown}」",
+                    "info",
+                )
             self._selected = target
             self.main.selected_version = target
             self.main.config.last_version = target

@@ -44,6 +44,13 @@ def _java_roots() -> list[Path]:
         Path(os.environ.get("APPDATA", Path.home())) / ".minecraft/runtime",
     ]
     roots.extend(candidates)
+    try:
+        from .config import APP_DIR
+
+        # 启动器自己下载的 Java 运行环境。
+        roots.append(APP_DIR / "runtime")
+    except Exception:
+        pass
     return roots
 
 

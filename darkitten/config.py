@@ -16,7 +16,7 @@ APP_SHORT_NAME = "DKL"
 APP_TAGLINE = "恶魔小猫的秘密基地"
 APP_AUTHOR = "LFELKEEA"
 APP_EMAIL = "lfel278623@outlook.com"
-APP_VERSION = "1.23.2"
+APP_VERSION = "1.23.3"
 APP_ID = "DarkittenLauncher"
 DEFAULT_UPDATE_URL = "https://lfelkeea.github.io/darkitten-launcher/update.json"
 
@@ -233,6 +233,58 @@ class Config:
 
     def version_name(self, version_id: str) -> str:
         return str(self.version_names.get(str(version_id or "")) or "").strip()
+
+    def migrate_version_keys(self, version_ids) -> bool:
+        """版本目录被改名后，把还认得出来的旧设置迁移到新目录名上。
+
+        某些版本（尤其是整合包）被重命名后，自定义名称、内存、JVM 参数和
+        Mod 方案还挂在旧名字上。这里按“旧名字和新目录名互为前缀且唯一”的
+        规则迁移；匹配不唯一时宁可不迁移，避免张冠李戴。
+        """
+        ids = {str(item) for item in version_ids or [] if str(item)}
+        if not ids:
+            return False
+        changed = False
+        for attr in (
+            "version_names",
+            "version_memory",
+            "version_jvm_args",
+            "version_mod_presets",
+            "version_loaders",
+        ):
+            mapping = getattr(self, attr, None)
+            if not isinstance(mapping, dict) or not mapping:
+                continue
+            stale = [key for key in mapping if str(key) not in ids]
+            if not stale:
+                continue
+            # 更长的旧名字更具体，优先让它占用目标。
+            stale.sort(key=lambda key: len(str(key)), reverse=True)
+            moves: dict[str, str] = {}
+            taken = {key for key in mapping if str(key) in ids}
+            for key in stale:
+                key_text = str(key)
+                if not key_text.strip():
+                    continue
+                candidates = [
+                    vid
+                    for vid in ids
+                    if vid != key_text
+                    and (
+                        vid.startswith(key_text)
+                        or key_text.startswith(vid)
+                    )
+                ]
+                if len(candidates) != 1:
+                    continue
+                target = candidates[0]
+                if target in taken or target in moves.values():
+                    continue
+                moves[key_text] = target
+            for old, new in moves.items():
+                mapping[new] = mapping.pop(old)
+                changed = True
+        return changed
 
     def set_version_name(self, version_id: str, name: str) -> None:
         version_id = str(version_id or "").strip()

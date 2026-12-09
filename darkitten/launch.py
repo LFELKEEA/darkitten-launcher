@@ -176,17 +176,39 @@ def _ignore_client_jar(args: list[str], jar_name: str) -> list[str]:
 
 
 def _java_info_for(
-    required_major: int, cfg: Config, installs: list[JavaInfo] | None = None
+    required_major: int,
+    cfg: Config,
+    installs: list[JavaInfo] | None = None,
+    provider: Callable[[int], JavaInfo | None] | None = None,
 ) -> JavaInfo:
     pool = installs
     if not pool:
         pool = detect_java_installs(cfg.java_path)
     chosen = pick_java(pool, required_major, cfg.java_path) if pool else None
+    too_low = bool(
+        chosen is not None
+        and required_major
+        and chosen.major
+        and chosen.major < required_major
+    )
+    if (chosen is None or too_low) and provider is not None:
+        # 没有可用的 Java 时让调用方去下载一个（启动器自带的运行时目录）。
+        try:
+            auto = provider(required_major)
+        except Exception:
+            auto = None
+        if auto is not None and (
+            not required_major or not auto.major or auto.major >= required_major
+        ):
+            return auto
     if chosen is None:
         raise LaunchError(
-            "没有找到可用的 Java。请到“设置”中选择 java.exe，或安装 Java 运行环境。"
+            "没有找到可用的 Java，自动下载也没有成功。"
+            "请到“设置”中选择 java.exe，或手动安装 Java 运行环境。"
+            if provider is not None
+            else "没有找到可用的 Java。请到“设置”中选择 java.exe，或安装 Java 运行环境。"
         )
-    if required_major and chosen.major and chosen.major < required_major:
+    if too_low:
         raise LaunchError(
             f"该版本需要 Java {required_major} 或更高版本，"
             f"当前选择的是 Java {chosen.major}。请到设置中切换 Java。"
@@ -249,6 +271,7 @@ def prepare_launch(
     singleplayer_world: str = "",
     instance_id: str = "",
     status_cb: Callable[[str], None] | None = None,
+    java_provider: Callable[[int], JavaInfo | None] | None = None,
 ) -> LaunchPlan:
     game_dir = Path(game_dir)
     # version_id 决定用哪套加载器/依赖启动；instance_id 决定存档、Mod、
@@ -296,7 +319,9 @@ def prepare_launch(
     if missing:
         raise MissingFilesError(missing)
 
-    java = java_info or _java_info_for(resolved.java_major, cfg, installs)
+    java = java_info or _java_info_for(
+        resolved.java_major, cfg, installs, java_provider
+    )
     early_warnings: list[str] = []
     if resolved.java_major and resolved.java_major <= 8 and java.major > 8:
         early_warnings.append(

@@ -1008,6 +1008,7 @@ class ModsPage(QWidget):
                 widget.deleteLater()
 
         if not self._mods:
+            self.holder.setMinimumHeight(0)
             self.empty.setVisible(True)
             self.scroll.setVisible(False)
             self._sync_batch_bar()
@@ -1016,12 +1017,20 @@ class ModsPage(QWidget):
         self.scroll.setVisible(True)
 
         if not visible:
+            self.holder.setMinimumHeight(0)
             hint = QLabel("没有匹配的 Mod")
             hint.setObjectName("Muted")
             hint.setAlignment(Qt.AlignCenter)
             self.list_layout.insertWidget(0, hint)
             self._sync_batch_bar()
             return
+
+        # 行是固定高度，先把整张列表需要的高度占住。否则分批插入时
+        # 滚动条反复出现/消失，视口宽度来回变化，整页看起来在抖。
+        spacing = self.list_layout.spacing()
+        self.holder.setMinimumHeight(
+            len(visible) * 82 + max(0, len(visible) - 1) * spacing
+        )
 
         self.update_all_btn.setVisible(bool(self._updates))
         if self._updates:

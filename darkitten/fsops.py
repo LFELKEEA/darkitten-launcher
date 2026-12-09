@@ -28,6 +28,12 @@ if sys.platform == "win32":
 def _recycle_windows(path: Path) -> None:
     if not hasattr(ctypes, "windll"):
         raise RecycleError("当前系统不支持回收站删除")
+    # SHFileOperation 走 shell COM，在线程里调用前需要初始化 COM，
+    # 否则会触发 RPC_E_CANTCALLOUTININPUTSYNCCALL 并让进程直接崩溃。
+    try:
+        ctypes.windll.ole32.CoInitializeEx(None, 0x2)  # APARTMENTTHREADED
+    except Exception:
+        pass
     shell = ctypes.windll.shell32
     operation = _SHFILEOPSTRUCTW()
     operation.hwnd = None
@@ -45,6 +51,22 @@ def _recycle_windows(path: Path) -> None:
         raise RecycleError(f"移入回收站失败（错误码 {result}）")
     if operation.fAnyOperationsAborted:
         raise RecycleError("移入回收站操作被中止")
+    if path.exists():
+        raise RecycleError("移入回收站后文件仍然存在，可能被其他程序占用")
+
+
+def _recycle_with_qt(path: Path) -> bool:
+    """用 Qt 的回收站实现；在 Qt 工作线程里调用是安全的。"""
+    try:
+        from PySide6.QtCore import QFile
+    except Exception:
+        return False
+    try:
+        if not QFile.moveToTrash(os.fspath(path)):
+            return False
+    except Exception:
+        return False
+    return not path.exists()
 
 
 def recycle_path(path: Path | str) -> None:
@@ -52,6 +74,9 @@ def recycle_path(path: Path | str) -> None:
     target = Path(path)
     if not target.exists():
         raise RecycleError(f"路径不存在：{target}")
+    # 优先走 Qt：SHFileOperationW 在 Qt 后台线程里会触发 RPC 错误并闪退。
+    if _recycle_with_qt(target):
+        return
     if sys.platform == "win32":
         _recycle_windows(target)
         return
@@ -63,3 +88,5 @@ def recycle_path(path: Path | str) -> None:
         raise RecycleError(
             "当前系统未安装 send2trash，无法安全地移入回收站"
         ) from exc
+    if target.exists():
+        raise RecycleError("移入回收站后文件仍然存在，可能被其他程序占用")

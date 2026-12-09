@@ -35,6 +35,47 @@ class VersionNameTests(unittest.TestCase):
         config.set_version_name("  ", "名字")
         self.assertEqual(config.version_names, {})
 
+    def test_migrate_renamed_version_keys(self):
+        config = Config()
+        config.version_names["宝可梦"] = "Pixelmon"
+        config.version_memory["PHS-v3.2"] = 8192
+        config.version_jvm_args["自然之需YSM兼容整合1.6.2+2.1.0"] = "-XX:+UseG1GC"
+        changed = config.migrate_version_keys(
+            {
+                "PHS-v3.2（fabric1.21.11）整合包",
+                "自然之需YSM兼容整合",
+                "1.21.11",
+            }
+        )
+        self.assertTrue(changed)
+        self.assertEqual(
+            config.version_name("PHS-v3.2（fabric1.21.11）整合包"), ""
+        )
+        self.assertEqual(
+            config.version_memory["PHS-v3.2（fabric1.21.11）整合包"], 8192
+        )
+        self.assertEqual(
+            config.version_jvm_args["自然之需YSM兼容整合"], "-XX:+UseG1GC"
+        )
+        # 认不出来的名字保持原样，不强行塞给别的版本。
+        self.assertEqual(config.version_names["宝可梦"], "Pixelmon")
+
+    def test_migrate_prefers_longer_stale_key(self):
+        config = Config()
+        config.version_memory["PHS"] = 7168
+        config.version_memory["PHS-v3.2"] = 8192
+        config.migrate_version_keys({"PHS-v3.2（fabric1.21.11）整合包"})
+        self.assertEqual(
+            config.version_memory["PHS-v3.2（fabric1.21.11）整合包"], 8192
+        )
+        self.assertIn("PHS", config.version_memory)
+
+    def test_migrate_skips_ambiguous_match(self):
+        config = Config()
+        config.version_names["1.21"] = "旧版本"
+        config.migrate_version_keys({"1.21.1", "1.21.4"})
+        self.assertEqual(config.version_names, {"1.21": "旧版本"})
+
 
 if __name__ == "__main__":
     unittest.main()

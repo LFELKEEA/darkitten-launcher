@@ -1400,6 +1400,9 @@ class MainWindow(QWidget):
 
     def refresh_versions(self) -> None:
         self.versions = scan_versions(self.config.game_path)
+        # 版本目录被重命名后，把还能认出来的自定义名称、内存等设置迁移过去。
+        if self.config.migrate_version_keys({item.id for item in self.versions}):
+            self.config.save()
         self._repair_loader_bindings()
         games = list_game_versions(self.versions)
         ids = {v.id for v in games}
@@ -3159,6 +3162,18 @@ class MainWindow(QWidget):
 
         for warning in plan.warnings:
             self.log(warning)
+
+        # 启动过程中如果自动下载了 Java，把它加入已检测列表，
+        # 设置页和之后的启动都能直接复用。
+        try:
+            java = getattr(plan, "java", None)
+            if java is not None and not any(
+                item.path == java.path for item in self.java_installs
+            ):
+                self.java_installs.append(java)
+                self.java_installs_changed.emit(self.java_installs)
+        except Exception:
+            pass
 
         version = self._launch_version or self.selected_version
         profile_id = self._launch_profile_id or version
