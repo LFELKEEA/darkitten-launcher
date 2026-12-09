@@ -90,6 +90,12 @@ def source_include(relative: Path) -> bool:
         return False
     if relative.name in EXCLUDED_NAMES:
         return False
+    # 配置备份同样可能带账户信息，不能随源码包分发。
+    if relative.name.startswith("config.json."):
+        return False
+    # 仓库根目录的 _ 开头文件是排查用临时产物，不进发布包。
+    if len(relative.parts) == 1 and relative.name.startswith("_"):
+        return False
     if relative.suffix.lower() in (".pyc", ".pyo", ".log"):
         return False
     if relative.parts and relative.parts[0] == "qa" and relative.suffix.lower() == ".png":

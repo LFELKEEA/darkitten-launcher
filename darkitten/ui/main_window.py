@@ -284,6 +284,9 @@ class MainWindow(QWidget):
             or "Steve"
         )
         self.versions = scan_versions(self.config.game_path)
+        # 启动时就迁移版本改名后遗留的设置，不能等到下次刷新版本才处理。
+        if self.config.migrate_version_keys({item.id for item in self.versions}):
+            self.config.save()
         self._repair_loader_bindings()
         self.selected_version = ""
         games = list_game_versions(self.versions)

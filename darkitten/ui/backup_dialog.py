@@ -109,6 +109,26 @@ def _muted(text: str) -> QLabel:
     return label
 
 
+def _notify_toast(main, message: str, kind: str = "info") -> None:
+    """找到真正带 toast 的对象。
+
+    备份管理是从设置页打开的，对话框拿到的 main 是 SettingsPage，
+    它没有 toast，直接调用会抛 AttributeError 让整个启动器退出。
+    """
+    target = main
+    for _ in range(3):
+        if target is None:
+            return
+        callback = getattr(target, "toast", None)
+        if callable(callback):
+            try:
+                callback(message, kind)
+            except Exception:
+                pass
+            return
+        target = getattr(target, "main", None)
+
+
 class _BackupRow(QFrame):
     def __init__(
         self,
@@ -387,12 +407,12 @@ class BackupManagerDialog(StyledDialog):
         self._restore_worker = None
         self._set_busy(False)
         self.status_label.setText(message)
-        if self.main is not None:
-            if success:
-                self.main.toast(message, "success")
-            else:
-                self.main.toast(f"还原失败：{message}", "error")
+        # 先刷新列表：提示只是锦上添花，不能因为提示失败挡住刷新。
         self._reload()
+        if success:
+            _notify_toast(self.main, message, "success")
+        else:
+            _notify_toast(self.main, f"还原失败：{message}", "error")
 
     # ------------------------------------------------------------------
     def _delete_selected(self) -> None:
@@ -439,9 +459,9 @@ class BackupManagerDialog(StyledDialog):
         self._delete_worker = None
         self._set_busy(False)
         self.status_label.setText(message)
-        if self.main is not None:
-            self.main.toast(message, "success" if success else "error")
+        # 先刷新列表，删除失败时也能把残留项重新扫描出来。
         self._reload()
+        _notify_toast(self.main, message, "success" if success else "error")
 
     def _set_busy(self, busy: bool) -> None:
         self.refresh_btn.setEnabled(not busy)
