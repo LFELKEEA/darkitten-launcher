@@ -494,10 +494,6 @@ QWidget {{
     border: 1px solid {c['border']};
     border-radius: 11px;
 }}
-QWidget#SettingsNav {{
-    background: {c['card']};
-    border-right: 1px solid {c['border']};
-}}
 #FeedbackRow {{
     background: {c['card2']};
     border: 1px solid {c['border']};

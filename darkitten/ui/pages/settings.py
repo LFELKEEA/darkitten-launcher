@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QColorDialog,
     QComboBox,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -55,7 +56,6 @@ from ..snapshot_dialog import SnapshotDialog
 from ..widgets import (
     Card,
     ChibiCompanion,
-    NavButton,
     SegmentedControl,
     Switch,
     badge,
@@ -123,67 +123,71 @@ class SettingsPage(QWidget):
     # ------------------------------------------------------------------
     def _build(self) -> None:
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(0)
+        outer.setContentsMargins(22, 18, 22, 16)
+        outer.setSpacing(12)
 
         header = QHBoxLayout()
-        header.setContentsMargins(22, 18, 22, 2)
         titles = QVBoxLayout()
         titles.setSpacing(2)
         title = QLabel("猫猫的窝")
         title.setObjectName("PageTitle")
-        sub = QLabel("左边选一项，改完自动保存，不用按保存键。")
+        sub = QLabel(
+            "账户、游戏设置、外观和启动器分四个标签，改完自动保存，不用按保存键。"
+        )
         sub.setObjectName("Muted")
+        sub.setWordWrap(True)
         titles.addWidget(title)
         titles.addWidget(sub)
         header.addLayout(titles, 1)
         header.addWidget(ChibiCompanion(60, "settings"), 0, Qt.AlignTop)
         outer.addLayout(header)
 
-        body = QHBoxLayout()
-        body.setContentsMargins(0, 0, 0, 0)
-        body.setSpacing(0)
-        outer.addLayout(body, 1)
-
-        self.section_nav = QWidget()
-        self.section_nav.setObjectName("SettingsNav")
-        self.section_nav.setAttribute(Qt.WA_StyledBackground, True)
-        self.section_nav.setFixedWidth(172)
-        nav_layout = QVBoxLayout(self.section_nav)
-        nav_layout.setContentsMargins(12, 10, 4, 16)
-        nav_layout.setSpacing(4)
-
-        self.section_stack = QStackedWidget()
-        self._sections: dict[str, tuple[NavButton, QScrollArea]] = {}
-
+        # 八类合并成四类：行为优化并进「游戏与存档」，诊断并进「启动器」，
+        # 下载更新和关于也归到「启动器」。沿用助手页的顶部标签切换，
+        # 内容占满整行宽度，每页都有两张以上的卡，不再出现空荡荡的分区。
         groups = (
-            ("account", "游戏账户", "user", [self._build_account_card()]),
-            ("game", "游戏与性能", "cube", [self._build_game_card()]),
-            ("appearance", "外观与背景", "image", [self._build_appearance_card()]),
-            ("download", "下载与更新", "download", [self._build_launcher_card()]),
-            ("behavior", "行为与优化", "settings", [self._build_behavior_card()]),
-            ("data", "数据与备份", "package", [self._build_snapshot_card()]),
-            ("support", "诊断与支持", "heart", [self._build_diagnostics_card()]),
             (
-                "about",
-                "关于与开发者",
-                "paw",
-                [self._build_about_card(), self._build_developer_card()],
+                "account",
+                "账户",
+                [self._build_account_card(), self._build_login_card()],
+            ),
+            (
+                "game",
+                "游戏设置",
+                [
+                    self._build_game_card(),
+                    self._build_snapshot_card(),
+                    self._build_behavior_card(),
+                ],
+            ),
+            (
+                "appearance",
+                "外观与背景",
+                [self._build_appearance_card()],
+            ),
+            (
+                "launcher",
+                "启动器",
+                [
+                    self._build_launcher_card(),
+                    self._build_diagnostics_card(),
+                    self._build_about_card(),
+                    self._build_developer_card(),
+                ],
             ),
         )
-        accent = colors()["accent"]
-        for key, label, icon_name, cards in groups:
-            button = NavButton(label, icon_name, accent)
-            button.setFixedHeight(36)
-            button.clicked.connect(lambda _=False, name=key: self.show_section(name))
-            nav_layout.addWidget(button)
+
+        self.tabs = SegmentedControl()
+        self.section_stack = QStackedWidget()
+        self._sections: dict[str, QScrollArea] = {}
+        for key, label, cards in groups:
+            self.tabs.add_item(label, key)
             page = self._make_page(cards)
             self.section_stack.addWidget(page)
-            self._sections[key] = (button, page)
-        nav_layout.addStretch(1)
-
-        body.addWidget(self.section_nav)
-        body.addWidget(self.section_stack, 1)
+            self._sections[key] = page
+        self.tabs.changed.connect(self.show_section)
+        outer.addWidget(self.tabs, 0, Qt.AlignLeft)
+        outer.addWidget(self.section_stack, 1)
 
         self.show_section("account")
         self.refresh_account()
@@ -191,32 +195,41 @@ class SettingsPage(QWidget):
         self.refresh_update_state()
 
     def _make_page(self, cards: list[QWidget]) -> QScrollArea:
-        """每个分类单独一个滚动区，切换分类时各自的滚动位置互不影响。"""
+        """每个分类一个滚动区，切换标签时各自的滚动位置互不影响。"""
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setFrameShape(QFrame.NoFrame)
         container = QWidget()
         scroll.setWidget(container)
         layout = QVBoxLayout(container)
-        layout.setContentsMargins(18, 8, 22, 22)
-        layout.setSpacing(14)
+        layout.setContentsMargins(0, 2, 4, 10)
+        layout.setSpacing(12)
         for card in cards:
             layout.addWidget(card)
         layout.addStretch(1)
         return scroll
 
+    _SECTION_ALIASES = {
+        "download": "launcher",
+        "behavior": "game",
+        "support": "launcher",
+        "about": "launcher",
+        "data": "game",
+    }
+
     def show_section(self, key: str) -> None:
-        """切到指定分类；供侧边栏和外部快捷动作调用。"""
-        entry = self._sections.get(key)
-        if entry is None:
+        """切到指定分类；供顶部标签和外部快捷动作调用。"""
+        key = self._SECTION_ALIASES.get(key, key)
+        page = self._sections.get(key)
+        if page is None:
             return
         self._current_section = key
-        for name, (button, _page) in self._sections.items():
-            button.set_active(name == key)
-        self.section_stack.setCurrentWidget(entry[1])
+        self.tabs.set_value(key)
+        self.section_stack.setCurrentWidget(page)
 
     def refresh_theme(self) -> None:
-        """换主题后重新取强调色，选中项的高亮不会留在旧配色上。"""
+        """换主题后重新选中当前分类，标签的选中态跟随新配色。"""
         self.show_section(getattr(self, "_current_section", "account"))
 
     def _card_header(self, title: str, subtitle: str = "") -> QVBoxLayout:
@@ -270,13 +283,13 @@ class SettingsPage(QWidget):
     def _build_account_card(self) -> QWidget:
         card = Card()
         layout = QVBoxLayout(card)
-        layout.setContentsMargins(20, 16, 20, 12)
+        layout.setContentsMargins(20, 16, 20, 14)
         layout.setSpacing(0)
 
         header = QHBoxLayout()
         header.addLayout(
             self._card_header(
-                "游戏账户",
+                "当前账户",
                 "Microsoft 正版和 LittleSkin 都可以作为当前游戏账户，"
                 "登录后启动游戏会直接使用这个角色。",
             ),
@@ -303,6 +316,69 @@ class SettingsPage(QWidget):
         info_layout.addLayout(texts, 1)
         layout.addWidget(info)
         layout.addWidget(hline())
+
+        buttons = QWidget()
+        button_layout = QHBoxLayout(buttons)
+        button_layout.setContentsMargins(0, 0, 0, 0)
+        button_layout.setSpacing(8)
+        self.login_btn = QPushButton("邮箱登录")
+        self.login_btn.setObjectName("Primary")
+        self.login_btn.setCursor(Qt.PointingHandCursor)
+        self.login_btn.setIcon(icons.icon("user", "#FFFFFF", 15))
+        self.login_btn.setToolTip(
+            "打开系统浏览器，用 Microsoft 邮箱登录，授权完成后自动返回"
+        )
+        self.login_btn.clicked.connect(self._login_microsoft)
+        self.verify_btn = QPushButton("验证码登录")
+        self.verify_btn.setObjectName("Ghost")
+        self.verify_btn.setCursor(Qt.PointingHandCursor)
+        self.verify_btn.setToolTip("浏览器无法跳回启动器时，可改用设备验证码登录")
+        self.verify_btn.clicked.connect(self._login_device_code)
+        self.logout_btn = QPushButton("退出登录")
+        self.logout_btn.setObjectName("Ghost")
+        self.logout_btn.setCursor(Qt.PointingHandCursor)
+        self.logout_btn.clicked.connect(self._logout_account)
+        self.littleskin_btn = QPushButton("LittleSkin 登录")
+        self.littleskin_btn.setObjectName("Ghost")
+        self.littleskin_btn.setCursor(Qt.PointingHandCursor)
+        self.littleskin_btn.setIcon(icons.icon("globe", colors()["text2"], 15))
+        self.littleskin_btn.setToolTip(
+            "使用 LittleSkin 账号登录，并把该角色设为当前游戏账户"
+        )
+        self.littleskin_btn.clicked.connect(self._login_littleskin)
+        skin_btn = QPushButton("管理皮肤")
+        skin_btn.setObjectName("Ghost")
+        skin_btn.setCursor(Qt.PointingHandCursor)
+        skin_btn.setIcon(icons.icon("shirt", colors()["text2"], 15))
+        skin_btn.clicked.connect(lambda: self.main.switch_page("skin"))
+        button_layout.addWidget(self.login_btn)
+        button_layout.addWidget(self.verify_btn)
+        button_layout.addWidget(self.logout_btn)
+        button_layout.addWidget(self.littleskin_btn)
+        button_layout.addWidget(skin_btn)
+        layout.addWidget(
+            self._row(
+                "账户操作",
+                "Microsoft 登录会在系统浏览器中完成；LittleSkin 登录后直接使用"
+                "该角色启动游戏。离线名称仅在未登录时生效。",
+                buttons,
+            )
+        )
+        return card
+
+    def _build_login_card(self) -> QWidget:
+        card = Card()
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(20, 16, 20, 12)
+        layout.setSpacing(0)
+        layout.addLayout(
+            self._card_header(
+                "Microsoft 登录参数",
+                "邮箱用来预填官方登录页，客户端 ID 决定正版登录还是旧版验证码登录；"
+                "两项都只保存在本机。",
+            )
+        )
+        layout.addSpacing(4)
 
         self.email_edit = QLineEdit(self.main.config.microsoft_email)
         self.email_edit.setMinimumWidth(300)
@@ -356,55 +432,6 @@ class SettingsPage(QWidget):
         self.legacy_note.setContentsMargins(0, 0, 0, 8)
         self.legacy_note.setVisible(False)
         layout.addWidget(self.legacy_note)
-        layout.addWidget(hline())
-
-        buttons = QWidget()
-        button_layout = QHBoxLayout(buttons)
-        button_layout.setContentsMargins(0, 0, 0, 0)
-        button_layout.setSpacing(8)
-        self.login_btn = QPushButton("邮箱登录")
-        self.login_btn.setObjectName("Primary")
-        self.login_btn.setCursor(Qt.PointingHandCursor)
-        self.login_btn.setIcon(icons.icon("user", "#FFFFFF", 15))
-        self.login_btn.setToolTip(
-            "打开系统浏览器，用 Microsoft 邮箱登录，授权完成后自动返回"
-        )
-        self.login_btn.clicked.connect(self._login_microsoft)
-        self.verify_btn = QPushButton("验证码登录")
-        self.verify_btn.setObjectName("Ghost")
-        self.verify_btn.setCursor(Qt.PointingHandCursor)
-        self.verify_btn.setToolTip("浏览器无法跳回启动器时，可改用设备验证码登录")
-        self.verify_btn.clicked.connect(self._login_device_code)
-        self.logout_btn = QPushButton("退出登录")
-        self.logout_btn.setObjectName("Ghost")
-        self.logout_btn.setCursor(Qt.PointingHandCursor)
-        self.logout_btn.clicked.connect(self._logout_account)
-        self.littleskin_btn = QPushButton("LittleSkin 登录")
-        self.littleskin_btn.setObjectName("Ghost")
-        self.littleskin_btn.setCursor(Qt.PointingHandCursor)
-        self.littleskin_btn.setIcon(icons.icon("globe", colors()["text2"], 15))
-        self.littleskin_btn.setToolTip(
-            "使用 LittleSkin 账号登录，并把该角色设为当前游戏账户"
-        )
-        self.littleskin_btn.clicked.connect(self._login_littleskin)
-        skin_btn = QPushButton("管理皮肤")
-        skin_btn.setObjectName("Ghost")
-        skin_btn.setCursor(Qt.PointingHandCursor)
-        skin_btn.setIcon(icons.icon("shirt", colors()["text2"], 15))
-        skin_btn.clicked.connect(lambda: self.main.switch_page("skin"))
-        button_layout.addWidget(self.login_btn)
-        button_layout.addWidget(self.verify_btn)
-        button_layout.addWidget(self.logout_btn)
-        button_layout.addWidget(self.littleskin_btn)
-        button_layout.addWidget(skin_btn)
-        layout.addWidget(
-            self._row(
-                "账户操作",
-                "Microsoft 登录会在系统浏览器中完成；LittleSkin 登录后直接使用"
-                "该角色启动游戏。离线名称仅在未登录时生效。",
-                buttons,
-            )
-        )
 
         help_label = QLabel(
             "首次使用：在 Azure 门户免费注册一个应用，添加平台“移动和桌面应用程序”，"
@@ -416,7 +443,7 @@ class SettingsPage(QWidget):
         )
         help_label.setObjectName("Tiny")
         help_label.setWordWrap(True)
-        help_label.setContentsMargins(0, 4, 0, 8)
+        help_label.setContentsMargins(0, 8, 0, 4)
         layout.addWidget(help_label)
         return card
 

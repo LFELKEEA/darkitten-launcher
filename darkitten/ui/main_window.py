@@ -2507,15 +2507,15 @@ class MainWindow(QWidget):
             self.open_download_tasks()
         elif command_id == "snapshot":
             self.switch_page("settings")
-            self.settings_page.show_section("data")
+            self.settings_page.show_section("game")
             self.settings_page._create_snapshot()
         elif command_id == "diagnostics-bundle":
             self.switch_page("settings")
-            self.settings_page.show_section("support")
+            self.settings_page.show_section("launcher")
             self.settings_page._create_diagnostics()
         elif command_id == "diagnostics-copy":
             self.switch_page("settings")
-            self.settings_page.show_section("support")
+            self.settings_page.show_section("launcher")
             self.settings_page._copy_diagnostics()
         elif command_id == "check-update":
             self.check_for_updates(manual=True)
