@@ -1,14 +1,14 @@
 {
   "name": "Darkitten Mod Agent",
-  "version": "3.8.0",
-  "released": "2026-11-22",
+  "version": "3.9.1",
+  "released": "2026-12-10",
   "kind": "online",
   "policy": "online-first",
-  "download_url": "downloads/DarkittenModAgent-3.8.0.zip",
+  "download_url": "https://github.com/LFELKEEA/darkitten-mod-agent/releases/download/mod-agent-v3.9.1/DarkittenModAgent-3.9.1.zip",
   "page_url": "https://lfelkeea.github.io/darkitten-launcher/",
   "bootstrap_url": "https://lfelkeea.github.io/darkitten-launcher/mod_agent_bootstrap.json",
-  "sha256": "9c7c0a3ae1dfffc8b6a4d69307673595bb18ae92efed342a4561faa4f7d60aa5",
-  "size": 63720847,
+  "sha256": "c1522df3c6466671218418bed36e1bb4d14060377134686a5fd48c4e080a6e3e",
+  "size": 64233955,
   "bundled": [],
   "online_resources": [
     {
@@ -61,15 +61,10 @@
     }
   ],
   "notes": [
-    "完成闸门：本轮写过需要编译的文件后，必须有一次成功的 build 才能收尾；编译未通过时会明确写「未完成：编译未通过」并附结构化错误，不再只靠一句“完成了”结束任务。关闭自动编译时会明确提示尚未验证。",
-    "studio_generate 生成后默认直接执行 Gradle build（可传 build=false 关闭），结果里直接带编译错误，并同步记录内核构建状态。",
-    "方块贴图：未知样式改为报错并列出可用样式；重写深板岩、黏土、木板、水晶、黑曜石、蘑菇柄等样式，去掉周期性条纹与接近纯黑的问题；validate 增加亮度跨度警告。",
-    "物品贴图：修正立体倒角对亮面/暗面的判断，细长物品不再被描边吃掉；纯方块物品改用三面立方体图标；按物品名推断类别，避免把 stone 这类名字误当成方块样式。",
-    "实体模型与贴图对齐：人形、四足和自定义 boxes 共用同一张 UV 表，新增四足 UV 布局；图集按原版 64×64 绘制后再缩放到目标尺寸，超出图集的方块不再采样到空白区域。",
-    "UV 与导出：导出 Java 模型时按 texture_size 把像素 UV 转成 0–16；实体模型导出到 geo/*.geo.json（GeckoLib），不再错误写成方块模型。",
-    "人工自由建模：模型编辑器支持旋转 X/Y/Z、轴心、外扩；3D 预览按旋转后的八个角点渲染、背面剔除和取景；支持镜像 X、阵列复制、新建空白模型；三种格式都能读写旋转/轴心/外扩。",
-    "模型库新增「新建空白模型」，可以从零搭模型；空白模式保存前不改动原文件，空列表会阻止保存。",
-    "回归测试新增旋转/轴心/外扩往返、镜像与阵列、完成闸门、关闭自动编译提示等用例；全量 631 项测试通过。",
-    "继续保持在线优先：JDK、Gradle、版本目录、MDK、sources 与参考模组全部按需从官方源或国内镜像拉取，发行包不内置这些内容。"
+    "源码编辑后缓存失效：任何源码、资源或构建文件改动都会清空 build / 单元测试 / runtime / lint 结果，受影响任务与下游验收、打包全部重置，不能再拿旧证据收尾。",
+    "任务图严格校验：重复或空任务 ID、自依赖、引用不存在的依赖都会抛 WorkflowDependencyError，非法任务图不能产生 ready tasks。",
+    "runtime 验证改为强制门禁：适用 feature 与 verify 任务的运行时检查为阻塞项，缺失结果不再视为成功交付，不支持时明确标记未验证。",
+    "禁止 Agent 伪造用户确认：manual_ok / force 必须由内部调用者显式 user_confirmed 才生效，Agent 工具路由不暴露该能力。",
+    "验证：dma 与 tests 编译通过；内核与工作流目标测试 71 项通过；全量 663 项测试通过。"
   ]
 }
