@@ -1,14 +1,14 @@
 {
   "name": "Darkitten Mod Agent",
-  "version": "3.9.1",
+  "version": "3.9.2",
   "released": "2026-12-10",
   "kind": "online",
   "policy": "online-first",
-  "download_url": "https://github.com/LFELKEEA/darkitten-mod-agent/releases/download/mod-agent-v3.9.1/DarkittenModAgent-3.9.1.zip",
+  "download_url": "https://github.com/LFELKEEA/darkitten-mod-agent/releases/download/mod-agent-v3.9.2/DarkittenModAgent-3.9.2.zip",
   "page_url": "https://lfelkeea.github.io/darkitten-launcher/",
   "bootstrap_url": "https://lfelkeea.github.io/darkitten-launcher/mod_agent_bootstrap.json",
-  "sha256": "c1522df3c6466671218418bed36e1bb4d14060377134686a5fd48c4e080a6e3e",
-  "size": 64233955,
+  "sha256": "1d77b7e2b4e6da6df9286084ab6dbe027da214f3dccb8749979a57175a388c98",
+  "size": 64251721,
   "bundled": [],
   "online_resources": [
     {
@@ -61,10 +61,10 @@
     }
   ],
   "notes": [
-    "源码编辑后缓存失效：任何源码、资源或构建文件改动都会清空 build / 单元测试 / runtime / lint 结果，受影响任务与下游验收、打包全部重置，不能再拿旧证据收尾。",
-    "任务图严格校验：重复或空任务 ID、自依赖、引用不存在的依赖都会抛 WorkflowDependencyError，非法任务图不能产生 ready tasks。",
-    "runtime 验证改为强制门禁：适用 feature 与 verify 任务的运行时检查为阻塞项，缺失结果不再视为成功交付，不支持时明确标记未验证。",
-    "禁止 Agent 伪造用户确认：manual_ok / force 必须由内部调用者显式 user_confirmed 才生效，Agent 工具路由不暴露该能力。",
-    "验证：dma 与 tests 编译通过；内核与工作流目标测试 71 项通过；全量 663 项测试通过。"
+    "运行时验收默认 fail closed：工程没有可执行 GameTest 时返回未验证并阻断交付，--allow-unverified 只放行“完全缺少测试”，TODO/恒真/无断言不能绕过。",
+    "新增 GameTest 质量门禁：按 .mcmod/testgen-manifest.json 校验测试文件、注解、TODO 与断言，拒绝恒真/自证断言，JUnit 测试同样检查；注释里的 @GameTest 不算测试。",
+    "testgen 接线 Fabric / Forge / NeoForge 的 GameTest 执行：Fabric 使用 Yarn 映射与 fabric-gametest entrypoint，Forge / NeoForge 通过 RegisterGameTestsEvent；item / block / entity 生成精确注册 ID 断言，其它功能生成显式 TODO 失败测试。",
+    "运行时报告新增结构化 diagnostics 与日志尾部；studio_verify 同时跑 GameTest 与服务端冒烟并写 verify-acceptance.json，package 增加发布前门禁；game_playtest 支持 entity_id，缺失 Mod 实体不再回退原版僵尸。",
+    "验证：dma 与 tests 编译通过；新增 runtime 验收 31 项、目标 106 项、全量 694 项测试通过。"
   ]
 }
