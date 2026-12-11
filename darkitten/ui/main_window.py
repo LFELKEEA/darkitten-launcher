@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import ctypes
 import os
 import sys
@@ -35,7 +36,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..accounts import Account
+from ..accounts import (
+    Account,
+    account_key,
+    load_accounts,
+    ordered_accounts,
+    primary_account,
+    remove_account,
+    upsert_account,
+)
 from ..config import (
     APP_DIR,
     APP_NAME,
@@ -81,6 +90,7 @@ from ..workers import (
     UpdateCheckWorker,
 )
 from . import icons, theme, wallpaper
+from .account_picker import AccountPickerDialog
 from .animations import GameLoadingOverlay
 from .command_palette import CommandPalette
 from .dialogs import CloseChoiceDialog, ConfirmDialog, NoticeDialog
@@ -128,6 +138,9 @@ class GameSession:
     log_file: object | None = None
     log_path: str = ""
     closing: bool = False
+    account_key: str = ""
+    account_name: str = ""
+    account_kind: str = ""
 
 
 PAGE_INDEX = {
@@ -277,12 +290,9 @@ class MainWindow(QWidget):
     def __init__(self, config: Config | None = None) -> None:
         super().__init__()
         self.config = config or Config.load()
-        account = Account.from_config(self.config.account)
+        account = primary_account(self.config)
         self.social_store = load_store()
-        self.social_store.ensure_profile(
-            (account.display_name if account.is_online else self.config.player_name)
-            or "Steve"
-        )
+        self.social_store.ensure_profile(account.display_name or "Steve")
         self.versions = scan_versions(self.config.game_path)
         # 启动时就迁移版本改名后遗留的设置，不能等到下次刷新版本才处理。
         if self.config.migrate_version_keys({item.id for item in self.versions}):
@@ -321,6 +331,7 @@ class MainWindow(QWidget):
         self._launch_instance_id = ""
         self._launch_version = ""
         self._launch_session_key = ""
+        self._launch_account: Account | None = None
         self._session_seq = 0
         self.game_sessions: dict[str, GameSession] = {}
         self._running_version = ""
@@ -542,7 +553,7 @@ class MainWindow(QWidget):
 
         account = self.current_account()
         self.account_chip.set_account(
-            account.display_name if account.is_online else self.config.player_name,
+            account.display_name,
             "正版" if account.is_msa else ("LittleSkin" if account.is_littleskin else "离线"),
             account.is_online,
         )
@@ -1344,6 +1355,11 @@ class MainWindow(QWidget):
         if hasattr(page, "on_show"):
             page.on_show()
 
+    def open_skin_for_account(self, account: Account) -> None:
+        """从账号管理跳到皮肤页，并预先选中要设置的账户。"""
+        self.skin_page.set_target_account(account)
+        self.switch_page("skin")
+
     def log(self, text: str) -> None:
         if not text:
             return
@@ -1681,37 +1697,47 @@ class MainWindow(QWidget):
             self.java_label.setToolTip("")
 
     def current_account(self) -> Account:
-        return Account.from_config(self.config.account)
+        return primary_account(self.config)
 
-    def apply_littleskin_account(self, account) -> None:
-        """把 LittleSkin 角色设为当前游戏账户，并同步皮肤账户里的令牌。"""
+    def apply_littleskin_account(self, account, make_primary: bool = True) -> None:
+        """加入或更新一个 LittleSkin 角色；登录时顺便设为主账号。"""
         from ..littleskin import load_account, save_account
 
         profile = load_account(self.config)
-        for field in ("username", "name", "uuid", "access_token", "client_token"):
-            value = str(getattr(account, field, "") or "")
-            if value:
-                setattr(profile, field, value)
-        for field in ("variant", "skin_url"):
-            value = str(getattr(account, field, "") or "")
-            if value:
-                setattr(profile, field, value)
-        last_sync = float(getattr(account, "last_sync", 0) or 0)
-        if last_sync:
-            profile.last_sync = last_sync
-        profiles = getattr(account, "profiles", None)
-        if isinstance(profiles, list) and profiles:
-            profile.profiles = profiles
-        save_account(self.config, profile)
+        same_account = str(getattr(account, "uuid", "") or "") == str(
+            getattr(profile, "uuid", "") or ""
+        )
+        if make_primary or same_account or not profile.is_logged_in:
+            for field in ("username", "name", "uuid", "access_token", "client_token"):
+                value = str(getattr(account, field, "") or "")
+                if value:
+                    setattr(profile, field, value)
+            for field in ("variant", "skin_url"):
+                value = str(getattr(account, field, "") or "")
+                if value:
+                    setattr(profile, field, value)
+            last_sync = float(getattr(account, "last_sync", 0) or 0)
+            if last_sync:
+                profile.last_sync = last_sync
+            profiles = getattr(account, "profiles", None)
+            if isinstance(profiles, list) and profiles:
+                profile.profiles = profiles
+            save_account(self.config, profile)
 
-        self.config.account = Account.from_littleskin(profile).to_config()
-        self.config.player_name = profile.name
+        if isinstance(account, Account):
+            target = account
+        elif str(getattr(account, "name", "") or "").strip():
+            target = Account.from_littleskin(account)
+        else:
+            target = Account.from_littleskin(profile)
+        if not target.name:
+            return
+        upsert_account(self.config, target, make_primary=make_primary)
         self.config.save()
         self.account_changed.emit()
 
     def display_name(self) -> str:
-        account = self.current_account()
-        return account.name if account.is_online else self.config.player_name
+        return self.current_account().display_name
 
     def _update_account(self) -> None:
         account = self.current_account()
@@ -1719,7 +1745,7 @@ class MainWindow(QWidget):
         set_developer_mode(dev_mode)
         if hasattr(self, "account_chip"):
             self.account_chip.set_account(
-                account.display_name if account.is_online else self.config.player_name,
+                account.display_name,
                 "正版" if account.is_msa else ("LittleSkin" if account.is_littleskin else "离线"),
                 account.is_online,
             )
@@ -3044,17 +3070,72 @@ class MainWindow(QWidget):
         if hasattr(self, "mods_page"):
             self.mods_page.refresh_mods()
 
+    def _conflict_account_keys(self, instance_id: str) -> set[str]:
+        """同一个游戏实例里已经用哪些账户在运行。"""
+        return {
+            item.account_key
+            for item in self.game_sessions.values()
+            if item.instance_id == instance_id
+            and item.account_key
+            and not item.closing
+        }
+
+    def open_account_picker(self) -> None:
+        """首页状态旁的小图标：选择任意账户启动当前版本。"""
+        if self.launch_active:
+            self.toast("游戏正在启动，请稍候", "info")
+            return
+        if not self.selected_version:
+            self.toast("请先安装一个游戏版本", "info")
+            return
+        version = self.selected_version
+        _profile_id, instance_id = self.launch_profile(version)
+        primary = self.current_account()
+        conflict_keys = self._conflict_account_keys(instance_id)
+        dialog = AccountPickerDialog(
+            self,
+            ordered_accounts(self.config),
+            primary,
+            version=version,
+            subtitle=(
+                f"选择用哪个账户启动「{version}」。主账号是 {primary.display_name}；"
+                "带有「同版本运行中」标记的账户可能无法正常进入同一存档。"
+            ),
+            conflict_keys=conflict_keys,
+        )
+        if not dialog.exec() or dialog.selected is None:
+            return
+        account = dialog.selected
+        if account_key(account) in conflict_keys:
+            confirm = ConfirmDialog(
+                self,
+                "同一存档可能无法正常运行",
+                f"「{version}」已经用 {account.display_name} 在运行。",
+                primary_text="仍然启动",
+                secondary_text="取消",
+                icon_name="warning",
+                details=(
+                    "同一账号再次进入同一版本时，两份游戏会争用同一份存档和角色数据，"
+                    "可能无法正常保存，甚至损坏存档。建议改用其他账户启动。"
+                ),
+            )
+            if not confirm.exec():
+                return
+        self.launch_selected(account=account, skip_conflict_check=True)
+
     def launch_selected(
         self,
         checked: bool = False,
         auto_retry: bool = True,
         connect_address: str = "",
         quick_world: str = "",
+        account: Account | None = None,
+        skip_conflict_check: bool = False,
     ) -> str:
         """启动一个游戏实例，返回会话键；未启动时返回空字符串。
 
-        允许多个实例同时运行，但同一时刻只处理一次启动流程，
-        避免两条启动线程同时写入配置。
+        默认使用主账号；account 参数可以指定其他账户。允许多个实例同时运行，
+        但同一时刻只处理一次启动流程，避免两条启动线程同时写入配置。
         """
         if self.launch_active:
             self.toast("游戏正在启动，请稍候", "info")
@@ -3067,6 +3148,53 @@ class MainWindow(QWidget):
             return ""
 
         version = self.selected_version
+        profile_id, instance_id = self.launch_profile(version)
+        chosen = account or self.current_account()
+        conflict_keys = self._conflict_account_keys(instance_id)
+        if account_key(chosen) in conflict_keys and not skip_conflict_check:
+            if account is None:
+                # 默认启动撞上同一账号：给一个换账号的入口，同时保留继续启动。
+                dialog = AccountPickerDialog(
+                    self,
+                    ordered_accounts(self.config),
+                    chosen,
+                    title="选择启动账号",
+                    subtitle=(
+                        f"「{version}」已经用 {chosen.display_name} 在运行。"
+                        "继续使用同一账号通常无法正常进入同一存档；"
+                        "可以换一个账号，也可以仍然用主账号继续。"
+                    ),
+                    version=version,
+                    conflict_keys=conflict_keys,
+                    conflict_note=(
+                        "同一账号再次进入同一版本会争用同一份存档，"
+                        "可能无法正常保存，甚至损坏存档。"
+                    ),
+                    continue_with=chosen,
+                )
+                if not dialog.exec() or dialog.selected is None:
+                    return ""
+                chosen = dialog.selected
+            else:
+                confirm = ConfirmDialog(
+                    self,
+                    "同一存档可能无法正常运行",
+                    f"「{version}」已经用 {chosen.display_name} 在运行。",
+                    primary_text="仍然启动",
+                    secondary_text="取消",
+                    icon_name="warning",
+                    details=(
+                        "同一账号再次进入同一版本时，两份游戏会争用同一份存档和角色数据，"
+                        "可能无法正常保存，甚至损坏存档。"
+                    ),
+                )
+                if not confirm.exec():
+                    return ""
+            if account_key(chosen) in conflict_keys:
+                self.log(
+                    f"警告：{version} 已用 {chosen.display_name} 运行，用户选择继续启动"
+                )
+
         mods_dir = self.config.mods_path(version)
         # 连续异常退出：这一次直接按安全模式启动，先让用户能进游戏；
         # 退出后仍由原有逻辑恢复被临时禁用的 Mod。
@@ -3092,18 +3220,26 @@ class MainWindow(QWidget):
         self._launch_connect_address = connect_address
         self._launch_quick_world = quick_world
         self._launch_auto_retry = auto_retry
-        self._launch_version = self.selected_version
-        profile_id, instance_id = self.launch_profile(self.selected_version)
+        self._launch_version = version
         self._launch_profile_id = profile_id
         self._launch_instance_id = instance_id
+        self._launch_account = chosen
         self._session_seq += 1
         self._launch_session_key = f"game-{self._session_seq}"
+        # 非主账号启动时使用该账户自己的皮肤；没有绑定皮肤就不再借用主账号
+        # 的预览副本，避免不同角色串皮肤。
+        launch_cfg = self.config
+        if account_key(chosen) != account_key(self.current_account()):
+            launch_cfg = copy.copy(self.config)
+            launch_cfg.skin_path = chosen.skin_path
+            launch_cfg.skin_variant = chosen.skin_variant
+            launch_cfg.skin_path_exact = True
         worker = LaunchWorker(
             self.config.game_path,
             profile_id,
-            self.config,
+            launch_cfg,
             self.java_installs,
-            self.current_account(),
+            chosen,
             server_address=connect_address,
             quick_world=quick_world,
             parent=self,
@@ -3119,8 +3255,9 @@ class MainWindow(QWidget):
         self._update_action_button()
         self.set_status("正在准备启动…", "busy")
         self.log(
-            f"准备启动 {self.selected_version}"
+            f"准备启动 {version}"
             f"{self._launch_mode_note(profile_id, instance_id)}"
+            f" · 账户 {chosen.display_name}（{chosen.kind_label}）"
             + (f" · 联机 {connect_address}" if connect_address else "")
             + (f" · 存档 {quick_world}" if quick_world else "")
         )
@@ -3156,10 +3293,15 @@ class MainWindow(QWidget):
         self.launch_worker = None
         self.loading_overlay.set_status("正在注入猫猫能量…")
         if account.is_littleskin:
-            # 启动前刷新过的令牌与角色资料要同时写回游戏账户和皮肤账户。
-            self.apply_littleskin_account(account)
+            # 启动前刷新过的令牌写回对应账户；只有主账号才顺带更新皮肤账户。
+            self.apply_littleskin_account(
+                account,
+                make_primary=(
+                    account_key(account) == account_key(self.current_account())
+                ),
+            )
         elif account.is_online:
-            self.config.account = account.to_config()
+            upsert_account(self.config, account)
             self.config.save()
             self.account_changed.emit()
 
@@ -3194,6 +3336,9 @@ class MainWindow(QWidget):
             process=process,
             log_file=log_file,
             log_path=log_path,
+            account_key=account_key(account),
+            account_name=account.display_name,
+            account_kind=account.kind_label,
         )
         self._sync_game_state()
         self.home_page.set_game_running(True, len(self.game_sessions))
@@ -3202,6 +3347,7 @@ class MainWindow(QWidget):
         self.log(
             f"启动 {version}"
             f"{self._launch_mode_note(profile_id, instance_id)}"
+            f" · 账户 {account.display_name}（{account.kind_label}）"
             + f" · Java {plan.java.version or plan.java.major}"
             f" · 内存 {self.config.memory_mb} MB"
             + (f" · 联机 {self._launch_connect_address}" if self._launch_connect_address else "")

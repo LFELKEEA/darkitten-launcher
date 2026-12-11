@@ -425,9 +425,11 @@ def active_skin_path(cfg) -> Path | None:
     configured = str(getattr(cfg, "skin_path", "") or "").strip()
     if configured:
         candidates.append(Path(configured))
-    local = local_skin_path()
-    if local not in candidates:
-        candidates.append(local)
+    # 启动其他账户时只使用该账户自己绑定的皮肤，不能回退到主账号的预览副本。
+    if not bool(getattr(cfg, "skin_path_exact", False)):
+        local = local_skin_path()
+        if local not in candidates:
+            candidates.append(local)
     for path in candidates:
         try:
             if path.is_file():

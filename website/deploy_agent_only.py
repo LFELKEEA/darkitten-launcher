@@ -16,6 +16,7 @@ full = br.ensure_repo(gh, br.DEFAULT_REPO)
 files = [
     ("index.html", br.PUBLIC / "index.html"),
     ("mod_agent_release.json", br.PUBLIC / "mod_agent_release.json"),
+    ("mod_agent_bootstrap.json", br.PUBLIC / "mod_agent_bootstrap.json"),
 ]
 for rel, path in files:
     if not path.is_file():

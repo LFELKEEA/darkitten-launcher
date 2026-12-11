@@ -12,6 +12,7 @@ from PySide6.QtGui import (
     QPixmap,
 )
 from PySide6.QtWidgets import (
+    QComboBox,
     QDialog,
     QFileDialog,
     QFrame,
@@ -27,7 +28,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ...accounts import offline_uuid
+from ...accounts import (
+    Account,
+    account_key,
+    offline_uuid,
+    ordered_accounts,
+    primary_account,
+    remove_account,
+    upsert_account,
+)
 from ...littleskin import (
     LittleSkinAccount,
     clear_account as clear_littleskin_account,
@@ -54,6 +63,7 @@ from ...skins import (
     CurrentSkin,
     SkinError,
     SkinFile,
+    account_skin_copy_path,
     default_skin,
     load_skin_file,
     local_skin_path,
@@ -234,6 +244,8 @@ class SkinPage(QWidget):
         self._busy = False
         self._auto_fetch_done: set[str] = set()
         self._syncing_variant = False
+        self._target: Account = self.main.current_account()
+        self._fetch_key = ""
         self.setAcceptDrops(True)
         self._build()
         self._load_initial_skin()
@@ -383,13 +395,25 @@ class SkinPage(QWidget):
         layout.setSpacing(8)
 
         header = QHBoxLayout()
-        title = QLabel("当前账户与皮肤")
+        title = QLabel("账户皮肤")
         title.setObjectName("H2")
         header.addWidget(title)
         header.addStretch(1)
         self.mode_badge = badge("离线模式", "gray")
         header.addWidget(self.mode_badge)
         layout.addLayout(header)
+
+        target_row = QHBoxLayout()
+        target_row.setSpacing(9)
+        target_label = QLabel("为账户设置")
+        target_label.setStyleSheet("font-weight: 600;")
+        self.account_combo = QComboBox()
+        self.account_combo.setMinimumWidth(200)
+        self.account_combo.setToolTip("切换要设置皮肤的账户，每个账户保存各自的皮肤")
+        self.account_combo.currentIndexChanged.connect(self._on_target_changed)
+        target_row.addWidget(target_label)
+        target_row.addWidget(self.account_combo, 1)
+        layout.addLayout(target_row)
 
         row = QHBoxLayout()
         row.setSpacing(11)
@@ -522,7 +546,7 @@ class SkinPage(QWidget):
         self.variant_tabs = SegmentedControl()
         self.variant_tabs.add_item("Classic（标准手臂）", "classic")
         self.variant_tabs.add_item("Slim（Alex 细手臂）", "slim")
-        self.variant_tabs.set_value(self.main.config.skin_variant)
+        self.variant_tabs.set_value(self._target.skin_variant)
         self.variant_tabs.changed.connect(self._on_variant_changed)
         model_row.addWidget(model_label)
         model_row.addWidget(self.variant_tabs)
@@ -648,52 +672,141 @@ class SkinPage(QWidget):
         return card
 
     # ------------------------------------------------------------------
+    def _ensure_target(self) -> Account:
+        """确保当前目标账户仍在账户列表里，并同步为最新数据。"""
+        accounts = ordered_accounts(self.main.config)
+        key = account_key(self._target)
+        for account in accounts:
+            if account_key(account) == key:
+                self._target = account
+                return self._target
+        self._target = primary_account(self.main.config)
+        return self._target
+
+    def set_target_account(self, account: Account) -> None:
+        self._target = account
+        self._load_target_skin()
+        self.refresh_account()
+
+    def _target_skin_path(self, account: Account | None = None) -> Path | None:
+        account = account or self._target
+        configured = str(account.skin_path or "").strip()
+        if configured:
+            path = Path(configured)
+            if path.is_file():
+                return path
+        # 旧版本只保存了全局预览副本，仅主账号可以回退使用，避免串皮肤。
+        if account_key(account) == account_key(self.main.current_account()):
+            local = local_skin_path()
+            if local.is_file():
+                return local
+        return None
+
+    def _refresh_account_combo(self) -> None:
+        if not hasattr(self, "account_combo"):
+            return
+        accounts = ordered_accounts(self.main.config)
+        primary = primary_account(self.main.config)
+        primary_key = account_key(primary)
+        target_key = account_key(self._target)
+        self.account_combo.blockSignals(True)
+        try:
+            self.account_combo.clear()
+            target_index = 0
+            for index, account in enumerate(accounts):
+                label = f"{account.display_name} · {account.kind_label}"
+                if account_key(account) == primary_key:
+                    label += "（主账号）"
+                self.account_combo.addItem(label, account_key(account))
+                if account_key(account) == target_key:
+                    target_index = index
+            if self.account_combo.count():
+                self.account_combo.setCurrentIndex(target_index)
+        finally:
+            self.account_combo.blockSignals(False)
+
+    def _on_target_changed(self, index: int) -> None:
+        if index < 0:
+            return
+        key = self.account_combo.itemData(index)
+        if not key or key == account_key(self._target):
+            return
+        account = next(
+            (
+                item
+                for item in ordered_accounts(self.main.config)
+                if account_key(item) == key
+            ),
+            None,
+        )
+        if account is None:
+            return
+        self._target = account
+        self._current_skin = None
+        self._skin_file = None
+        self._load_target_skin()
+        self.refresh_account()
+
+    def _load_target_skin(self) -> None:
+        self._ensure_target()
+        path = self._target_skin_path()
+        if path is None:
+            self._skin_file = None
+            self.file_edit.clear()
+            self.file_edit.setToolTip("")
+            self._set_variant_silently(self._target.skin_variant)
+            self._show_skin(default_skin(), False)
+            self.current_label.setText(
+                "这个账户还没有绑定皮肤。从皮肤库选择一套，或导入新的 PNG。"
+            )
+            self._refresh_library()
+            return
+        try:
+            skin = load_skin_file(path)
+        except SkinError as exc:
+            self._set_status(str(exc), "error")
+            self._skin_file = None
+            self._show_skin(default_skin(), False)
+            self._refresh_library()
+            return
+        self._skin_file = skin
+        value = "classic" if skin.legacy else self._target.skin_variant
+        self._set_variant_silently(value)
+        self._show_skin(skin.image, skin.legacy)
+        self.file_edit.setText(str(path))
+        self.file_edit.setToolTip(str(path))
+        entry = next(
+            (item for item in list_skins() if path_matches(item, path)),
+            None,
+        )
+        skin_name = entry.name if entry is not None else "本地皮肤"
+        if self._target.is_msa:
+            self.current_label.setText(
+                f"{self._target.display_name} 已绑定本地皮肤「{skin_name}」。"
+                "点击“上传并使用”可以同步到该正版账户。"
+            )
+        elif self._target.is_littleskin:
+            self.current_label.setText(
+                f"{self._target.display_name} 的本地预览皮肤「{skin_name}」。"
+                "游戏内皮肤由 LittleSkin 衣柜决定。"
+            )
+        else:
+            self.current_label.setText(
+                f"离线皮肤「{skin_name}」已绑定到 {self._target.display_name}。"
+                "启动游戏时由本地皮肤服务加载。"
+            )
+        self._refresh_library()
+
     def _load_initial_skin(self) -> None:
         try:
             ensure_library(self.main.config)
         except Exception:
             pass
-        self._refresh_library()
-
-        candidates: list[Path] = []
-        configured = self.main.config.skin_path.strip()
-        if configured:
-            candidates.append(Path(configured))
-        local = local_skin_path()
-        if local not in candidates:
-            candidates.append(local)
-
-        for path in candidates:
-            if not path.is_file():
-                continue
-            try:
-                skin = load_skin_file(path)
-            except SkinError as exc:
-                self._set_status(str(exc), "error")
-                continue
-            self._skin_file = skin
-            if skin.legacy and self.variant_tabs.current() == "slim":
-                self._set_variant_silently("classic")
-                self.main.config.skin_variant = "classic"
-                self.main.config.save()
-            self._show_skin(skin.image, skin.legacy)
-            self.file_edit.setText(str(path))
-            self.file_edit.setToolTip(str(path))
-            return
-
-        self._show_skin(default_skin(), False)
-        self.current_label.setText("使用默认皮肤预览。导入 PNG 后会自动加入皮肤库。")
+        self._refresh_account_combo()
+        self._load_target_skin()
 
     def _active_skin_path(self) -> Path | None:
-        configured = str(self.main.config.skin_path or "").strip()
-        if configured:
-            path = Path(configured)
-            if path.is_file():
-                return path
-        local = local_skin_path()
-        if local.is_file():
-            return local
-        return None
+        return self._target_skin_path()
 
     def _refresh_library(self) -> None:
         if not hasattr(self, "library_grid"):
@@ -720,7 +833,7 @@ class SkinPage(QWidget):
 
     def _show_skin(self, image: QImage, legacy: bool) -> None:
         self.preview.set_skin(image, legacy)
-        self.preview.set_variant(self.main.config.skin_variant)
+        self.preview.set_variant(self.variant_tabs.current())
         self.size_badge.setText("64×32 · 旧版" if legacy else "64×64")
         self.size_badge.setProperty("badge", "orange" if legacy else "blue")
         self._update_model_badge()
@@ -760,15 +873,17 @@ class SkinPage(QWidget):
             value = self.variant_tabs.current()
         if self.variant_tabs.current() != value:
             self._set_variant_silently(value)
-        self.main.config.skin_variant = value
-        self.main.config.skin_path = str(entry.path)
-        self.main.config.save()
+        self._target.skin_variant = value
+        self._target.skin_path = str(entry.path)
+        self._save_target_skins()
 
         preview_note = ""
-        try:
-            sync_preview_copy(entry)
-        except SkinLibraryError as exc:
-            preview_note = f" 预览副本同步失败：{exc}"
+        if account_key(self._target) == account_key(self.main.current_account()):
+            # 只为主账号维护旧版 local-skin.png 预览副本，避免覆盖其他账户的皮肤。
+            try:
+                sync_preview_copy(entry)
+            except SkinLibraryError as exc:
+                preview_note = f" 预览副本同步失败：{exc}"
 
         self._show_skin(skin.image, skin.legacy)
         self.file_edit.setText(original or str(entry.path))
@@ -777,28 +892,33 @@ class SkinPage(QWidget):
             tooltip += f"\n原始文件：{entry.source}"
         self.file_edit.setToolTip(tooltip)
 
-        account = self.main.current_account()
+        account = self._target
+        owner = (
+            "当前账户"
+            if account_key(account) == account_key(self.main.current_account())
+            else f"账户「{account.display_name}」"
+        )
         if account.is_msa:
             self.current_label.setText(
-                f"已选择皮肤库中的「{entry.name}」。"
-                "点击“上传并使用”同步到正版账户。"
+                f"{owner}已选择皮肤库中的「{entry.name}」。"
+                "点击“上传并使用”同步到这个正版账户。"
                 + legacy_note
             )
-            status = f"已切换到皮肤：{entry.name}{legacy_note}"
+            status = f"已为{owner}切换到皮肤：{entry.name}{legacy_note}"
         elif account.is_littleskin:
             self.current_label.setText(
-                f"已选择皮肤库中的「{entry.name}」，当前仅用于本地预览。"
+                f"{owner}已选择皮肤库中的「{entry.name}」，当前仅用于本地预览。"
                 "LittleSkin 游戏内皮肤由 LittleSkin 衣柜决定。"
                 + legacy_note
             )
-            status = f"已选择 LittleSkin 预览皮肤：{entry.name}{legacy_note}"
+            status = f"已为{owner}选择 LittleSkin 预览皮肤：{entry.name}{legacy_note}"
         else:
             self.current_label.setText(
-                f"离线皮肤「{entry.name}」已启用。"
+                f"{owner}的离线皮肤「{entry.name}」已启用。"
                 "启动游戏时会通过本地皮肤服务加载，不需要正版账户。"
                 + legacy_note
             )
-            status = f"离线皮肤已启用：{entry.name}{legacy_note}"
+            status = f"离线皮肤已启用：{entry.name}（{owner}）{legacy_note}"
         self._set_status(status + preview_note, "success" if not preview_note else "info")
         self._refresh_library()
         self._update_buttons()
@@ -857,7 +977,7 @@ class SkinPage(QWidget):
         if entry is None:
             self._refresh_library()
             return
-        active = path_matches(entry, self.main.config.skin_path)
+        active = path_matches(entry, self._target.skin_path)
         dialog = ConfirmDialog(
             self.main,
             "从皮肤库移除",
@@ -868,14 +988,19 @@ class SkinPage(QWidget):
             icon_color=colors()["red"],
             details=(
                 "只会删除启动器皮肤库中的副本，不会修改你导入的原始图片。"
-                + (" 这是当前正在使用的皮肤，移除后会恢复默认皮肤。" if active else "")
+                + (
+                    f" 这是账户「{self._target.display_name}」正在使用的皮肤，"
+                    "移除后会恢复默认皮肤。"
+                    if active
+                    else ""
+                )
             ),
         )
         if not dialog.exec():
             return
         if active:
-            self.main.config.skin_path = ""
-            self.main.config.save()
+            self._target.skin_path = ""
+            self._save_target_skins()
             self._skin_file = None
             self.file_edit.clear()
             self.file_edit.setToolTip("")
@@ -883,10 +1008,11 @@ class SkinPage(QWidget):
             self.current_label.setText(
                 "已移除当前皮肤，恢复默认预览。可以重新选择皮肤库中的其他皮肤。"
             )
-            try:
-                local_skin_path().unlink(missing_ok=True)
-            except OSError:
-                pass
+            if account_key(self._target) == account_key(self.main.current_account()):
+                try:
+                    local_skin_path().unlink(missing_ok=True)
+                except OSError:
+                    pass
             self.main.account_changed.emit()
         ok, message = delete_skin(entry.id, to_recycle_bin=True)
         self._refresh_library()
@@ -922,7 +1048,7 @@ class SkinPage(QWidget):
 
     def _choose_skin(self) -> None:
         start = str(Path.home() / "Pictures")
-        configured = self.main.config.skin_path.strip()
+        configured = str(self._target.skin_path or "").strip()
         if configured:
             parent = Path(configured).parent
             if parent.is_dir():
@@ -954,11 +1080,11 @@ class SkinPage(QWidget):
                 "64×32 旧版皮肤没有独立的细手臂纹理，已保持 Classic 模型。",
                 "info",
             )
-        self.main.config.skin_variant = "slim" if value == "slim" else "classic"
-        self.main.config.save()
+        self._target.skin_variant = "slim" if value == "slim" else "classic"
+        self._save_target_skins()
         self.preview.set_variant(value)
         self._update_model_badge()
-        configured = self.main.config.skin_path
+        configured = self._target.skin_path
         for entry in list_skins():
             if path_matches(entry, configured):
                 set_variant(entry.id, value)
@@ -977,7 +1103,7 @@ class SkinPage(QWidget):
         self.status_label.setStyleSheet(f"color: {color}; font-size: 11px;")
 
     def _update_buttons(self) -> None:
-        account = self.main.current_account()
+        account = self._target
         online = account.is_msa
         littleskin = account.is_littleskin
         available = not self._busy
@@ -999,7 +1125,7 @@ class SkinPage(QWidget):
         else:
             self.upload_btn.setText("离线使用")
             self.upload_btn.setToolTip(
-                "把当前皮肤设为离线玩家皮肤，启动游戏时自动生效"
+                f"把当前皮肤设为「{account.display_name}」的离线皮肤，启动游戏时自动生效"
                 if has_file
                 else "请先从皮肤库选择或导入一张皮肤"
             )
@@ -1012,12 +1138,23 @@ class SkinPage(QWidget):
         self._refresh_littleskin()
 
     def _save_account(self, account) -> None:
-        self.main.config.account = account.to_config()
+        upsert_account(self.main.config, account)
+        self.main.config.save()
+        self.main.account_changed.emit()
+
+    def _save_target_skins(self) -> None:
+        """把当前目标账户的皮肤写回账户列表；主账号会同步到全局镜像。"""
+        account = self._target
+        account.skin_path = str(account.skin_path or "").strip()
+        account.skin_variant = (
+            "slim" if str(account.skin_variant).lower() == "slim" else "classic"
+        )
+        upsert_account(self.main.config, account)
         self.main.config.save()
         self.main.account_changed.emit()
 
     def _client_id(self, silent: bool = False) -> str | None:
-        account = self.main.current_account()
+        account = self._target
         client_id = str(getattr(account, "client_id", "") or "").strip()
         if not client_id:
             client_id = str(self.main.config.microsoft_client_id or "").strip()
@@ -1030,22 +1167,23 @@ class SkinPage(QWidget):
 
     # ------------------------------------------------------------------
     def _fetch_current_skin(self, silent: bool = False) -> None:
-        account = self.main.current_account()
+        account = self._target
         if account.is_littleskin:
             if not silent:
                 self._littleskin_sync()
             return
         if not account.is_msa:
             if not silent:
-                self.main.toast("请先登录 Microsoft 正版账户", "info")
+                self.main.toast("请选择 Microsoft 正版账户后再读取皮肤", "info")
             return
         if self._busy:
             return
         client_id = self._client_id(silent=silent)
         if client_id is None:
             return
-        self._auto_fetch_done.add(account.uuid or account.name)
-        self._set_busy(True, "正在读取正版皮肤…")
+        self._fetch_key = account_key(account)
+        self._auto_fetch_done.add(self._fetch_key)
+        self._set_busy(True, f"正在读取 {account.display_name} 的正版皮肤…")
         worker = SkinFetchWorker(account, client_id, self)
         self._fetch_worker = worker
         worker.status.connect(lambda text: self._set_status(text, "busy"))
@@ -1055,46 +1193,67 @@ class SkinPage(QWidget):
     def _on_skin_loaded(self, skin, account, error: str) -> None:
         self._fetch_worker = None
         self._busy = False
-        self._save_account(account)
+        fetched_key = self._fetch_key or account_key(account)
+        account = upsert_account(self.main.config, account)
+        self.main.config.save()
+        if account_key(account) == account_key(self._target):
+            self._target = account
         if error:
             self._set_status(f"读取皮肤失败：{error}", "error")
             self._update_buttons()
+            self.main.account_changed.emit()
             return
         if skin is None:
-            self._current_skin = None
-            self.current_label.setText("该正版账户目前使用默认皮肤（Steve/Alex）。")
-            self._set_status("账户当前没有自定义皮肤。", "info")
-            if self._skin_file is None:
-                self._show_skin(default_skin(), False)
+            if fetched_key == account_key(self._target):
+                self._current_skin = None
+                self.current_label.setText("该正版账户目前使用默认皮肤（Steve/Alex）。")
+                self._set_status("账户当前没有自定义皮肤。", "info")
+                if self._skin_file is None:
+                    self._show_skin(default_skin(), False)
+            else:
+                self._set_status(
+                    f"已读取 {account.display_name}：当前使用默认皮肤。", "info"
+                )
             self._update_buttons()
+            self.main.account_changed.emit()
             return
         self._current_skin = skin
         if skin.image.height() == 32:
             skin.variant = "classic"
-        self.main.config.skin_variant = (
-            "slim" if skin.variant == "slim" else "classic"
-        )
-        self.main.config.save()
-        self._set_variant_silently(self.main.config.skin_variant)
-        if self._skin_file is None:
-            self._show_skin(skin.image, skin.image.height() == 32)
-        else:
-            self.face_label.setPixmap(_rounded_face(skin.image, 48))
-            self._update_model_badge()
-        self.current_label.setText(
-            f"正版当前皮肤 · {variant_text(skin.variant)}"
-            + (f" · {skin.alias}" if skin.alias else "")
-        )
-        if not self.main.config.skin_path.strip():
+        variant = "slim" if skin.variant == "slim" else "classic"
+        # 账户还没有绑定皮肤时，把读取到的正版皮肤存成该账户自己的副本；
+        # 已有本地皮肤选择时不覆盖。
+        if self._target_skin_path(account) is None:
             try:
-                local = local_skin_path()
-                if skin.image.save(str(local), "PNG"):
-                    self.main.config.skin_path = str(local)
+                dest = account_skin_copy_path(account)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                if skin.image.save(str(dest), "PNG"):
+                    account.skin_path = str(dest)
+                    account.skin_variant = variant
+                    account = upsert_account(self.main.config, account)
                     self.main.config.save()
             except Exception:
                 pass
-        self._set_status("已读取正版账户当前皮肤。", "success")
+        if fetched_key == account_key(self._target):
+            self._target = account
+            self._target.skin_variant = variant
+            self._set_variant_silently(variant)
+            if self._skin_file is None:
+                self._show_skin(skin.image, skin.image.height() == 32)
+            else:
+                self.face_label.setPixmap(_rounded_face(skin.image, 48))
+                self._update_model_badge()
+            self.current_label.setText(
+                f"正版当前皮肤 · {variant_text(skin.variant)}"
+                + (f" · {skin.alias}" if skin.alias else "")
+            )
+            self._set_status("已读取正版账户当前皮肤。", "success")
+        else:
+            self._set_status(
+                f"已读取 {account.display_name} 的正版皮肤。", "success"
+            )
         self._update_buttons()
+        self._refresh_library()
         self.main.account_changed.emit()
 
     def _use_offline_skin(self) -> None:
@@ -1103,7 +1262,7 @@ class SkinPage(QWidget):
         if self._skin_file is None:
             self.main.toast("请先从皮肤库选择或导入一张皮肤", "info")
             return
-        configured = str(self.main.config.skin_path or "").strip()
+        configured = str(self._target.skin_path or "").strip()
         entry = next(
             (item for item in list_skins() if path_matches(item, configured)),
             None,
@@ -1181,6 +1340,8 @@ class SkinPage(QWidget):
         save_littleskin_account(self.main.config, account)
         # LittleSkin 角色同时成为当前游戏账户，不再只是皮肤来源。
         self.main.apply_littleskin_account(account)
+        self._target = self.main.current_account()
+        self._load_target_skin()
         self._refresh_littleskin()
         if skin is None:
             message = (
@@ -1223,8 +1384,6 @@ class SkinPage(QWidget):
 
     def _apply_littleskin_skin(self, account, skin) -> None:
         value = "slim" if account.variant == "slim" and not skin.legacy else "classic"
-        self._set_variant_silently(value)
-        self.main.config.skin_variant = value
         try:
             entry = add_skin(
                 skin,
@@ -1237,15 +1396,25 @@ class SkinPage(QWidget):
             self._set_status(message, "error")
             self.main.toast(message, "error")
             return
-        self._activate_entry(
-            entry,
-            skin,
-            original=str(entry.path),
-            announce=False,
-        )
+        target = Account.from_littleskin(account)
+        target.skin_path = str(entry.path)
+        target.skin_variant = value
+        upsert_account(self.main.config, target)
+        self.main.config.save()
+        if account_key(target) == account_key(self._target):
+            self._target = target
+            self._set_variant_silently(value)
+            self._activate_entry(
+                entry,
+                skin,
+                original=str(entry.path),
+                announce=False,
+            )
+        else:
+            self._refresh_library()
         save_littleskin_account(self.main.config, account)
         self._refresh_littleskin()
-        if self.main.current_account().is_littleskin:
+        if account_key(target) == account_key(self.main.current_account()):
             note = (
                 f"LittleSkin 角色「{account.name}」的皮肤已同步并设为预览。"
                 "游戏内皮肤由 LittleSkin 自动提供，本地这份用于预览和皮肤库。"
@@ -1257,8 +1426,8 @@ class SkinPage(QWidget):
             )
         else:
             note = (
-                f"LittleSkin 角色「{account.name}」的皮肤已启用。"
-                "离线启动游戏时会自动加载这套皮肤。"
+                f"LittleSkin 角色「{account.name}」的皮肤已同步并保存到皮肤库。"
+                "用这个角色启动游戏时会自动加载。"
             )
         self.current_label.setText(note)
         self._set_status(note, "success")
@@ -1280,17 +1449,22 @@ class SkinPage(QWidget):
             return
         clear_littleskin_account(self.main.config)
         self._littleskin = LittleSkinAccount()
-        if self.main.current_account().is_littleskin:
-            # LittleSkin 同时是游戏账户，退出后必须一并回到离线模式。
-            self.main.config.account = {}
+        current = self.main.current_account()
+        if current.is_littleskin:
+            # LittleSkin 同时是游戏账户，退出后必须一并移除这个账户。
+            if account_key(current) == account_key(self._target):
+                self._target = remove_account(self.main.config, current)
+            else:
+                remove_account(self.main.config, current)
             self.main.config.save()
+            self._load_target_skin()
             self.main.account_changed.emit()
         self._refresh_littleskin()
         self._set_status("已退出 LittleSkin 登录，已同步的皮肤仍保留在皮肤库。", "info")
         self.main.toast("已退出 LittleSkin 登录", "info")
 
     def _upload_skin(self) -> None:
-        account = self.main.current_account()
+        account = self._target
         if account.is_littleskin:
             QDesktopServices.openUrl(QUrl(LITTLESKIN_CLOSET_URL))
             self.main.toast(
@@ -1313,7 +1487,7 @@ class SkinPage(QWidget):
         dialog = ConfirmDialog(
             self.main,
             "上传并更换皮肤",
-            f"将把当前预览的皮肤上传到 {account.name or '正版账户'}，"
+            f"将把当前预览的皮肤上传到 {account.display_name}，"
             "并立即替换该账户正在使用的 Minecraft 皮肤。",
             primary_text="上传并使用",
             secondary_text="取消",
@@ -1335,7 +1509,10 @@ class SkinPage(QWidget):
     def _on_skin_uploaded(self, success: bool, message: str, account) -> None:
         self._upload_worker = None
         self._busy = False
-        self._save_account(account)
+        account = upsert_account(self.main.config, account)
+        self.main.config.save()
+        if account_key(account) == account_key(self._target):
+            self._target = account
         if success:
             if self._skin_file is not None:
                 self._current_skin = CurrentSkin(
@@ -1351,14 +1528,15 @@ class SkinPage(QWidget):
             self._set_status(f"上传失败：{message}", "error")
             self.main.toast(f"皮肤上传失败：{message}", "error")
         self._update_buttons()
+        self.main.account_changed.emit()
 
     def _reset_skin(self) -> None:
-        account = self.main.current_account()
+        account = self._target
         if account.is_littleskin:
             self.main.toast("LittleSkin 皮肤请在 LittleSkin 衣柜中管理", "info")
             return
         if not account.is_msa:
-            self.main.toast("请先登录 Microsoft 正版账户", "error")
+            self.main.toast("请选择 Microsoft 正版账户后再恢复皮肤", "error")
             return
         if self._busy:
             return
@@ -1368,7 +1546,7 @@ class SkinPage(QWidget):
         dialog = ConfirmDialog(
             self.main,
             "恢复默认皮肤",
-            f"将移除 {account.name or '该账户'} 当前的自定义皮肤，恢复为默认皮肤。",
+            f"将移除 {account.display_name} 当前的自定义皮肤，恢复为默认皮肤。",
             primary_text="恢复默认",
             secondary_text="取消",
             icon_name="warning",
@@ -1387,35 +1565,45 @@ class SkinPage(QWidget):
     def _on_skin_reset(self, success: bool, message: str, account) -> None:
         self._reset_worker = None
         self._busy = False
-        self._save_account(account)
+        account = upsert_account(self.main.config, account)
         if success:
-            self._current_skin = None
-            self._skin_file = None
-            self.main.config.skin_path = ""
-            self.main.config.save()
-            self.file_edit.clear()
-            self.file_edit.setToolTip("")
-            self.current_label.setText("正版账户已恢复默认皮肤。")
-            self._show_skin(default_skin(), False)
+            account.skin_path = ""
+            account.skin_variant = "classic"
+            account = upsert_account(self.main.config, account)
+            if account_key(account) == account_key(self._target):
+                self._target = account
+                self._current_skin = None
+                self._skin_file = None
+                self.file_edit.clear()
+                self.file_edit.setToolTip("")
+                self._set_variant_silently("classic")
+                self.current_label.setText("正版账户已恢复默认皮肤。")
+                self._show_skin(default_skin(), False)
             self._set_status(message, "success")
             self.main.toast(message, "success")
         else:
             self._set_status(f"恢复失败：{message}", "error")
             self.main.toast(f"恢复默认皮肤失败：{message}", "error")
+        self.main.config.save()
+        self._refresh_library()
         self._update_buttons()
         self.main.account_changed.emit()
 
     # ------------------------------------------------------------------
     def refresh_account(self) -> None:
-        account = self.main.current_account()
+        self._ensure_target()
         self._littleskin = load_littleskin_account(self.main.config)
-        self.main.config.skin_variant = self.variant_tabs.current()
+        self._refresh_account_combo()
+        account = self._target
+        primary = self.main.current_account()
+        is_primary = account_key(account) == account_key(primary)
+        suffix = "（主账号）" if is_primary else ""
         if account.is_msa:
             self.account_badge.setText("微软正版")
             self.account_badge.setProperty("badge", "green")
             self.mode_badge.setText("正版账户")
             self.mode_badge.setProperty("badge", "green")
-            self.account_name.setText(account.name or "正版账户")
+            self.account_name.setText(f"{account.display_name}{suffix}")
             uid = account.uuid or ""
             self.account_uuid.setText(
                 f"UUID {uid[:8]}…{uid[-4:]}" if uid else "已登录 Microsoft 账户"
@@ -1425,7 +1613,7 @@ class SkinPage(QWidget):
             self.account_badge.setProperty("badge", "blue")
             self.mode_badge.setText("LittleSkin")
             self.mode_badge.setProperty("badge", "blue")
-            self.account_name.setText(account.name or "LittleSkin 角色")
+            self.account_name.setText(f"{account.display_name}{suffix}")
             uid = account.uuid or ""
             self.account_uuid.setText(
                 f"角色 UUID {uid[:8]}…{uid[-4:]}"
@@ -1442,21 +1630,21 @@ class SkinPage(QWidget):
             self.account_badge.setProperty("badge", "purple" if has_skin else "gray")
             self.mode_badge.setText("离线模式")
             self.mode_badge.setProperty("badge", "purple" if has_skin else "gray")
-            name = self.main.config.player_name
-            self.account_name.setText(f"离线玩家 · {name}")
-            uid = offline_uuid(name)
+            name = account.name
+            self.account_name.setText(f"离线玩家 · {name}{suffix}")
+            uid = account.uuid or offline_uuid(name)
             if has_skin:
                 entry = next(
                     (
                         item
                         for item in list_skins()
-                        if path_matches(item, self.main.config.skin_path)
+                        if path_matches(item, account.skin_path)
                     ),
                     None,
                 )
                 skin_name = entry.name if entry is not None else "本地皮肤"
                 self.current_label.setText(
-                    f"离线皮肤「{skin_name}」已启用。"
+                    f"离线皮肤「{skin_name}」已绑定到这个账户。"
                     "启动游戏时由本地皮肤服务加载，不需要正版账户。"
                 )
                 self.account_uuid.setText(
@@ -1466,40 +1654,45 @@ class SkinPage(QWidget):
                 self.account_uuid.setText(
                     f"UUID {uid[:8]}…{uid[-4:]} · 可在皮肤库选择皮肤"
                 )
+                if not self.current_label.text().strip():
+                    self.current_label.setText(
+                        "这个账户还没有绑定皮肤。从皮肤库选择一套，或导入新的 PNG。"
+                    )
         repolish(self.account_badge)
         repolish(self.mode_badge)
         if not self._busy:
-            online = account.is_msa
             if account.is_littleskin:
                 self._set_status(
                     "LittleSkin 账户已连接，游戏内皮肤由 LittleSkin 提供。", "info"
                 )
-            elif self._current_skin is not None and online:
-                self._set_status("正版账户已连接，可以上传或恢复皮肤。", "info")
-            elif not online and self._skin_file is not None:
+            elif account.is_msa:
+                if self._current_skin is not None:
+                    self._set_status("正版账户已连接，可以上传或恢复皮肤。", "info")
+                else:
+                    self._set_status(
+                        "可以点击“读取正版皮肤”查看账户当前效果。", "info"
+                    )
+            elif self._skin_file is not None:
                 self._set_status(
-                    "离线模式已启用本地皮肤，游戏内会显示你的皮肤。", "info"
+                    "离线模式已启用本地皮肤，游戏内会显示这个账户的皮肤。", "info"
                 )
-            elif not online:
+            else:
                 self._set_status(
                     "离线模式可以使用皮肤库中的皮肤，启动后自动生效。", "info"
                 )
-            elif self._skin_file is not None:
-                self._set_status("本地皮肤已就绪，可以上传。", "info")
-            else:
-                self._set_status("可以点击“读取正版皮肤”查看账户当前效果。", "info")
         self._update_buttons()
         self._refresh_littleskin()
         self.preview.update()
 
     def on_show(self) -> None:
         self._fit_preview()
-        self._refresh_library()
         self.refresh_account()
-        account = self.main.current_account()
+        if not self._busy:
+            self._load_target_skin()
+        account = self._target
         if not account.is_msa:
             return
-        key = account.uuid or account.name
+        key = account_key(account)
         if self._skin_file is None and key not in self._auto_fetch_done:
             self._auto_fetch_done.add(key)
             self._fetch_current_skin(silent=True)

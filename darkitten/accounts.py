@@ -9,6 +9,7 @@ from typing import Any
 from .secret import protect, unprotect
 
 NAME_RE = re.compile(r"^[A-Za-z0-9_]{3,16}$")
+DEFAULT_OFFLINE_NAME = "Steve"
 
 
 def valid_player_name(name: str) -> bool:
@@ -36,6 +37,13 @@ class Account:
     mc_access_token: str = ""
     mc_expires_at: float = 0.0
     xuid: str = ""
+    # 每个账户各自绑定一套皮肤；主账号的皮肤会镜像到全局 skin_path。
+    skin_path: str = ""
+    skin_variant: str = "classic"
+
+    @property
+    def key(self) -> str:
+        return account_key(self)
 
     @property
     def is_msa(self) -> bool:
@@ -82,6 +90,7 @@ class Account:
         if not isinstance(data, dict):
             return cls()
         kind = str(data.get("kind") or "offline")
+        skin_path, skin_variant = _skin_fields(data)
         if kind == "littleskin":
             return cls(
                 kind="littleskin",
@@ -89,9 +98,21 @@ class Account:
                 uuid=str(data.get("uuid") or ""),
                 access_token=unprotect(str(data.get("access_token") or "")),
                 client_token=unprotect(str(data.get("client_token") or "")),
+                skin_path=skin_path,
+                skin_variant=skin_variant,
             )
         if kind != "msa":
-            return cls()
+            name = str(data.get("name") or "").strip()
+            uid = str(data.get("uuid") or "").strip()
+            if name and not uid:
+                uid = offline_uuid(name)
+            return cls(
+                kind="offline",
+                name=name,
+                uuid=uid,
+                skin_path=skin_path,
+                skin_variant=skin_variant,
+            )
         return cls(
             kind="msa",
             name=str(data.get("name") or ""),
@@ -103,6 +124,8 @@ class Account:
             mc_access_token=unprotect(str(data.get("mc_access_token") or "")),
             mc_expires_at=float(data.get("mc_expires_at") or 0),
             xuid=str(data.get("xuid") or ""),
+            skin_path=skin_path,
+            skin_variant=skin_variant,
         )
 
     def to_config(self) -> dict[str, Any]:
@@ -128,3 +151,204 @@ class Account:
             "mc_expires_at": self.mc_expires_at,
             "xuid": self.xuid,
         }
+
+    def to_entry(self) -> dict[str, Any]:
+        """写进 config.accounts 的一条记录；离线账户也会保留名称和 UUID。"""
+        if self.is_online:
+            entry = dict(self.to_config())
+            entry["kind"] = self.kind
+        else:
+            entry = {
+                "kind": "offline",
+                "name": self.name,
+                "uuid": self.uuid or offline_uuid(self.name),
+            }
+        entry["key"] = account_key(self)
+        entry["skin_path"] = self.skin_path
+        entry["skin_variant"] = (
+            "slim" if str(self.skin_variant).lower() == "slim" else "classic"
+        )
+        return entry
+
+
+def _skin_fields(data: dict[str, Any]) -> tuple[str, str]:
+    path = str(data.get("skin_path") or "").strip()
+    variant = "slim" if str(data.get("skin_variant") or "").lower() == "slim" else "classic"
+    return path, variant
+
+
+def account_key(account: "Account") -> str:
+    """账户在一个配置里的稳定标识，同时也是主账号指针。"""
+    if account.is_msa:
+        return f"msa:{(account.uuid or account.name).strip().lower()}"
+    if account.is_littleskin:
+        return f"littleskin:{(account.uuid or account.name).strip().lower()}"
+    return f"offline:{account.name.strip().lower() or DEFAULT_OFFLINE_NAME.lower()}"
+
+
+def load_accounts(cfg) -> list["Account"]:
+    raw = getattr(cfg, "accounts", None)
+    if not isinstance(raw, list):
+        return []
+    accounts: list[Account] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        account = Account.from_config(item)
+        if not account.name.strip():
+            continue
+        key = account_key(account)
+        if key in seen:
+            continue
+        seen.add(key)
+        accounts.append(account)
+    return accounts
+
+
+def sync_primary(cfg, account: "Account") -> None:
+    """把主账号写回旧字段，兼容所有仍在读 config.account/player_name 的代码。"""
+    cfg.primary_account = account_key(account)
+    cfg.account = account.to_config() if account.is_online else {}
+    if not account.is_online:
+        cfg.player_name = account.name or DEFAULT_OFFLINE_NAME
+    cfg.skin_path = account.skin_path
+    cfg.skin_variant = (
+        "slim" if str(account.skin_variant).lower() == "slim" else "classic"
+    )
+
+
+def ensure_accounts(cfg) -> list["Account"]:
+    """配置加载时把旧的单账户数据迁移成账户列表，保证列表与主账号始终有效。"""
+    accounts = load_accounts(cfg)
+    by_key = {account_key(item): item for item in accounts}
+
+    legacy = Account.from_config(getattr(cfg, "account", None))
+    if legacy.is_online and legacy.name.strip():
+        key = account_key(legacy)
+        existing = by_key.get(key)
+        if existing is None:
+            accounts.insert(0, legacy)
+            by_key[key] = legacy
+        else:
+            # config.account 通常保存着最近一次刷新后的令牌，优先采用。
+            legacy.skin_path = existing.skin_path or legacy.skin_path
+            legacy.skin_variant = (
+                existing.skin_variant
+                if existing.skin_variant == "slim"
+                else legacy.skin_variant
+            )
+            accounts[accounts.index(existing)] = legacy
+            by_key[key] = legacy
+
+    player = (
+        str(getattr(cfg, "player_name", "") or "").strip() or DEFAULT_OFFLINE_NAME
+    )
+    offline = Account.offline(player)
+    offline_key = account_key(offline)
+    if not accounts:
+        offline.skin_path = str(getattr(cfg, "skin_path", "") or "").strip()
+        offline.skin_variant = str(
+            getattr(cfg, "skin_variant", "classic") or "classic"
+        )
+    if offline_key not in by_key:
+        accounts.append(offline)
+        by_key[offline_key] = offline
+
+    primary_key = str(getattr(cfg, "primary_account", "") or "").strip()
+    if primary_key not in by_key:
+        online = next((item for item in accounts if item.is_online), None)
+        primary_key = account_key(online or accounts[0])
+    cfg.primary_account = primary_key
+    cfg.accounts = [item.to_entry() for item in accounts]
+
+    primary = by_key[primary_key]
+    if not primary.skin_path and not any(
+        item.skin_path for item in accounts if account_key(item) != primary_key
+    ):
+        primary.skin_path = str(getattr(cfg, "skin_path", "") or "").strip()
+    sync_primary(cfg, primary)
+    return accounts
+
+
+def ordered_accounts(cfg) -> list["Account"]:
+    """展示顺序：主账号、微软正版、LittleSkin、离线账户。"""
+    accounts = load_accounts(cfg)
+    key = str(getattr(cfg, "primary_account", "") or "")
+
+    def rank(account: "Account") -> int:
+        if account_key(account) == key:
+            return 0
+        if account.is_msa:
+            return 1
+        if account.is_littleskin:
+            return 2
+        return 3
+
+    return sorted(accounts, key=rank)
+
+
+def primary_account(cfg) -> "Account":
+    accounts = load_accounts(cfg)
+    key = str(getattr(cfg, "primary_account", "") or "").strip()
+    for account in accounts:
+        if account_key(account) == key:
+            return account
+    if accounts:
+        online = next((item for item in accounts if item.is_online), None)
+        return online or accounts[0]
+    legacy = Account.from_config(getattr(cfg, "account", None))
+    if legacy.is_online and legacy.name.strip():
+        return legacy
+    name = (
+        str(getattr(cfg, "player_name", "") or "").strip() or DEFAULT_OFFLINE_NAME
+    )
+    return Account.offline(name)
+
+
+def upsert_account(cfg, account: "Account", make_primary: bool = False) -> "Account":
+    accounts = load_accounts(cfg)
+    key = account_key(account)
+    for index, item in enumerate(accounts):
+        if account_key(item) == key:
+            # 启动/刷新只回传令牌时，不要丢掉这个账户已绑定的皮肤。
+            if not account.skin_path:
+                account.skin_path = item.skin_path
+                if item.skin_variant == "slim":
+                    account.skin_variant = "slim"
+            accounts[index] = account
+            break
+    else:
+        accounts.append(account)
+    cfg.accounts = [item.to_entry() for item in accounts]
+    if make_primary or key == str(getattr(cfg, "primary_account", "") or ""):
+        sync_primary(cfg, account)
+    return account
+
+
+def set_primary_account(cfg, account: "Account") -> "Account | None":
+    accounts = load_accounts(cfg)
+    key = account_key(account)
+    target = next((item for item in accounts if account_key(item) == key), None)
+    if target is None:
+        return None
+    cfg.accounts = [item.to_entry() for item in accounts]
+    sync_primary(cfg, target)
+    return target
+
+
+def remove_account(cfg, account: "Account") -> "Account":
+    """移除账户；如果移除的是主账号，自动把下一个账户设为主账号。"""
+    key = account_key(account)
+    accounts = [item for item in load_accounts(cfg) if account_key(item) != key]
+    if not accounts:
+        accounts = [Account.offline(DEFAULT_OFFLINE_NAME)]
+    primary_key = str(getattr(cfg, "primary_account", "") or "")
+    if not any(account_key(item) == primary_key for item in accounts):
+        online = next((item for item in accounts if item.is_online), None)
+        target = online or accounts[0]
+    else:
+        target = next(item for item in accounts if account_key(item) == primary_key)
+    cfg.accounts = [item.to_entry() for item in accounts]
+    sync_primary(cfg, target)
+    return target

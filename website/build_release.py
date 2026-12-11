@@ -19,7 +19,17 @@ PUBLIC = SITE / "public"
 DOWNLOADS = PUBLIC / "downloads"
 PET_RELEASE = SITE / "pet_release.json"
 DEFAULT_SOURCE = Path(os.environ.get("DKL_SOURCE", str(SITE.parent / "launcher")))
-MOD_AGENT_SOURCE = Path(os.environ.get("DMA_SOURCE", str(SITE.parent / "mod_agent")))
+# 本机仓库实际叫 mod-agent-repo，且与 launcher-repo 同级；找不到时回退旧目录名。
+# 路径错误会让站点构建退回 public 里的旧清单，把已经发布的工坊版本覆盖回去。
+_DMA_CANDIDATES = (
+    SITE.parent.parent / "mod-agent-repo",
+    SITE.parent / "mod-agent-repo",
+    SITE.parent / "mod_agent",
+)
+_DMA_DEFAULT = next(
+    (path for path in _DMA_CANDIDATES if path.is_dir()), SITE.parent / "mod_agent"
+)
+MOD_AGENT_SOURCE = Path(os.environ.get("DMA_SOURCE", str(_DMA_DEFAULT)))
 MOD_AGENT_ASSETS = MOD_AGENT_SOURCE / "assets"
 MOD_AGENT_DIST = MOD_AGENT_SOURCE / "dist"
 DELIVERY = Path(os.environ.get("DKL_DELIVERY", str(Path.home() / "Tianxi")))

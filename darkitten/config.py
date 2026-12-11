@@ -16,7 +16,7 @@ APP_SHORT_NAME = "DKL"
 APP_TAGLINE = "恶魔小猫的秘密基地"
 APP_AUTHOR = "LFELKEEA"
 APP_EMAIL = "lfel278623@outlook.com"
-APP_VERSION = "1.23.4"
+APP_VERSION = "1.24.0"
 APP_ID = "DarkittenLauncher"
 DEFAULT_UPDATE_URL = "https://lfelkeea.github.io/darkitten-launcher/update.json"
 
@@ -153,6 +153,9 @@ class Config:
     microsoft_client_id: str = ""
     microsoft_email: str = ""
     account: dict[str, Any] = field(default_factory=dict)
+    # 多账户列表：每条包含 kind/name/uuid/令牌/皮肤绑定；主账号单独用 key 指向。
+    accounts: list[dict[str, Any]] = field(default_factory=list)
+    primary_account: str = ""
     # LittleSkin 账户资料（只保存令牌，不保存密码）；登录后会同步为游戏账户。
     littleskin_account: dict[str, Any] = field(default_factory=dict)
     skin_path: str = ""
@@ -477,6 +480,18 @@ class Config:
                 setattr(cfg, name, 50)
         cfg.launch_background = bool(cfg.launch_background)
         cfg.game_auto_optimize = bool(cfg.game_auto_optimize)
+        # 旧版本只有单份 account/player_name。加载时统一迁移成账户列表，
+        # 之后所有启动和皮肤逻辑都认列表，旧字段只作为主账号的镜像。
+        if not isinstance(cfg.accounts, list):
+            cfg.accounts = []
+        cfg.accounts = [item for item in cfg.accounts if isinstance(item, dict)]
+        cfg.primary_account = str(cfg.primary_account or "").strip()
+        try:
+            from .accounts import ensure_accounts
+
+            ensure_accounts(cfg)
+        except Exception:
+            pass
         return cfg
 
     @property

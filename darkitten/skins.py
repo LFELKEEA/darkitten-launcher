@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import urllib.error
 import urllib.request
@@ -9,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QRect, Qt
-from PySide6.QtGui import QColor, QImage, QPainter
+from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPixmap
 
 from .config import APP_DIR
 from .installer import _http_open
@@ -93,6 +94,41 @@ def save_local_skin(skin: SkinFile) -> Path:
 
 def local_skin_path() -> Path:
     return SKIN_DIR / LOCAL_SKIN_NAME
+
+
+def account_skin_copy_path(account) -> Path:
+    """每个账户各自一份读取到的正版皮肤副本，避免多个账号互相串皮肤。"""
+    raw = str(getattr(account, "key", "") or getattr(account, "name", "") or "account")
+    digest = hashlib.md5(raw.lower().encode("utf-8")).hexdigest()[:12]
+    return SKIN_DIR / f"account-{digest}.png"
+
+
+def account_face_pixmap(account, size: int = 48) -> QPixmap:
+    """按账户绑定的皮肤渲染圆角头像；账户没有皮肤时回退到默认皮肤。"""
+    image = QImage()
+    path = str(getattr(account, "skin_path", "") or "").strip()
+    if path:
+        try:
+            image = QImage(path)
+        except Exception:
+            image = QImage()
+    if image.isNull():
+        image = default_skin()
+    face = image.copy(8, 8, 8, 8)
+    scaled = face.scaled(
+        size, size, Qt.IgnoreAspectRatio, Qt.FastTransformation
+    )
+    canvas = QImage(size, size, QImage.Format_ARGB32)
+    canvas.fill(Qt.transparent)
+    painter = QPainter(canvas)
+    painter.setRenderHint(QPainter.Antialiasing, True)
+    radius = max(6.0, size / 5)
+    clip = QPainterPath()
+    clip.addRoundedRect(0.5, 0.5, size - 1, size - 1, radius, radius)
+    painter.setClipPath(clip)
+    painter.drawImage(0, 0, scaled)
+    painter.end()
+    return QPixmap.fromImage(canvas)
 
 
 def active_skin(profile: dict[str, Any] | None) -> CurrentSkin | None:

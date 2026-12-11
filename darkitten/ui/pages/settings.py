@@ -22,7 +22,17 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ...accounts import valid_player_name
+from ...accounts import (
+    Account,
+    account_key,
+    load_accounts,
+    ordered_accounts,
+    primary_account,
+    remove_account,
+    set_primary_account,
+    upsert_account,
+    valid_player_name,
+)
 from ...littleskin import clear_account as clear_littleskin_account
 from ...developer import (
     feedback_table_url,
@@ -40,6 +50,7 @@ from ...config import (
 )
 from ...java import JavaInfo, probe_java
 from ...microsoft_auth import is_legacy_client_id
+from ...skins import account_face_pixmap
 from ...snapshots import list_snapshots, snapshot_dir
 from ...workers import (
     CleanupWorker,
@@ -90,6 +101,11 @@ def _total_ram_mb() -> int:
     return 16384
 
 
+def _account_face(account: Account, size: int = 38):
+    """按账户绑定的皮肤渲染小头像；没有皮肤时使用默认皮肤。"""
+    return account_face_pixmap(account, size)
+
+
 class SettingsPage(QWidget):
     def __init__(self, main, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -116,6 +132,7 @@ class SettingsPage(QWidget):
         self._wallpaper_save_timer.timeout.connect(self.main.config.save)
         self._slider_labels: dict[QSlider, tuple[QLabel, str]] = {}
         self._build()
+        self.main.account_changed.connect(self.refresh_account)
         self.main.java_installs_changed.connect(self._populate_java)
         self.main.versions_changed.connect(self._update_java_requirement)
         self._populate_java(self.main.java_installs)
@@ -149,7 +166,11 @@ class SettingsPage(QWidget):
             (
                 "account",
                 "账户",
-                [self._build_account_card(), self._build_login_card()],
+                [
+                    self._build_primary_card(),
+                    self._build_accounts_card(),
+                    self._build_login_card(),
+                ],
             ),
             (
                 "game",
@@ -280,7 +301,7 @@ class SettingsPage(QWidget):
         layout.addWidget(control, 0, Qt.AlignRight | Qt.AlignVCenter)
         return row
 
-    def _build_account_card(self) -> QWidget:
+    def _build_primary_card(self) -> QWidget:
         card = Card()
         layout = QVBoxLayout(card)
         layout.setContentsMargins(20, 16, 20, 14)
@@ -289,9 +310,9 @@ class SettingsPage(QWidget):
         header = QHBoxLayout()
         header.addLayout(
             self._card_header(
-                "当前账户",
-                "Microsoft 正版和 LittleSkin 都可以作为当前游戏账户，"
-                "登录后启动游戏会直接使用这个角色。",
+                "主账号",
+                "启动游戏时默认使用主账号，顶部头像和皮肤都会跟随它。"
+                "在下方账号管理里可以添加多个正版、LittleSkin 或离线账户，随时切换。",
             ),
             1,
         )
@@ -303,11 +324,15 @@ class SettingsPage(QWidget):
         info = QWidget()
         info_layout = QHBoxLayout(info)
         info_layout.setContentsMargins(0, 0, 0, 0)
-        info_layout.setSpacing(10)
+        info_layout.setSpacing(11)
+        self.primary_face = QLabel()
+        self.primary_face.setFixedSize(48, 48)
+        self.primary_face.setPixmap(_account_face(Account.offline("Steve"), 48))
+        info_layout.addWidget(self.primary_face)
         texts = QVBoxLayout()
         texts.setSpacing(2)
         self.account_name = QLabel("离线账户")
-        self.account_name.setStyleSheet("font-size: 14px; font-weight: 700;")
+        self.account_name.setStyleSheet("font-size: 15px; font-weight: 700;")
         self.account_uuid = QLabel("")
         self.account_uuid.setObjectName("Tiny")
         self.account_uuid.setWordWrap(True)
@@ -321,12 +346,12 @@ class SettingsPage(QWidget):
         button_layout = QHBoxLayout(buttons)
         button_layout.setContentsMargins(0, 0, 0, 0)
         button_layout.setSpacing(8)
-        self.login_btn = QPushButton("邮箱登录")
+        self.login_btn = QPushButton("登录 Microsoft 账户")
         self.login_btn.setObjectName("Primary")
         self.login_btn.setCursor(Qt.PointingHandCursor)
         self.login_btn.setIcon(icons.icon("user", "#FFFFFF", 15))
         self.login_btn.setToolTip(
-            "打开系统浏览器，用 Microsoft 邮箱登录，授权完成后自动返回"
+            "打开系统浏览器登录 Microsoft 账户，授权完成后自动加入账号列表"
         )
         self.login_btn.clicked.connect(self._login_microsoft)
         self.verify_btn = QPushButton("验证码登录")
@@ -334,23 +359,25 @@ class SettingsPage(QWidget):
         self.verify_btn.setCursor(Qt.PointingHandCursor)
         self.verify_btn.setToolTip("浏览器无法跳回启动器时，可改用设备验证码登录")
         self.verify_btn.clicked.connect(self._login_device_code)
-        self.logout_btn = QPushButton("退出登录")
+        self.logout_btn = QPushButton("退出主账号")
         self.logout_btn.setObjectName("Ghost")
         self.logout_btn.setCursor(Qt.PointingHandCursor)
         self.logout_btn.clicked.connect(self._logout_account)
-        self.littleskin_btn = QPushButton("LittleSkin 登录")
+        self.littleskin_btn = QPushButton("登录 LittleSkin")
         self.littleskin_btn.setObjectName("Ghost")
         self.littleskin_btn.setCursor(Qt.PointingHandCursor)
         self.littleskin_btn.setIcon(icons.icon("globe", colors()["text2"], 15))
         self.littleskin_btn.setToolTip(
-            "使用 LittleSkin 账号登录，并把该角色设为当前游戏账户"
+            "使用 LittleSkin 账号登录，加入账号列表并设为主账号"
         )
         self.littleskin_btn.clicked.connect(self._login_littleskin)
-        skin_btn = QPushButton("管理皮肤")
+        skin_btn = QPushButton("管理主账号皮肤")
         skin_btn.setObjectName("Ghost")
         skin_btn.setCursor(Qt.PointingHandCursor)
         skin_btn.setIcon(icons.icon("shirt", colors()["text2"], 15))
-        skin_btn.clicked.connect(lambda: self.main.switch_page("skin"))
+        skin_btn.clicked.connect(
+            lambda: self._open_skin_for(primary_account(self.main.config))
+        )
         button_layout.addWidget(self.login_btn)
         button_layout.addWidget(self.verify_btn)
         button_layout.addWidget(self.logout_btn)
@@ -358,13 +385,213 @@ class SettingsPage(QWidget):
         button_layout.addWidget(skin_btn)
         layout.addWidget(
             self._row(
-                "账户操作",
-                "Microsoft 登录会在系统浏览器中完成；LittleSkin 登录后直接使用"
-                "该角色启动游戏。离线名称仅在未登录时生效。",
+                "主账号操作",
+                "Microsoft 登录会在系统浏览器中完成；登录成功后自动加入账号列表"
+                "并设为主账号。退出主账号会移除该账户并回到离线账户。",
                 buttons,
             )
         )
         return card
+
+    def _build_accounts_card(self) -> QWidget:
+        card = Card()
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(20, 16, 20, 14)
+        layout.setSpacing(0)
+
+        header = QHBoxLayout()
+        header.addLayout(
+            self._card_header(
+                "账号管理",
+                "这里列出所有可启动游戏的账户。每个账户都有独立的游戏名称和皮肤，"
+                "可以随时切换主账号，也可以指定其他账户启动。",
+            ),
+            1,
+        )
+        self.accounts_count = badge("0 个账户", "gray")
+        header.addWidget(self.accounts_count, 0, Qt.AlignTop)
+        layout.addLayout(header)
+        layout.addSpacing(8)
+
+        self.accounts_host = QWidget()
+        self.accounts_layout = QVBoxLayout(self.accounts_host)
+        self.accounts_layout.setContentsMargins(0, 0, 0, 0)
+        self.accounts_layout.setSpacing(2)
+        layout.addWidget(self.accounts_host)
+        layout.addWidget(hline())
+
+        add_box = QWidget()
+        add_layout = QHBoxLayout(add_box)
+        add_layout.setContentsMargins(0, 0, 0, 0)
+        add_layout.setSpacing(7)
+        self.offline_name_edit = QLineEdit()
+        self.offline_name_edit.setFixedWidth(220)
+        self.offline_name_edit.setMaxLength(16)
+        self.offline_name_edit.setPlaceholderText("新离线账户名称，如 Alex")
+        self.offline_name_edit.returnPressed.connect(self._add_offline_account)
+        add_btn = QPushButton("添加离线账户")
+        add_btn.setObjectName("Soft")
+        add_btn.setCursor(Qt.PointingHandCursor)
+        add_btn.setIcon(icons.icon("user", colors()["accent"], 15))
+        add_btn.clicked.connect(self._add_offline_account)
+        add_layout.addWidget(self.offline_name_edit)
+        add_layout.addWidget(add_btn)
+        add_layout.addStretch(1)
+        layout.addWidget(
+            self._row(
+                "添加离线账户",
+                "离线账户使用 3-16 位字母、数字或下划线作为游戏名称；"
+                "正版和 LittleSkin 账户请用上方按钮登录添加。",
+                add_box,
+            )
+        )
+        return card
+
+    def _account_row(self, account: Account, is_primary: bool) -> QWidget:
+        row = QFrame()
+        row.setObjectName("AccountListItem")
+        row.setAttribute(Qt.WA_StyledBackground, True)
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(10)
+
+        face = QLabel()
+        face.setFixedSize(38, 38)
+        face.setPixmap(_account_face(account, 38))
+        layout.addWidget(face)
+
+        texts = QVBoxLayout()
+        texts.setSpacing(1)
+        name = QLabel(account.name or "未命名账户")
+        name.setStyleSheet("font-weight: 700; font-size: 13px;")
+        texts.addWidget(name)
+        uid = account.uuid or ""
+        short_uid = f"UUID {uid[:8]}…{uid[-4:]}" if uid else "无 UUID"
+        meta = QLabel(f"{account.kind_label} · {short_uid}")
+        meta.setObjectName("Tiny")
+        meta.setWordWrap(True)
+        texts.addWidget(meta)
+        layout.addLayout(texts, 1)
+
+        if is_primary:
+            layout.addWidget(badge("主账号", "green"))
+
+        if not is_primary:
+            primary_btn = QPushButton("设为主账号")
+            primary_btn.setObjectName("Soft")
+            primary_btn.setCursor(Qt.PointingHandCursor)
+            primary_btn.clicked.connect(
+                lambda _=False, item=account: self._set_primary_ui(item)
+            )
+            layout.addWidget(primary_btn)
+
+        skin_btn = QPushButton("皮肤")
+        skin_btn.setObjectName("Ghost")
+        skin_btn.setCursor(Qt.PointingHandCursor)
+        skin_btn.setToolTip("在皮肤页管理这个账户的皮肤")
+        skin_btn.clicked.connect(
+            lambda _=False, item=account: self._open_skin_for(item)
+        )
+        layout.addWidget(skin_btn)
+
+        remove_btn = icon_button(
+            "trash", "从账号列表移除", colors()["red"], 30, 16
+        )
+        remove_btn.clicked.connect(
+            lambda _=False, item=account: self._remove_account_ui(item)
+        )
+        layout.addWidget(remove_btn)
+        return row
+
+    def refresh_accounts(self) -> None:
+        if not hasattr(self, "accounts_layout"):
+            return
+        while self.accounts_layout.count():
+            item = self.accounts_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        accounts = ordered_accounts(self.main.config)
+        primary = primary_account(self.main.config)
+        primary_key = account_key(primary)
+        for account in accounts:
+            self.accounts_layout.addWidget(
+                self._account_row(account, account_key(account) == primary_key)
+            )
+        self.accounts_count.setText(f"{len(accounts)} 个账户")
+
+    def _add_offline_account(self) -> None:
+        name = self.offline_name_edit.text().strip()
+        if not valid_player_name(name):
+            self.main.toast("名称需为 3-16 位字母、数字或下划线", "error")
+            return
+        account = Account.offline(name)
+        exists = any(
+            account_key(item) == account_key(account)
+            for item in load_accounts(self.main.config)
+        )
+        if exists:
+            self.main.toast("账号列表里已经有这个离线账户", "info")
+            return
+        upsert_account(self.main.config, account)
+        self.main.config.save()
+        self.offline_name_edit.clear()
+        self.main.account_changed.emit()
+        self.main.toast(f"已添加离线账户：{name}", "success")
+
+    def _set_primary_ui(self, account: Account) -> None:
+        target = set_primary_account(self.main.config, account)
+        if target is None:
+            self.main.toast("账户不存在，列表已刷新", "info")
+            self.refresh_accounts()
+            return
+        self.main.config.save()
+        self.main.account_changed.emit()
+        self.main.toast(f"主账号已切换为：{target.name}", "success")
+
+    def _open_skin_for(self, account: Account) -> None:
+        opener = getattr(self.main, "open_skin_for_account", None)
+        if callable(opener):
+            opener(account)
+        else:
+            self.main.switch_page("skin")
+
+    def _remove_account_ui(self, account: Account) -> None:
+        accounts = load_accounts(self.main.config)
+        if len(accounts) <= 1:
+            self.main.toast("至少需要保留一个账户", "info")
+            return
+        was_primary = account_key(account) == str(
+            self.main.config.primary_account or ""
+        )
+        dialog = ConfirmDialog(
+            self.main,
+            "移除账户",
+            f"将从账号列表移除「{account.name}」。",
+            primary_text="移除",
+            secondary_text="取消",
+            icon_name="trash",
+            icon_color=colors()["red"],
+            details=(
+                "不会删除游戏存档或皮肤库图片。"
+                + (" 这是当前主账号，移除后会自动切换到其他账户。" if was_primary else "")
+            ),
+        )
+        if not dialog.exec():
+            return
+        if account.is_littleskin:
+            try:
+                from ...littleskin import load_account as load_littleskin_profile
+
+                profile = load_littleskin_profile(self.main.config)
+                if str(profile.uuid or "") == str(account.uuid or ""):
+                    clear_littleskin_account(self.main.config)
+            except Exception:
+                pass
+        remove_account(self.main.config, account)
+        self.main.config.save()
+        self.main.account_changed.emit()
+        self.main.toast(f"已移除账户：{account.name}", "info")
 
     def _build_login_card(self) -> QWidget:
         card = Card()
@@ -493,20 +720,6 @@ class SettingsPage(QWidget):
                 "每个版本以 versions/<版本名> 为独立游戏目录，Mod、存档和配置互不影响。"
                 "切换后已有的公共 mods 不会被自动移动。",
                 isolation_box,
-            )
-        )
-        layout.addWidget(hline())
-
-        self.name_edit = QLineEdit(self.main.config.player_name)
-        self.name_edit.setFixedWidth(220)
-        self.name_edit.setMaxLength(16)
-        self.name_edit.setPlaceholderText("3-16 位字母、数字或下划线")
-        self.name_edit.editingFinished.connect(self._save_name)
-        layout.addWidget(
-            self._row(
-                "玩家名称",
-                "离线模式使用的游戏内名称；登录正版后以正版账户为准。",
-                self.name_edit,
             )
         )
         layout.addWidget(hline())
@@ -1594,7 +1807,7 @@ class SettingsPage(QWidget):
 
     # ------------------------------------------------------------------
     def refresh_account(self) -> None:
-        account = self.main.current_account()
+        account = primary_account(self.main.config)
         current_client_id = str(
             self.main.config.microsoft_client_id or ""
         ).strip()
@@ -1620,9 +1833,11 @@ class SettingsPage(QWidget):
             self.account_name.setText(account.name or "正版账户")
             uid = account.uuid or ""
             self.account_uuid.setText(
-                f"UUID {uid[:8]}…{uid[-4:]}" if uid else "已登录 Microsoft 账户"
+                f"UUID {uid[:8]}…{uid[-4:]} · 启动时默认使用该正版账户"
+                if uid
+                else "已登录 Microsoft 账户"
             )
-            self.login_btn.setText("重新登录")
+            self.login_btn.setText("登录 Microsoft 账户")
             self.verify_btn.setVisible(False)
             self.logout_btn.setVisible(True)
         elif account.is_littleskin:
@@ -1635,23 +1850,26 @@ class SettingsPage(QWidget):
                 if uid
                 else "已登录 LittleSkin，启动时使用该角色"
             )
-            self.login_btn.setText("Microsoft 登录")
+            self.login_btn.setText("登录 Microsoft 账户")
             self.verify_btn.setVisible(False)
             self.logout_btn.setVisible(True)
         else:
             self.account_badge.setText("离线模式")
             self.account_badge.setProperty("badge", "gray")
-            self.account_name.setText(f"离线账户 · {self.main.config.player_name}")
+            self.account_name.setText(f"离线账户 · {account.name or 'Steve'}")
+            uid = account.uuid or ""
             self.account_uuid.setText(
-                "未登录游戏账户，启动时使用上面的离线名称。"
+                f"UUID {uid[:8]}…{uid[-4:]} · 启动时使用该离线名称"
+                if uid
+                else "未登录游戏账户，启动时使用离线名称。"
             )
-            self.login_btn.setText("邮箱登录")
+            self.login_btn.setText("登录 Microsoft 账户")
             self.verify_btn.setVisible(True)
             self.logout_btn.setVisible(False)
-        self.littleskin_btn.setText(
-            "切换 LittleSkin" if account.is_littleskin else "LittleSkin 登录"
-        )
+        self.littleskin_btn.setText("登录 LittleSkin")
+        self.primary_face.setPixmap(_account_face(account, 48))
         repolish(self.account_badge)
+        self.refresh_accounts()
 
     def _update_legacy_note(self) -> None:
         legacy = is_legacy_client_id(self.client_edit.text())
@@ -1717,10 +1935,12 @@ class SettingsPage(QWidget):
             self._apply_account(dialog.account)
 
     def _apply_account(self, account) -> None:
-        self.main.config.account = account.to_config()
+        upsert_account(self.main.config, account, make_primary=True)
         self.main.config.save()
         self.main.account_changed.emit()
-        self.main.toast(f"已登录 Microsoft 账户：{account.name}", "success")
+        self.main.toast(
+            f"已添加 Microsoft 账户并设为主账号：{account.name}", "success"
+        )
 
     def _login_littleskin(self) -> None:
         dialog = LittleSkinLoginDialog(self.main)
@@ -1734,13 +1954,14 @@ class SettingsPage(QWidget):
         )
 
     def _logout_account(self) -> None:
-        account = self.main.current_account()
+        account = primary_account(self.main.config)
         if account.is_littleskin:
             name = account.name or "LittleSkin 角色"
             dialog = ConfirmDialog(
                 self.main,
                 "退出 LittleSkin 账户",
-                f"将退出 LittleSkin 角色「{name}」，并改回离线账户启动游戏。",
+                f"将从账号列表移除 LittleSkin 角色「{name}」，"
+                "并改回离线账户启动游戏。",
                 primary_text="退出登录",
                 secondary_text="取消",
                 icon_name="warning",
@@ -1749,7 +1970,8 @@ class SettingsPage(QWidget):
             if not dialog.exec():
                 return
             clear_littleskin_account(self.main.config)
-            self.main.config.account = {}
+            remove_account(self.main.config, account)
+            self._fallback_to_offline()
             self.main.config.save()
             self.main.account_changed.emit()
             self.main.toast("已退出 LittleSkin 账户", "info")
@@ -1759,17 +1981,35 @@ class SettingsPage(QWidget):
         dialog = ConfirmDialog(
             self.main,
             "退出正版账户",
-            "退出后将以离线账户启动游戏，正版服务器将无法进入。确定退出吗？",
+            f"将从账号列表移除正版账户「{account.name or 'Microsoft 账户'}」，"
+            "并改回离线账户启动游戏。",
             primary_text="退出登录",
             secondary_text="取消",
             icon_name="warning",
+            details="其他账户会保留，重新登录后可以再次加入。",
         )
         if not dialog.exec():
             return
-        self.main.config.account = {}
+        remove_account(self.main.config, account)
+        self._fallback_to_offline()
         self.main.config.save()
         self.main.account_changed.emit()
         self.main.toast("已退出正版账户", "info")
+
+    def _fallback_to_offline(self) -> None:
+        """退出在线主账号后优先切回离线账户。"""
+        offline = next(
+            (
+                item
+                for item in load_accounts(self.main.config)
+                if not item.is_online
+            ),
+            None,
+        )
+        if offline is None:
+            offline = Account.offline(self.main.config.player_name or "Steve")
+            upsert_account(self.main.config, offline)
+        set_primary_account(self.main.config, offline)
 
     def _save_background(self, checked: bool) -> None:
         checked = bool(checked)
@@ -1812,19 +2052,6 @@ class SettingsPage(QWidget):
         self.game_dir.setText(folder)
         self.main.refresh_versions()
         self.main.toast("游戏目录已更新", "success")
-
-    def _save_name(self) -> None:
-        name = self.name_edit.text().strip()
-        if name == self.main.config.player_name:
-            return
-        if not valid_player_name(name):
-            self.main.toast("名称需为 3-16 位字母、数字或下划线", "error")
-            self.name_edit.setText(self.main.config.player_name)
-            return
-        self.main.config.player_name = name
-        self.main.config.save()
-        self.main.account_changed.emit()
-        self.main.toast("玩家名称已更新", "success")
 
     def _on_memory(self, value: int) -> None:
         value = int(round(value / 512) * 512)

@@ -16,7 +16,13 @@ from PySide6.QtWidgets import (
 )
 
 from ... import worlds
-from ...accounts import offline_uuid
+from ...accounts import (
+    Account,
+    account_key,
+    load_accounts,
+    offline_uuid,
+    sync_primary,
+)
 from ...versions import (
     LOADER_COLORS,
     VersionSummary,
@@ -240,8 +246,18 @@ class HomePage(QWidget):
             "color: rgba(255,255,255,190); background: rgba(255,255,255,26);"
             "border-radius: 9px; padding: 5px 10px; font-size: 11px; font-weight: 600;"
         )
+        self.account_switch_btn = icon_button(
+            "migrate", "选择其他账号启动游戏", "#FFFFFF", 32, 17
+        )
+        self.account_switch_btn.setStyleSheet(
+            "QPushButton#IconBtn { background: rgba(255,255,255,26);"
+            " border-radius: 9px; }"
+            "QPushButton#IconBtn:hover { background: rgba(255,255,255,54); }"
+        )
+        self.account_switch_btn.clicked.connect(self._open_account_picker)
         actions.addWidget(self.launch_btn)
         actions.addWidget(self.hero_status, 0, Qt.AlignVCenter)
+        actions.addWidget(self.account_switch_btn, 0, Qt.AlignVCenter)
         actions.addStretch(1)
         left.addLayout(actions)
 
@@ -717,7 +733,7 @@ class HomePage(QWidget):
             )
             self.account_btn.setToolTip("管理 LittleSkin 账户")
         else:
-            uid = offline_uuid(self.main.config.player_name)
+            uid = account.uuid or offline_uuid(account.name)
             self.account_uuid.setText(f"UUID {uid[:8]}…{uid[-4:]}")
             self.account_badge.setText("离线模式")
             self.account_badge.setProperty("badge", "gray")
@@ -728,21 +744,43 @@ class HomePage(QWidget):
         repolish(self.account_badge)
 
     def edit_account(self) -> None:
-        if self.main.current_account().is_online:
+        account = self.main.current_account()
+        if account.is_online:
             self.main.switch_page("settings")
             return
         dialog = TextInputDialog(
             self.main,
             "修改玩家名称",
             "离线模式使用的游戏内名称。",
-            self.main.config.player_name,
+            account.name or self.main.config.player_name,
         )
         if dialog.exec():
-            self.main.config.player_name = dialog.value()
+            renamed = Account.offline(dialog.value())
+            renamed.skin_path = account.skin_path
+            renamed.skin_variant = account.skin_variant
+            accounts = load_accounts(self.main.config)
+            if any(
+                account_key(item) == account_key(renamed)
+                and account_key(item) != account_key(account)
+                for item in accounts
+            ):
+                self.main.toast("已经有一个同名离线账户了", "error")
+                return
+            accounts = [
+                renamed if account_key(item) == account_key(account) else item
+                for item in accounts
+            ]
+            if not any(account_key(item) == account_key(renamed) for item in accounts):
+                accounts.append(renamed)
+            self.main.config.accounts = [item.to_entry() for item in accounts]
+            sync_primary(self.main.config, renamed)
             self.main.config.save()
             self.main.account_changed.emit()
             self._update_hero()
             self.main.toast("玩家名称已更新", "success")
+
+    def _open_account_picker(self) -> None:
+        self.main.open_account_picker()
 
     def _on_launch_click(self) -> None:
         if self.main.launch_active:

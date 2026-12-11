@@ -302,7 +302,9 @@ def prepare_launch(
         user_type = "mojang"
         client_id = ""
     else:
-        name = cfg.player_name.strip()
+        # 离线账户使用账户自己的名称启动，不能落回主账号的 player_name，
+        # 否则在首页选择其他离线账户时会串成同一个游戏角色。
+        name = (account.name or cfg.player_name).strip()
         if not valid_player_name(name):
             raise LaunchError("玩家名称需为 3-16 位字母、数字或下划线。")
         auth_uuid = offline_uuid(name)
