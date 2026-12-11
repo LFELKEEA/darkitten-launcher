@@ -1,14 +1,14 @@
 {
   "name": "Darkitten Mod Agent",
-  "version": "3.9.2",
-  "released": "2026-12-10",
+  "version": "3.9.3",
+  "released": "2026-12-11",
   "kind": "online",
   "policy": "online-first",
-  "download_url": "https://github.com/LFELKEEA/darkitten-mod-agent/releases/download/mod-agent-v3.9.2/DarkittenModAgent-3.9.2.zip",
+  "download_url": "https://github.com/LFELKEEA/darkitten-mod-agent/releases/download/mod-agent-v3.9.3/DarkittenModAgent-3.9.3.zip",
   "page_url": "https://lfelkeea.github.io/darkitten-launcher/",
   "bootstrap_url": "https://lfelkeea.github.io/darkitten-launcher/mod_agent_bootstrap.json",
-  "sha256": "1d77b7e2b4e6da6df9286084ab6dbe027da214f3dccb8749979a57175a388c98",
-  "size": 64251721,
+  "sha256": "475f9c1721294f9ad5af1d5c4e453cf4678fc31e20b711f228d9298eeb333f18",
+  "size": 64251176,
   "bundled": [],
   "online_resources": [
     {
@@ -61,10 +61,10 @@
     }
   ],
   "notes": [
-    "运行时验收默认 fail closed：工程没有可执行 GameTest 时返回未验证并阻断交付，--allow-unverified 只放行“完全缺少测试”，TODO/恒真/无断言不能绕过。",
-    "新增 GameTest 质量门禁：按 .mcmod/testgen-manifest.json 校验测试文件、注解、TODO 与断言，拒绝恒真/自证断言，JUnit 测试同样检查；注释里的 @GameTest 不算测试。",
-    "testgen 接线 Fabric / Forge / NeoForge 的 GameTest 执行：Fabric 使用 Yarn 映射与 fabric-gametest entrypoint，Forge / NeoForge 通过 RegisterGameTestsEvent；item / block / entity 生成精确注册 ID 断言，其它功能生成显式 TODO 失败测试。",
-    "运行时报告新增结构化 diagnostics 与日志尾部；studio_verify 同时跑 GameTest 与服务端冒烟并写 verify-acceptance.json，package 增加发布前门禁；game_playtest 支持 entity_id，缺失 Mod 实体不再回退原版僵尸。",
-    "验证：dma 与 tests 编译通过；新增 runtime 验收 31 项、目标 106 项、全量 694 项测试通过。"
+    "设计阶段改为草案制：自动生成的规格可以删改跑题节点，但必须给出独特承诺、可玩循环、内容必要性、节奏平衡、美术一致性和可交付核心切片。",
+    "基础规则重写：编译与运行证据只证明工程可用，不得当作设计质量通过；新增物品/方块必须说明玩家为何需要、如何获得、如何使用、如何改变决策。",
+    "验收拆分为工程验收与玩法/表现验收：先跑 audit / build / gametest / server / client / package，再对照设计支柱与核心循环逐条核对行为证据，找不到真实行为判为功能缺失。",
+    "生物、结构、进度等不强制配方，改用对应的生成或解锁方式；未运行的门禁一律标记“未验证”。",
+    "验证：dma 与 tests 编译通过；全量 694 项测试通过（0 失败、0 错误、0 跳过）。本次只改舞台提示词。"
   ]
 }
