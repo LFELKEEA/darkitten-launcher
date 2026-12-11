@@ -4,7 +4,7 @@
   "released": "2026-12-11",
   "kind": "online",
   "policy": "online-first",
-  "download_url": "https://github.com/LFELKEEA/darkitten-mod-agent/releases/download/mod-agent-v3.9.3/DarkittenModAgent-3.9.3.zip",
+  "download_url": "https://lfelkeea.github.io/darkitten-launcher/downloads/DarkittenModAgent-3.9.3.zip",
   "page_url": "https://lfelkeea.github.io/darkitten-launcher/",
   "bootstrap_url": "https://lfelkeea.github.io/darkitten-launcher/mod_agent_bootstrap.json",
   "sha256": "475f9c1721294f9ad5af1d5c4e453cf4678fc31e20b711f228d9298eeb333f18",
