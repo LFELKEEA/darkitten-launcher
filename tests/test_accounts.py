@@ -44,12 +44,17 @@ def legacy_config(**overrides) -> Config:
 
 class MigrationTests(unittest.TestCase):
     def test_legacy_offline_player_becomes_primary(self):
-        cfg = legacy_config(player_name="Alex", skin_path="C:/skins/alex.png")
-        accounts = ensure_accounts(cfg)
-        self.assertEqual([item.name for item in accounts], ["Alex"])
-        self.assertEqual(cfg.primary_account, "offline:alex")
-        self.assertEqual(cfg.player_name, "Alex")
-        self.assertEqual(cfg.skin_path, "C:/skins/alex.png")
+        with tempfile.TemporaryDirectory() as tmp:
+            skin = Path(tmp, "alex.png")
+            skin.write_bytes(b"png")
+            cfg = legacy_config(player_name="Alex", skin_path=str(skin))
+            accounts = ensure_accounts(cfg)
+            self.assertEqual([item.name for item in accounts], ["Alex"])
+            self.assertEqual(cfg.primary_account, "offline:alex")
+            self.assertEqual(cfg.player_name, "Alex")
+            self.assertEqual(cfg.skin_path, str(skin))
+            self.assertEqual(accounts[0].skin_path, str(skin))
+            self.assertEqual(cfg.accounts[0]["skin_path"], str(skin))
 
     def test_legacy_online_account_is_preferred(self):
         cfg = legacy_config(
@@ -136,6 +141,84 @@ class AccountOperationTests(unittest.TestCase):
             account_key(Account.offline("Alex")),
             account_key(Account.offline("alex")),
         )
+
+    def test_stale_primary_skin_falls_back_to_preview_copy(self):
+        """旧版全局路径失效时，主账号要认领遗留的 local-skin.png。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            preview = Path(tmp, "local-skin.png")
+            preview.write_bytes(b"png")
+            cfg = legacy_config(player_name="Steve")
+            ensure_accounts(cfg)
+            cfg.skin_path = str(Path(tmp, "deleted-temp.png"))
+            cfg.accounts[0]["skin_path"] = str(Path(tmp, "deleted-temp.png"))
+            with mock.patch(
+                "darkitten.accounts._local_preview_skin_path",
+                return_value=str(preview),
+            ):
+                ensure_accounts(cfg)
+
+        self.assertEqual(cfg.primary_account, "offline:steve")
+        self.assertEqual(cfg.skin_path, str(preview))
+        self.assertEqual(cfg.accounts[0]["skin_path"], str(preview))
+        self.assertEqual(primary_account(cfg).skin_path, str(preview))
+
+    def test_primary_skin_persists_when_other_account_has_skin(self):
+        """其他账户已有皮肤时，主账号也要保留自己的皮肤并写回账户列表。"""
+        primary_uuid = "069a79f4-44e9-4726-a5be-fca90e38aaf5"
+        with tempfile.TemporaryDirectory() as tmp:
+            primary_skin = Path(tmp, "primary.png")
+            primary_skin.write_bytes(b"png")
+            other_skin = Path(tmp, "other.png")
+            other_skin.write_bytes(b"png")
+            cfg = legacy_config(
+                player_name="Steve",
+                account={
+                    "kind": "msa",
+                    "name": "LFELKEEA",
+                    "uuid": primary_uuid,
+                },
+                primary_account=f"msa:{primary_uuid}",
+                skin_path=str(primary_skin),
+            )
+            cfg.accounts = [
+                {
+                    "kind": "msa",
+                    "name": "LFELKEEA",
+                    "uuid": primary_uuid,
+                    "skin_path": "",
+                    "skin_variant": "classic",
+                },
+                {
+                    "kind": "offline",
+                    "name": "Alex",
+                    "uuid": offline_uuid("Alex"),
+                    "skin_path": str(other_skin),
+                    "skin_variant": "classic",
+                },
+            ]
+            ensure_accounts(cfg)
+
+        self.assertEqual(cfg.primary_account, f"msa:{primary_uuid}")
+        self.assertEqual(cfg.skin_path, str(primary_skin))
+        primary_entry = next(
+            item
+            for item in cfg.accounts
+            if item.get("uuid") == primary_uuid
+        )
+        self.assertEqual(primary_entry["skin_path"], str(primary_skin))
+        self.assertEqual(primary_account(cfg).skin_path, str(primary_skin))
+
+    def test_account_face_uses_own_copy_when_binding_is_missing(self):
+        from darkitten import skins
+
+        account = Account.offline("Alex")
+        account.skin_path = "C:/definitely-missing/alex.png"
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            skins, "SKIN_DIR", Path(tmp)
+        ):
+            copy = skins.account_skin_copy_path(account)
+            copy.write_bytes(b"png")
+            self.assertEqual(skins.account_skin_file(account), copy)
 
 
 class OfflineLaunchNameTests(unittest.TestCase):

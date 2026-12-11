@@ -4,6 +4,7 @@ import hashlib
 import re
 import uuid
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from .secret import protect, unprotect
@@ -177,6 +178,30 @@ def _skin_fields(data: dict[str, Any]) -> tuple[str, str]:
     return path, variant
 
 
+def _usable_skin_path(path: Any) -> str:
+    """只保留真实存在的皮肤文件；旧版本留下的失效路径视同没有皮肤。"""
+    raw = str(path or "").strip()
+    if not raw:
+        return ""
+    try:
+        return raw if Path(raw).is_file() else ""
+    except OSError:
+        return ""
+
+
+def _local_preview_skin_path() -> str:
+    """旧版本唯一保存的预览副本，主账号皮肤迁移时用作最后回退。"""
+    try:
+        from .config import APP_DIR
+    except Exception:
+        return ""
+    path = APP_DIR / "skins" / "local-skin.png"
+    try:
+        return str(path) if path.is_file() else ""
+    except OSError:
+        return ""
+
+
 def account_key(account: "Account") -> str:
     """账户在一个配置里的稳定标识，同时也是主账号指针。"""
     if account.is_msa:
@@ -260,13 +285,23 @@ def ensure_accounts(cfg) -> list["Account"]:
         online = next((item for item in accounts if item.is_online), None)
         primary_key = account_key(online or accounts[0])
     cfg.primary_account = primary_key
-    cfg.accounts = [item.to_entry() for item in accounts]
 
     primary = by_key[primary_key]
+    # 账户头像和游戏皮肤都读账户自己的 skin_path；旧版本的全局路径可能指向
+    # 已被清理的临时文件，失效后头像会退回默认 Steve。这里先校验再回填，
+    # 并且必须在写回 cfg.accounts 之前完成，否则修复结果下次启动就会丢失。
+    primary.skin_path = _usable_skin_path(primary.skin_path)
+    if not primary.skin_path:
+        primary.skin_path = _usable_skin_path(getattr(cfg, "skin_path", ""))
     if not primary.skin_path and not any(
-        item.skin_path for item in accounts if account_key(item) != primary_key
+        _usable_skin_path(item.skin_path)
+        for item in accounts
+        if account_key(item) != primary_key
     ):
-        primary.skin_path = str(getattr(cfg, "skin_path", "") or "").strip()
+        # 只有确认其他账户没有绑定皮肤时才认领旧版预览副本，避免串皮肤。
+        primary.skin_path = _local_preview_skin_path()
+
+    cfg.accounts = [item.to_entry() for item in accounts]
     sync_primary(cfg, primary)
     return accounts
 

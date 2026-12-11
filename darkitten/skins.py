@@ -103,15 +103,40 @@ def account_skin_copy_path(account) -> Path:
     return SKIN_DIR / f"account-{digest}.png"
 
 
+def account_skin_candidates(account) -> list[Path]:
+    """账户头像可用的皮肤文件，按优先级排列：账户绑定路径 → 账户副本。"""
+    candidates: list[Path] = []
+    configured = str(getattr(account, "skin_path", "") or "").strip()
+    if configured:
+        candidates.append(Path(configured))
+    copy = account_skin_copy_path(account)
+    if copy not in candidates:
+        candidates.append(copy)
+    return candidates
+
+
+def account_skin_file(account) -> Path | None:
+    """返回账户当前可用的皮肤文件；没有绑定或路径失效时返回 None。"""
+    for path in account_skin_candidates(account):
+        try:
+            if path.is_file():
+                return path
+        except OSError:
+            continue
+    return None
+
+
 def account_face_pixmap(account, size: int = 48) -> QPixmap:
     """按账户绑定的皮肤渲染圆角头像；账户没有皮肤时回退到默认皮肤。"""
     image = QImage()
-    path = str(getattr(account, "skin_path", "") or "").strip()
-    if path:
+    for path in account_skin_candidates(account):
         try:
-            image = QImage(path)
+            candidate = QImage(str(path))
         except Exception:
-            image = QImage()
+            candidate = QImage()
+        if not candidate.isNull():
+            image = candidate
+            break
     if image.isNull():
         image = default_skin()
     face = image.copy(8, 8, 8, 8)

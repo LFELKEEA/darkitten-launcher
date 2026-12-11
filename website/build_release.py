@@ -605,12 +605,22 @@ def deploy_github(version: str, repo: str, source: Path) -> str:
     (PUBLIC / ".nojekyll").write_text("", encoding="utf-8")
 
     public_files = []
+    current_downloads = (
+        f"DKL-{version}-update.zip",
+        f"DarkittenLauncher-{version}-source.zip",
+        f"DarkittenLauncher-{version}-source.txt",
+    )
     for path in sorted(PUBLIC.rglob("*")):
         if not path.is_file():
             continue
         relative = path.relative_to(PUBLIC)
         if ".git" in relative.parts or ".sync-part" in path.name:
             continue
+        # 历史版本的下载包留在本地留档，不再重复上传到 Pages：
+        # 既拖慢发布，也会把站点撑大导致 Pages 部署超时。
+        if relative.parts and relative.parts[0] == "downloads":
+            if relative.name not in current_downloads:
+                continue
         if path.stat().st_size > MAX_PAGES_FILE_BYTES:
             print(
                 f"skip pages upload: {relative.as_posix()} "
