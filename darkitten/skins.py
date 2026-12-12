@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
+import re
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import dataclass
@@ -17,10 +20,13 @@ from .installer import _http_open
 from .microsoft_auth import USER_AGENT, fetch_profile
 
 SKIN_API_URL = "https://api.minecraftservices.com/minecraft/profile/skins"
+MOJANG_LOOKUP_URL = "https://api.mojang.com/users/profiles/minecraft/{name}"
+SESSION_SERVER_URL = "https://sessionserver.mojang.com/session/minecraft/profile/{uuid}"
 SKIN_DIR = APP_DIR / "skins"
 LOCAL_SKIN_NAME = "local-skin.png"
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 VALID_VARIANTS = ("classic", "slim")
+PLAYER_NAME_RE = re.compile(r"^[A-Za-z0-9_]{3,16}$")
 
 
 class SkinError(Exception):
@@ -42,6 +48,17 @@ class CurrentSkin:
     url: str = ""
     skin_id: str = ""
     alias: str = ""
+
+
+@dataclass
+class PlayerSkin:
+    """按玩家名称查询到的正版皮肤，附带可直接入库的 PNG 数据。"""
+
+    name: str
+    uuid: str
+    file: SkinFile
+    variant: str = "classic"
+    url: str = ""
 
 
 def _friendly_size(width: int, height: int) -> str:
@@ -214,6 +231,127 @@ def fetch_account_skin(
         if skin.variant not in VALID_VARIANTS:
             skin.variant = "classic"
     return skin, account
+
+
+def normalize_player_name(name: str) -> str:
+    """校验正版玩家名称，返回去掉首尾空白后的名称。"""
+    clean = str(name or "").strip()
+    if not clean:
+        raise SkinError("请输入要查询的正版玩家名称。")
+    if not PLAYER_NAME_RE.fullmatch(clean):
+        raise SkinError(
+            "正版玩家名称只能包含字母、数字和下划线，长度为 3-16 个字符。"
+        )
+    return clean
+
+
+def _read_json(
+    url: str, timeout: int, *, not_found: str = ""
+) -> Any:
+    try:
+        with _http_open(
+            url,
+            timeout=timeout,
+            headers={"Accept": "application/json"},
+        ) as response:
+            raw = response.read()
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404 and not_found:
+            raise SkinError(not_found) from exc
+        detail = ""
+        try:
+            detail = _api_message(exc.read(), exc.code)
+        except Exception:
+            detail = ""
+        raise SkinError(
+            detail or f"Mojang 接口返回 HTTP {exc.code}，请稍后再试。"
+        ) from exc
+    except Exception as exc:
+        raise SkinError(f"连接 Mojang 服务器失败：{exc}") from exc
+    if not raw.strip():
+        return None
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise SkinError("Mojang 返回的数据无法解析，请稍后再试。") from exc
+
+
+def _session_texture(profile: dict[str, Any]) -> tuple[str, str]:
+    """从会话档案的 textures 属性里解析皮肤地址与手臂模型。"""
+    properties = profile.get("properties")
+    if not isinstance(properties, list):
+        return "", "classic"
+    for prop in properties:
+        if not isinstance(prop, dict):
+            continue
+        if str(prop.get("name") or "") != "textures":
+            continue
+        value = str(prop.get("value") or "")
+        if not value:
+            continue
+        try:
+            payload = json.loads(base64.b64decode(value).decode("utf-8"))
+        except Exception:
+            continue
+        textures = payload.get("textures") if isinstance(payload, dict) else None
+        skin = textures.get("SKIN") if isinstance(textures, dict) else None
+        if not isinstance(skin, dict) or not skin.get("url"):
+            continue
+        metadata = skin.get("metadata")
+        model = ""
+        if isinstance(metadata, dict):
+            model = str(metadata.get("model") or "")
+        return str(skin["url"]), "slim" if model.lower() == "slim" else "classic"
+    return "", "classic"
+
+
+def _download_skin_bytes(url: str, timeout: int = 30) -> bytes:
+    try:
+        with _http_open(
+            url,
+            timeout=timeout,
+            headers={"Accept": "image/png,image/*;q=0.8"},
+        ) as response:
+            return response.read()
+    except Exception as exc:
+        raise SkinError(f"下载皮肤纹理失败：{exc}") from exc
+
+
+def fetch_player_skin(name: str, timeout: int = 20) -> PlayerSkin:
+    """按正版玩家名称查询 Mojang，下载该玩家当前使用的皮肤。"""
+    clean = normalize_player_name(name)
+    lookup = _read_json(
+        MOJANG_LOOKUP_URL.format(name=urllib.parse.quote(clean)),
+        timeout,
+        not_found=f"找不到名为「{clean}」的正版玩家，请检查名称是否正确。",
+    )
+    if not isinstance(lookup, dict) or not lookup.get("id") or not lookup.get("name"):
+        raise SkinError(f"找不到名为「{clean}」的正版玩家，请检查名称是否正确。")
+    uuid_hex = str(lookup["id"])
+    real_name = str(lookup["name"])
+    profile = _read_json(
+        SESSION_SERVER_URL.format(uuid=urllib.parse.quote(uuid_hex)),
+        timeout,
+        not_found=f"已找到「{real_name}」，但读取玩家档案失败，请稍后再试。",
+    )
+    if not isinstance(profile, dict):
+        raise SkinError(f"读取「{real_name}」的玩家档案失败，请稍后再试。")
+    url, variant = _session_texture(profile)
+    if not url:
+        raise SkinError(
+            f"玩家「{real_name}」当前使用默认皮肤，没有可下载的自定义皮肤。"
+        )
+    raw = _download_skin_bytes(url, timeout)
+    skin = validate_skin_bytes(raw, source=url)
+    if skin.legacy:
+        variant = "classic"
+    return PlayerSkin(
+        name=real_name,
+        uuid=uuid_hex,
+        file=skin,
+        variant=variant,
+        url=url,
+    )
 
 
 def _api_message(raw: bytes, status: int) -> str:

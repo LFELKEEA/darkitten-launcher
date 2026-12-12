@@ -49,6 +49,7 @@ from ...skin_library import (
     add_skin,
     delete_skin,
     ensure_library,
+    export_skin,
     get_skin,
     import_path,
     list_skins,
@@ -67,10 +68,12 @@ from ...skins import (
     default_skin,
     load_skin_file,
     local_skin_path,
+    normalize_player_name,
     variant_text,
 )
 from ...workers import (
     LittleSkinSyncWorker,
+    PlayerSkinLookupWorker,
     SkinFetchWorker,
     SkinResetWorker,
     SkinUploadWorker,
@@ -121,6 +124,7 @@ class LibrarySkinCard(QFrame):
     use_requested = Signal(str)
     delete_requested = Signal(str)
     rename_requested = Signal(str)
+    download_requested = Signal(str)
 
     def __init__(
         self,
@@ -216,6 +220,13 @@ class LibrarySkinCard(QFrame):
         rename_btn.clicked.connect(
             lambda: self.rename_requested.emit(self.entry.id)
         )
+        download_btn = icon_button(
+            "download", "下载皮肤 PNG 到其他位置", colors()["text2"], 30, 16
+        )
+        download_btn.setObjectName("SkinAction")
+        download_btn.clicked.connect(
+            lambda: self.download_requested.emit(self.entry.id)
+        )
         delete_btn = icon_button(
             "trash", "从皮肤库移除", colors()["red"], 30, 16
         )
@@ -225,6 +236,7 @@ class LibrarySkinCard(QFrame):
         )
         actions.addWidget(use_btn)
         actions.addStretch(1)
+        actions.addWidget(download_btn)
         actions.addWidget(rename_btn)
         actions.addWidget(delete_btn)
         layout.addLayout(actions)
@@ -239,6 +251,7 @@ class SkinPage(QWidget):
         self._fetch_worker: SkinFetchWorker | None = None
         self._upload_worker: SkinUploadWorker | None = None
         self._reset_worker: SkinResetWorker | None = None
+        self._player_worker: PlayerSkinLookupWorker | None = None
         self._littleskin = load_littleskin_account(self.main.config)
         self._littleskin_worker: LittleSkinSyncWorker | None = None
         self._busy = False
@@ -475,6 +488,15 @@ class SkinPage(QWidget):
         self.library_count = badge("0 款", "gray")
         header.addWidget(self.library_count)
         header.addStretch(1)
+        self.lookup_btn = QPushButton("其他正版皮肤")
+        self.lookup_btn.setObjectName("Soft")
+        self.lookup_btn.setCursor(Qt.PointingHandCursor)
+        self.lookup_btn.setIcon(icons.icon("search", colors()["accent"], 15))
+        self.lookup_btn.setToolTip(
+            "输入正版玩家名称，把对方当前使用的皮肤下载并加入皮肤库"
+        )
+        self.lookup_btn.clicked.connect(self._lookup_player_skin)
+        header.addWidget(self.lookup_btn)
         import_btn = QPushButton("导入 PNG")
         import_btn.setObjectName("Soft")
         import_btn.setCursor(Qt.PointingHandCursor)
@@ -486,6 +508,8 @@ class SkinPage(QWidget):
         hint = QLabel(
             "可以保存多套皮肤。点击“使用”即可切换到该皮肤；"
             "离线账户启动游戏时会自动加载，正版账户再点“上传并使用”同步。"
+            "右上角“其他正版皮肤”可以按玩家名称查询并入库，"
+            "卡片下方的下载按钮可以把皮肤 PNG 保存到其他位置。"
         )
         hint.setObjectName("Tiny")
         hint.setWordWrap(True)
@@ -827,6 +851,7 @@ class SkinPage(QWidget):
             card.use_requested.connect(self._use_library_skin)
             card.delete_requested.connect(self._delete_library_skin)
             card.rename_requested.connect(self._rename_library_skin)
+            card.download_requested.connect(self._download_library_skin)
             self.library_grid.addWidget(card, index // 3, index % 3)
         self.library_empty.setVisible(not entries)
         self.library_count.setText(f"{len(entries)} 款")
@@ -1046,6 +1071,81 @@ class SkinPage(QWidget):
         if updated is not None:
             self._set_status(f"已重命名：{updated.name}", "success")
 
+    def _download_library_skin(self, entry_id: str) -> None:
+        entry = get_skin(entry_id)
+        if entry is None:
+            self._set_status("皮肤库中找不到这个皮肤，列表已刷新。", "error")
+            self._refresh_library()
+            return
+        downloads = Path.home() / "Downloads"
+        start = downloads if downloads.is_dir() else Path.home()
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "下载皮肤",
+            str(start / f"{entry.name}.png"),
+            "PNG 图片 (*.png)",
+        )
+        if not path:
+            return
+        try:
+            dest = export_skin(entry.id, path)
+        except SkinLibraryError as exc:
+            self._set_status(f"下载失败：{exc}", "error")
+            self.main.toast(f"下载失败：{exc}", "error")
+            return
+        self._set_status(f"皮肤已下载到：{dest}", "success")
+        self.main.toast(f"已下载皮肤：{dest.name}", "success")
+
+    def _lookup_player_skin(self) -> None:
+        if self._player_worker is not None:
+            return
+        name, ok = QInputDialog.getText(
+            self,
+            "使用其他正版皮肤",
+            "输入正版玩家名称（3-16 位字母、数字或下划线）：",
+        )
+        if not ok:
+            return
+        try:
+            clean = normalize_player_name(name)
+        except SkinError as exc:
+            self._set_status(str(exc), "error")
+            self.main.toast(str(exc), "error")
+            return
+        self._set_busy(True, f"正在查询玩家「{clean}」的当前皮肤…")
+        worker = PlayerSkinLookupWorker(clean, self)
+        self._player_worker = worker
+        worker.status.connect(lambda text: self._set_status(text, "busy"))
+        worker.finished.connect(self._on_player_skin_loaded)
+        worker.start()
+
+    def _on_player_skin_loaded(self, player, error: str) -> None:
+        self._player_worker = None
+        self._busy = False
+        self._update_buttons()
+        if error or player is None:
+            message = error or "没有查询到皮肤。"
+            self._set_status(f"查询失败：{message}", "error")
+            self.main.toast(f"查询失败：{message}", "error")
+            return
+        try:
+            entry = add_skin(
+                player.file,
+                name=player.name,
+                variant=player.variant,
+                source=player.url or f"Mojang · {player.name}",
+            )
+        except SkinLibraryError as exc:
+            self._set_status(str(exc), "error")
+            self.main.toast(str(exc), "error")
+            return
+        # 查询到的模型优先，避免沿用上一次的手动选择导致 Slim/Classic 串味。
+        self._set_variant_silently(player.variant)
+        self._activate_entry(entry, player.file, announce=False)
+        message = f"已获取 {player.name} 的当前皮肤，并加入皮肤库。"
+        self._set_status(message, "success")
+        self.main.toast(message, "success")
+
     def _choose_skin(self) -> None:
         start = str(Path.home() / "Pictures")
         configured = str(self._target.skin_path or "").strip()
@@ -1112,6 +1212,7 @@ class SkinPage(QWidget):
         self.reset_skin_btn.setEnabled(online and available)
         self.upload_btn.setEnabled(available and (has_file or littleskin))
         self.select_btn.setEnabled(available)
+        self.lookup_btn.setEnabled(available)
         if online:
             self.upload_btn.setText("上传并使用")
             self.upload_btn.setToolTip(

@@ -100,7 +100,12 @@ from .sakura import (
     write_tunnel_config,
     remove_tunnel_config,
 )
-from .skins import change_skin, fetch_account_skin, reset_skin
+from .skins import (
+    change_skin,
+    fetch_account_skin,
+    fetch_player_skin,
+    reset_skin,
+)
 from .littleskin import LittleSkinAccount, fetch_skin, login as littleskin_login
 from .world_import import (
     WorldImportCancelled,
@@ -2426,6 +2431,29 @@ class SkinFetchWorker(QObject):
             self.finished.emit(None, self.account, str(exc))
         else:
             self.finished.emit(skin, account, "")
+
+
+class PlayerSkinLookupWorker(QObject):
+    """按正版玩家名称查询并下载该玩家当前使用的皮肤。"""
+
+    status = Signal(str)
+    finished = Signal(object, str)
+
+    def __init__(self, name: str, parent=None) -> None:
+        super().__init__(parent)
+        self.name = str(name or "")
+
+    def start(self) -> None:
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self) -> None:
+        try:
+            self.status.emit(f"正在查询玩家「{self.name}」的皮肤…")
+            player = fetch_player_skin(self.name)
+        except Exception as exc:
+            self.finished.emit(None, str(exc))
+        else:
+            self.finished.emit(player, "")
 
 
 class SkinUploadWorker(QObject):

@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -279,6 +280,29 @@ def delete_skin(
     except Exception as exc:
         return True, f"已从皮肤库移除，但文件未能移入回收站：{exc}"
     return True, "已从皮肤库移除。"
+
+
+def export_skin(entry_id: str, destination: str | Path) -> Path:
+    """把皮肤库中的 PNG 复制到用户选择的位置，返回实际写入的路径。"""
+    entry = get_skin(entry_id)
+    if entry is None:
+        raise SkinLibraryError("皮肤库中找不到这个皮肤。")
+    source = entry.path
+    if not source.is_file():
+        raise SkinLibraryError("皮肤文件已经不存在，请刷新皮肤库后再试。")
+    dest = Path(destination).expanduser()
+    if dest.is_dir():
+        dest = dest / f"{entry.name}.png"
+    if dest.suffix.lower() != ".png":
+        dest = dest.with_name(dest.name + ".png")
+    if not dest.parent.is_dir():
+        raise SkinLibraryError(f"目标文件夹不存在：{dest.parent}")
+    try:
+        if dest.resolve() != source.resolve():
+            shutil.copyfile(source, dest)
+    except OSError as exc:
+        raise SkinLibraryError(f"无法保存皮肤：{exc}") from exc
+    return dest
 
 
 def sync_preview_copy(entry: LibrarySkin) -> Path:
