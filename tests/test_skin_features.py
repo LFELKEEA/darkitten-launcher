@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -21,7 +22,10 @@ from darkitten.skin_library import (  # noqa: E402
     LibrarySkin,
     SkinLibraryError,
     add_skin,
+    ensure_library,
     export_skin,
+    list_skins,
+    path_matches,
 )
 from darkitten.skins import (  # noqa: E402
     SkinError,
@@ -160,6 +164,67 @@ class ExportSkinTests(unittest.TestCase):
         entry = self._add()
         with self.assertRaises(SkinLibraryError):
             export_skin(entry.id, self.root / "nope" / "x.png")
+
+
+class LibraryNameRepairTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.library = self.root / "library"
+        patcher = mock.patch.multiple(
+            "darkitten.skin_library",
+            LIBRARY_DIR=self.library,
+            INDEX_PATH=self.library / "index.json",
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self.tmp.cleanup)
+
+    def _add(self, name="恶魔小猫 细", source="D:/LFELKEEA/恶魔小猫 细.png"):
+        data = make_png(self.root / "source.png")
+        skin = SkinFile(image=QImage(), data=data)
+        return add_skin(skin, name=name, variant="slim", source=source)
+
+    def test_ensure_library_skips_active_library_file(self):
+        entry = self._add()
+        cfg = SimpleNamespace(
+            skin_path=str(entry.path),
+            skin_variant="slim",
+            save=lambda: None,
+        )
+        entries = ensure_library(cfg)
+        self.assertEqual([item.name for item in entries], ["恶魔小猫 细"])
+        self.assertEqual(cfg.skin_path, str(entry.path))
+
+    def test_read_entries_restores_name_from_source(self):
+        entry = self._add()
+        index_path = self.library / "index.json"
+        payload = json.loads(index_path.read_text(encoding="utf-8"))
+        payload["entries"][0]["name"] = entry.id
+        index_path.write_text(
+            json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+        )
+        self.assertEqual([item.name for item in list_skins()], ["恶魔小猫 细"])
+
+    def test_hash_name_cannot_overwrite_meaningful_name(self):
+        entry = self._add()
+        again = add_skin(
+            SkinFile(image=QImage(), data=entry.path.read_bytes()),
+            name=entry.id,
+        )
+        self.assertEqual(again.name, "恶魔小猫 细")
+
+    def test_external_skin_is_still_imported(self):
+        external = self.root / "外部皮肤.png"
+        make_png(external)
+        cfg = SimpleNamespace(
+            skin_path=str(external),
+            skin_variant="classic",
+            save=lambda: None,
+        )
+        entries = ensure_library(cfg)
+        self.assertEqual([item.name for item in entries], ["外部皮肤"])
+        self.assertTrue(path_matches(entries[0], cfg.skin_path))
 
 
 class LibraryCardSignalTests(unittest.TestCase):

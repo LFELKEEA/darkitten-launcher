@@ -65,6 +65,19 @@ def _clean_name(value: str, fallback: str = "未命名皮肤") -> str:
     return name[:32] or fallback
 
 
+def _is_entry_id(value: str) -> bool:
+    """判断一个名称是不是皮肤库内部的文件名/哈希。"""
+    return bool(_ID_RE.fullmatch(str(value or "").strip().lower()))
+
+
+def _inside_library(path: Path) -> bool:
+    try:
+        path.resolve().relative_to(LIBRARY_DIR.resolve())
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def _safe_path(filename: str) -> Path | None:
     name = Path(str(filename or "")).name
     if not name or name != str(filename) or name in (".", ".."):
@@ -104,15 +117,25 @@ def _read_entries() -> list[LibrarySkin]:
             added = int(item.get("added") or 0)
         except Exception:
             added = 0
+        source = str(item.get("source") or "")
+        name = _clean_name(str(item.get("name") or path.stem))
+        if name.strip().lower() == entry_id:
+            # 旧版本会把皮肤库文件名（哈希）当成名称写进索引。只要来源
+            # 还记录着有意义的文件名，就优先恢复成用户熟悉的名称。
+            source_stem = ""
+            if source and not source.lower().startswith(("http://", "https://")):
+                source_stem = Path(source).stem
+            if source_stem and not _is_entry_id(source_stem):
+                name = _clean_name(source_stem)
         entries.append(
             LibrarySkin(
                 id=entry_id,
-                name=_clean_name(str(item.get("name") or path.stem)),
+                name=name,
                 filename=path.name,
                 hash=digest or _hash_file(path),
                 variant=variant,
                 added=added,
-                source=str(item.get("source") or ""),
+                source=source,
                 legacy=bool(item.get("legacy")),
             )
         )
@@ -169,7 +192,12 @@ def add_skin(
     if existing is not None:
         changed = False
         clean = _clean_name(name, existing.name) if name else ""
-        if clean and clean != existing.name:
+        # 库内文件名（哈希）只是存储标识，不能覆盖用户起的名称。
+        if (
+            clean
+            and clean != existing.name
+            and clean.strip().lower() != existing.id
+        ):
             existing.name = clean
             changed = True
         if changed:
@@ -196,9 +224,12 @@ def add_skin(
     chosen_variant = "slim" if str(variant).lower() == "slim" else "classic"
     if skin.legacy:
         chosen_variant = "classic"
+    fallback_name = Path(source).stem if source else ""
+    if not fallback_name or _is_entry_id(fallback_name):
+        fallback_name = "未命名皮肤"
     entry = LibrarySkin(
         id=entry_id,
-        name=_clean_name(name, Path(source).stem if source else "未命名皮肤"),
+        name=_clean_name(name, fallback_name),
         filename=filename,
         hash=digest,
         variant=chosen_variant,
@@ -356,17 +387,24 @@ def ensure_library(cfg) -> list[LibrarySkin]:
             candidate = local
     if candidate is None:
         return entries
+    # 当前皮肤已经指向皮肤库自身时不需要再导入。旧逻辑会拿库文件名
+    # （哈希）当名称重新 add_skin，把用户设置好的名称覆盖掉。
+    if _inside_library(candidate):
+        return entries
 
     try:
         skin = load_skin_file(candidate)
     except SkinError:
         return entries
 
+    fallback = "当前皮肤" if candidate == local_skin_path() else candidate.stem
+    if not fallback or _is_entry_id(fallback):
+        fallback = ""
     entry: LibrarySkin | None = None
     try:
         entry = add_skin(
             skin,
-            name="当前皮肤" if candidate == local_skin_path() else candidate.stem,
+            name=fallback,
             variant=str(getattr(cfg, "skin_variant", "classic") or "classic"),
             source=str(candidate),
         )
