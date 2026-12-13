@@ -3102,7 +3102,9 @@ class MainWindow(QWidget):
                 "带有「同版本运行中」标记的账户可能无法正常进入同一存档。"
             ),
             conflict_keys=conflict_keys,
+            config=self.config,
         )
+        dialog.account_created.connect(lambda _account: self.account_changed.emit())
         if not dialog.exec() or dialog.selected is None:
             return
         account = dialog.selected
@@ -3171,6 +3173,10 @@ class MainWindow(QWidget):
                         "可能无法正常保存，甚至损坏存档。"
                     ),
                     continue_with=chosen,
+                    config=self.config,
+                )
+                dialog.account_created.connect(
+                    lambda _account: self.account_changed.emit()
                 )
                 if not dialog.exec() or dialog.selected is None:
                     return ""

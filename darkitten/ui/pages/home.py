@@ -19,6 +19,7 @@ from ... import worlds
 from ...accounts import (
     Account,
     account_key,
+    create_offline_account,
     load_accounts,
     offline_uuid,
     sync_primary,
@@ -409,6 +410,25 @@ class HomePage(QWidget):
         self.account_note.setObjectName("Tiny")
         self.account_note.setWordWrap(True)
         layout.addWidget(self.account_note)
+
+        links = QHBoxLayout()
+        links.setSpacing(8)
+        self.skin_btn = QPushButton("管理皮肤")
+        self.skin_btn.setObjectName("Ghost")
+        self.skin_btn.setCursor(Qt.PointingHandCursor)
+        self.skin_btn.setIcon(icons.icon("shirt", colors()["text2"], 15))
+        self.skin_btn.setToolTip("在皮肤页管理当前主账号的皮肤，和设置页的入口相同")
+        self.skin_btn.clicked.connect(self._open_main_skin)
+        self.new_offline_btn = QPushButton("创建离线账号")
+        self.new_offline_btn.setObjectName("Ghost")
+        self.new_offline_btn.setCursor(Qt.PointingHandCursor)
+        self.new_offline_btn.setIcon(icons.icon("user", colors()["text2"], 15))
+        self.new_offline_btn.setToolTip("创建一个新的离线账户，可在皮肤页为它设置皮肤")
+        self.new_offline_btn.clicked.connect(self._create_offline_account)
+        links.addWidget(self.skin_btn)
+        links.addWidget(self.new_offline_btn)
+        links.addStretch(1)
+        layout.addLayout(links)
         return card
 
     def _build_quick_card(self) -> QWidget:
@@ -781,6 +801,31 @@ class HomePage(QWidget):
 
     def _open_account_picker(self) -> None:
         self.main.open_account_picker()
+
+    def _open_main_skin(self) -> None:
+        opener = getattr(self.main, "open_skin_for_account", None)
+        if callable(opener):
+            opener(self.main.current_account())
+        else:
+            self.main.switch_page("skin")
+
+    def _create_offline_account(self) -> None:
+        dialog = TextInputDialog(
+            self.main,
+            "创建离线账号",
+            "离线账号使用 3-16 位字母、数字或下划线作为游戏名称，"
+            "创建后可以在皮肤页为它设置皮肤。",
+            "",
+        )
+        if not dialog.exec():
+            return
+        try:
+            account = create_offline_account(self.main.config, dialog.value())
+        except ValueError as exc:
+            self.main.toast(str(exc), "error")
+            return
+        self.main.account_changed.emit()
+        self.main.toast(f"已创建离线账号：{account.name}", "success")
 
     def _on_launch_click(self) -> None:
         if self.main.launch_active:

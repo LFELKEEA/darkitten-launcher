@@ -5,14 +5,15 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QPushButton,
     QVBoxLayout,
     QWidget,
 )
 
-from ..accounts import Account
+from ..accounts import Account, account_key, create_offline_account
 from ..skins import account_face_pixmap
 from . import icons
-from .dialogs import StyledDialog
+from .dialogs import StyledDialog, TextInputDialog
 from .widgets import badge, colors
 
 
@@ -86,6 +87,8 @@ class AccountChoiceRow(QFrame):
 class AccountPickerDialog(StyledDialog):
     """启动前选择账户；也可以用来处理同版本同账号的启动冲突。"""
 
+    account_created = Signal(object)
+
     def __init__(
         self,
         parent: QWidget | None,
@@ -98,11 +101,14 @@ class AccountPickerDialog(StyledDialog):
         conflict_keys: set[str] | None = None,
         conflict_note: str = "",
         continue_with: Account | None = None,
+        config=None,
     ) -> None:
         super().__init__(parent, title, "users", None, width=480)
         self.selected: Account | None = None
+        self._config = config
         self._accounts = list(accounts or [])
-        conflict_keys = conflict_keys or set()
+        self._primary_key = account_key(primary)
+        self._conflict_keys = conflict_keys or set()
 
         text = subtitle or (
             f"默认使用主账号启动「{version}」。" if version else "选择一个账户启动游戏。"
@@ -126,18 +132,26 @@ class AccountPickerDialog(StyledDialog):
             box_layout.addWidget(warning)
             self.body.addWidget(warning_box)
 
-        from ..accounts import account_key
-
-        primary_key = account_key(primary)
+        self._rows_host = QWidget()
+        self._rows_layout = QVBoxLayout(self._rows_host)
+        self._rows_layout.setContentsMargins(0, 0, 0, 0)
+        self._rows_layout.setSpacing(10)
+        self.body.addWidget(self._rows_host)
         for account in self._accounts:
-            key = account_key(account)
-            row = AccountChoiceRow(
-                account,
-                is_primary=key == primary_key,
-                conflict=key in conflict_keys,
-            )
-            row.picked.connect(self._choose)
-            self.body.addWidget(row)
+            self._append_row(account)
+
+        self._hint = QLabel("")
+        self._hint.setWordWrap(True)
+        self._hint.setVisible(False)
+        self.body.addWidget(self._hint)
+
+        create_btn = QPushButton("创建离线账号")
+        create_btn.setObjectName("Soft")
+        create_btn.setCursor(Qt.PointingHandCursor)
+        create_btn.setIcon(icons.icon("user", colors()["accent"], 15))
+        create_btn.setToolTip("创建一个新的离线账户，创建后可以直接用它启动游戏")
+        create_btn.clicked.connect(self._create_offline)
+        self.footer.insertWidget(0, create_btn)
 
         self.add_button("取消", "Secondary", self.reject)
         if continue_with is not None:
@@ -146,6 +160,58 @@ class AccountPickerDialog(StyledDialog):
                 "Primary",
                 lambda: self._choose(continue_with),
             )
+
+    def _append_row(self, account: Account) -> None:
+        key = account_key(account)
+        row = AccountChoiceRow(
+            account,
+            is_primary=key == self._primary_key,
+            conflict=key in self._conflict_keys,
+        )
+        row.picked.connect(self._choose)
+        self._rows_layout.addWidget(row)
+
+    def _show_hint(self, text: str, *, error: bool = False) -> None:
+        color = colors()["red"] if error else colors()["green"]
+        self._hint.setText(text)
+        self._hint.setStyleSheet(f"color: {color}; font-size: 11px;")
+        self._hint.setVisible(True)
+        self.adjustSize()
+
+    def _add_offline_account(self, name: str) -> Account | None:
+        if self._config is not None:
+            try:
+                account = create_offline_account(self._config, name)
+            except ValueError as exc:
+                self._show_hint(str(exc), error=True)
+                return None
+        else:
+            account = Account.offline(name)
+            if any(
+                account_key(item) == account_key(account)
+                for item in self._accounts
+            ):
+                self._show_hint("账号列表里已经有这个离线账户", error=True)
+                return None
+        self._accounts.append(account)
+        self._append_row(account)
+        self._show_hint(
+            f"已创建离线账号：{account.name}，点击它即可用这个账号启动。"
+        )
+        self.account_created.emit(account)
+        return account
+
+    def _create_offline(self) -> None:
+        dialog = TextInputDialog(
+            self,
+            "创建离线账号",
+            "离线账号使用 3-16 位字母、数字或下划线作为游戏名称，"
+            "创建后可以直接选择它启动游戏。",
+            "",
+        )
+        if not dialog.exec():
+            return
+        self._add_offline_account(dialog.value())
 
     def _choose(self, account: Account) -> None:
         self.selected = account

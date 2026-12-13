@@ -494,6 +494,10 @@ QWidget {{
     border: 1px solid {c['border']};
     border-radius: 11px;
 }}
+#SoftCard[previewing="true"] {{
+    background: {c['accent_soft']};
+    border: 1px solid {c['accent']};
+}}
 #FeedbackRow {{
     background: {c['card2']};
     border: 1px solid {c['border']};

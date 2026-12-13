@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
 from ...accounts import (
     Account,
     account_key,
+    create_offline_account,
     offline_uuid,
     ordered_accounts,
     primary_account,
@@ -79,7 +80,7 @@ from ...workers import (
     SkinUploadWorker,
 )
 from .. import icons
-from ..dialogs import ConfirmDialog
+from ..dialogs import ConfirmDialog, TextInputDialog
 from ..littleskin_dialog import LittleSkinLoginDialog
 from ..skin_preview import SkinPreviewWidget
 from ..widgets import (
@@ -125,24 +126,30 @@ class LibrarySkinCard(QFrame):
     delete_requested = Signal(str)
     rename_requested = Signal(str)
     download_requested = Signal(str)
+    preview_requested = Signal(str)
 
     def __init__(
         self,
         entry: LibrarySkin,
         image: QImage,
         active: bool,
+        previewing: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.entry = entry
+        self._pressed = False
         self.setObjectName("SoftCard")
         self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setProperty("previewing", "true" if previewing else "false")
+        self.setCursor(Qt.PointingHandCursor)
         self.setMinimumHeight(132)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         tip = [
             f"名称：{entry.name}",
             f"尺寸：{'64×32 旧版' if entry.legacy else '64×64'}",
             f"模型：{'Slim' if entry.variant == 'slim' else 'Classic'}",
+            "单击卡片在左侧预览，点“使用”才会应用到账户",
         ]
         if entry.source:
             tip.append(f"来源：{entry.source}")
@@ -190,6 +197,8 @@ class LibrarySkinCard(QFrame):
             badges.addWidget(badge("64×32", "orange"))
         if active:
             badges.addWidget(badge("使用中", "green"))
+        elif previewing:
+            badges.addWidget(badge("预览中", "blue"))
         badges.addStretch(1)
         info.addLayout(badges)
 
@@ -241,6 +250,19 @@ class LibrarySkinCard(QFrame):
         actions.addWidget(delete_btn)
         layout.addLayout(actions)
 
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self._pressed = True
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton and self._pressed:
+            self.preview_requested.emit(self.entry.id)
+        self._pressed = False
+        super().mouseReleaseEvent(event)
+
 
 class SkinPage(QWidget):
     def __init__(self, main, parent: QWidget | None = None) -> None:
@@ -257,6 +279,7 @@ class SkinPage(QWidget):
         self._busy = False
         self._auto_fetch_done: set[str] = set()
         self._syncing_variant = False
+        self._previewing_id = ""
         self._target: Account = self.main.current_account()
         self._fetch_key = ""
         self.setAcceptDrops(True)
@@ -426,6 +449,11 @@ class SkinPage(QWidget):
         self.account_combo.currentIndexChanged.connect(self._on_target_changed)
         target_row.addWidget(target_label)
         target_row.addWidget(self.account_combo, 1)
+        self.new_account_btn = icon_button(
+            "user", "创建离线账号", colors()["accent"], 30, 16
+        )
+        self.new_account_btn.clicked.connect(self._create_offline_account)
+        target_row.addWidget(self.new_account_btn)
         layout.addLayout(target_row)
 
         row = QHBoxLayout()
@@ -506,7 +534,7 @@ class SkinPage(QWidget):
         layout.addLayout(header)
 
         hint = QLabel(
-            "可以保存多套皮肤。点击“使用”即可切换到该皮肤；"
+            "可以保存多套皮肤。单击卡片可以在左侧预览，点卡片上的“使用”才会应用到账户；"
             "离线账户启动游戏时会自动加载，正版账户再点“上传并使用”同步。"
             "右上角“其他正版皮肤”可以按玩家名称查询并入库，"
             "卡片下方的下载按钮可以把皮肤 PNG 保存到其他位置。"
@@ -749,6 +777,31 @@ class SkinPage(QWidget):
         finally:
             self.account_combo.blockSignals(False)
 
+    def _create_offline_account(self) -> None:
+        dialog = TextInputDialog(
+            self.main,
+            "创建离线账号",
+            "离线账号使用 3-16 位字母、数字或下划线作为游戏名称，"
+            "创建后可以单独设置皮肤并用于启动游戏。",
+            "",
+        )
+        if not dialog.exec():
+            return
+        try:
+            account = create_offline_account(self.main.config, dialog.value())
+        except ValueError as exc:
+            self.main.toast(str(exc), "error")
+            return
+        self._target = account
+        self._current_skin = None
+        self._skin_file = None
+        self._previewing_id = ""
+        self._refresh_account_combo()
+        self._load_target_skin()
+        self.refresh_account()
+        self.main.account_changed.emit()
+        self.main.toast(f"已创建离线账号：{account.name}，可以给它选皮肤了", "success")
+
     def _on_target_changed(self, index: int) -> None:
         if index < 0:
             return
@@ -773,6 +826,7 @@ class SkinPage(QWidget):
 
     def _load_target_skin(self) -> None:
         self._ensure_target()
+        self._previewing_id = ""
         path = self._target_skin_path()
         if path is None:
             self._skin_file = None
@@ -847,11 +901,13 @@ class SkinPage(QWidget):
                 entry,
                 load_entry_image(entry),
                 path_matches(entry, active),
+                previewing=entry.id == self._previewing_id,
             )
             card.use_requested.connect(self._use_library_skin)
             card.delete_requested.connect(self._delete_library_skin)
             card.rename_requested.connect(self._rename_library_skin)
             card.download_requested.connect(self._download_library_skin)
+            card.preview_requested.connect(self._preview_library_skin)
             self.library_grid.addWidget(card, index // 3, index % 3)
         self.library_empty.setVisible(not entries)
         self.library_count.setText(f"{len(entries)} 款")
@@ -888,6 +944,7 @@ class SkinPage(QWidget):
         announce: bool = True,
     ) -> None:
         self._skin_file = skin
+        self._previewing_id = ""
         legacy_note = ""
         if skin.legacy:
             value = "classic"
@@ -982,6 +1039,35 @@ class SkinPage(QWidget):
         self._set_status(f"已加入皮肤库：{entry.name}", "success")
         self.main.toast(f"已加入皮肤库：{entry.name}", "success")
 
+    def _preview_library_skin(self, entry_id: str) -> None:
+        """单击皮肤库卡片：只在左侧预览，不修改账户正在使用的皮肤。"""
+        entry = get_skin(entry_id)
+        if entry is None:
+            self._set_status("皮肤库中找不到这个皮肤，列表已刷新。", "error")
+            self._refresh_library()
+            return
+        try:
+            skin = load_skin_file(entry.path)
+        except SkinError as exc:
+            self._set_status(str(exc), "error")
+            self._refresh_library()
+            return
+        self._previewing_id = entry.id
+        value = "classic" if skin.legacy else entry.variant
+        self.preview.set_skin(skin.image, skin.legacy)
+        self.preview.set_variant(value)
+        self.size_badge.setText("64×32 · 旧版" if skin.legacy else "64×64")
+        self.size_badge.setProperty("badge", "orange" if skin.legacy else "blue")
+        repolish(self.size_badge)
+        self.model_badge.setText("Slim" if value == "slim" else "Classic")
+        self.model_badge.setProperty("badge", "purple" if value == "slim" else "gray")
+        repolish(self.model_badge)
+        self._refresh_library()
+        self._set_status(
+            f"正在预览「{entry.name}」。点卡片上的“使用”才会应用到账户。",
+            "info",
+        )
+
     def _use_library_skin(self, entry_id: str) -> None:
         entry = get_skin(entry_id)
         if entry is None:
@@ -1039,6 +1125,12 @@ class SkinPage(QWidget):
                 except OSError:
                     pass
             self.main.account_changed.emit()
+        if entry.id == self._previewing_id:
+            self._previewing_id = ""
+            self._show_skin(
+                self._skin_file.image if self._skin_file is not None else default_skin(),
+                self._skin_file.legacy if self._skin_file is not None else False,
+            )
         ok, message = delete_skin(entry.id, to_recycle_bin=True)
         self._refresh_library()
         self._update_buttons()
@@ -1139,10 +1231,12 @@ class SkinPage(QWidget):
             self._set_status(str(exc), "error")
             self.main.toast(str(exc), "error")
             return
-        # 查询到的模型优先，避免沿用上一次的手动选择导致 Slim/Classic 串味。
-        self._set_variant_silently(player.variant)
-        self._activate_entry(entry, player.file, announce=False)
-        message = f"已获取 {player.name} 的当前皮肤，并加入皮肤库。"
+        # 查询到的皮肤只加入皮肤库并预览，是否使用由用户再点“使用”决定。
+        self._preview_library_skin(entry.id)
+        message = (
+            f"已获取 {player.name} 的当前皮肤并加入皮肤库；"
+            "点卡片上的“使用”才会应用到账户。"
+        )
         self._set_status(message, "success")
         self.main.toast(message, "success")
 

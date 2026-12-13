@@ -341,6 +341,21 @@ def primary_account(cfg) -> "Account":
     return Account.offline(name)
 
 
+def create_offline_account(cfg, name: str) -> "Account":
+    """创建并保存一个新的离线账户；名称非法或重名时抛出 ValueError。"""
+    clean = str(name or "").strip()
+    if not valid_player_name(clean):
+        raise ValueError("名称需为 3-16 位字母、数字或下划线")
+    account = Account.offline(clean)
+    if any(
+        account_key(item) == account_key(account) for item in load_accounts(cfg)
+    ):
+        raise ValueError("账号列表里已经有这个离线账户")
+    upsert_account(cfg, account)
+    cfg.save()
+    return account
+
+
 def upsert_account(cfg, account: "Account", make_primary: bool = False) -> "Account":
     accounts = load_accounts(cfg)
     key = account_key(account)
