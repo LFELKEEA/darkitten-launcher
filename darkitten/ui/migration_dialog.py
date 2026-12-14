@@ -53,7 +53,9 @@ class MigrationDialog(StyledDialog):
     """把存档、配置和 Mod 迁移到另一个版本，或修改目标的 MC 版本与加载器。"""
 
     def __init__(self, main, source_id: str = "") -> None:
-        super().__init__(main, "迁移游戏版本", "package", width=720)
+        super().__init__(
+            main, "迁移游戏版本", "package", width=720, scrollable=True
+        )
         self.main = main
         self._busy = False
         self._background = False
@@ -168,7 +170,7 @@ class MigrationDialog(StyledDialog):
         source_kind = self._source_loader_kind()
         if source_kind:
             prefetch_loader_versions(source_kind, self._source_mc())
-        self.adjustSize()
+        self.refresh_layout()
 
     # ------------------------------------------------------------------
     def _build_form(self) -> QWidget:
@@ -404,7 +406,7 @@ class MigrationDialog(StyledDialog):
         self._refresh_preview()
         self._update_info()
         self._update_action()
-        self.adjustSize()
+        self.refresh_layout()
 
     # ------------------------------------------------------------------
     def _source_mc(self) -> str:
@@ -499,6 +501,7 @@ class MigrationDialog(StyledDialog):
         self._update_compare()
         self._update_info()
         self._update_action()
+        self.refresh_layout()
 
     def _update_compare(self) -> None:
         source_mc = self._source_mc()
@@ -863,7 +866,7 @@ class MigrationDialog(StyledDialog):
         self.log.setVisible(True)
         self.start_btn.setText("取消迁移")
         self.close_btn.setEnabled(False)
-        self.adjustSize()
+        self.refresh_layout()
 
         worker = MigrationWorker(
             self.main.config.game_path,
@@ -919,6 +922,7 @@ class MigrationDialog(StyledDialog):
         )
         if not busy and not self._finished_ok:
             self._update_action()
+        self.refresh_layout()
 
     def _on_progress(self, percent: int, message: str) -> None:
         self.progress.setValue(max(0, min(100, percent)))

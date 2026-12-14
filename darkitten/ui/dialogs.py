@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
+    QAbstractScrollArea,
     QApplication,
     QDialog,
     QFrame,
@@ -29,6 +30,7 @@ class StyledDialog(QDialog):
         icon_name: str = "bolt",
         icon_color: str | None = None,
         width: int = 440,
+        scrollable: bool = False,
     ) -> None:
         super().__init__(parent)
         self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
@@ -59,7 +61,12 @@ class StyledDialog(QDialog):
         layout.setContentsMargins(24, 20, 24, 20)
         layout.setSpacing(14)
 
-        header = QHBoxLayout()
+        # 标题栏单独包一层：只有按住标题栏才能拖动窗口，正文和按钮区
+        # 不参与拖动，避免操作表单时把窗口带跑。
+        self._title_bar = QWidget()
+        self._title_bar.setStyleSheet("background: transparent;")
+        header = QHBoxLayout(self._title_bar)
+        header.setContentsMargins(0, 0, 0, 0)
         header.setSpacing(10)
         icon_badge = QLabel()
         icon_badge.setFixedSize(36, 36)
@@ -76,25 +83,34 @@ class StyledDialog(QDialog):
         header.addWidget(icon_badge)
         header.addWidget(self.title_label, 1)
         header.addWidget(close_btn, 0, Qt.AlignTop)
-        layout.addLayout(header)
+        self._title_bar.installEventFilter(self)
+        layout.addWidget(self._title_bar)
 
-        # 内容放进滚动区：串口/迁移这类长表单在小屏或低分辨率下不会再
-        # 把底部的操作按钮顶出屏幕。短内容时滚动条不会出现。
-        self._body_scroll = QScrollArea()
-        self._body_scroll.setWidgetResizable(True)
-        self._body_scroll.setFrameShape(QFrame.NoFrame)
-        self._body_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self._body_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        self._body_scroll.setStyleSheet(
-            "QScrollArea { background: transparent; border: none; }"
-        )
-        self.body_host = QWidget()
-        self.body_host.setStyleSheet("background: transparent;")
-        self._body_scroll.setWidget(self.body_host)
-        layout.addWidget(self._body_scroll, 1)
-
-        self.body = QVBoxLayout(self.body_host)
-        self.body.setContentsMargins(0, 0, 0, 0)
+        # 只有内容确实很长的窗口（例如版本迁移）才启用滚动区：高度跟随
+        # 内容自然撑开，超出屏幕时才出现滚动条。普通弹窗保持原来的直接
+        # 布局，避免滚动区把高度压成一条。
+        self._body_scroll: QScrollArea | None = None
+        self.body_host: QWidget | None = None
+        if scrollable:
+            scroll = QScrollArea()
+            scroll.setSizeAdjustPolicy(QAbstractScrollArea.AdjustToContents)
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.NoFrame)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+            scroll.setStyleSheet(
+                "QScrollArea { background: transparent; border: none; }"
+            )
+            self.body_host = QWidget()
+            self.body_host.setStyleSheet("background: transparent;")
+            scroll.setWidget(self.body_host)
+            layout.addWidget(scroll, 1)
+            self._body_scroll = scroll
+            self.body = QVBoxLayout(self.body_host)
+            self.body.setContentsMargins(0, 0, 0, 0)
+        else:
+            self.body = QVBoxLayout()
+            layout.addLayout(self.body, 1)
         self.body.setSpacing(10)
 
         self.footer = QHBoxLayout()
@@ -107,12 +123,63 @@ class StyledDialog(QDialog):
         self.adjustSize()
 
     def _fit_to_screen(self) -> None:
-        """限制最大高度，保证标题栏和底部按钮都留在屏幕内。"""
+        """滚动窗口限制最大高度，保证标题栏和底部按钮都留在屏幕内。"""
+        if self._body_scroll is None:
+            return
         screen = self.screen() or QApplication.primaryScreen()
         if screen is None:
             return
         available = screen.availableGeometry()
         self.setMaximumHeight(max(360, available.height() - 96))
+
+    def refresh_layout(self) -> None:
+        """内容显示或隐藏后，重新按实际内容高度撑开窗口。
+
+        滚动区默认的 sizeHint 很小，直接放进布局会把窗口压成一条；这里先
+        让 Qt 算一遍标题栏和底栏占用的高度，再把剩余空间按内容高度分配，
+        只有内容真的超过屏幕时才压缩滚动区出现滚动条。
+        """
+        if self._body_scroll is None or self.body_host is None:
+            self.adjustSize()
+            return
+        self._fit_to_screen()
+        card_layout = self.card.layout()
+        if card_layout is not None:
+            card_layout.activate()
+        self.adjustSize()
+        if card_layout is not None:
+            card_layout.activate()
+        chrome = max(0, self.height() - self._body_scroll.height())
+        host = self.body_host
+        host_layout = host.layout()
+        if host_layout is not None:
+            host_layout.activate()
+        hint = host.sizeHint().height()
+        if (
+            host_layout is not None
+            and host.width() > 1
+            and host_layout.hasHeightForWidth()
+        ):
+            hint = max(hint, host_layout.heightForWidth(host.width()))
+        limit = max(120, self.maximumHeight() - chrome)
+        self._body_scroll.setFixedHeight(max(80, min(hint, limit)))
+        self.adjustSize()
+        self._clamp_to_screen()
+
+    def _clamp_to_screen(self) -> None:
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is None:
+            return
+        available = screen.availableGeometry()
+        x = min(
+            max(available.left() + 8, self.x()),
+            available.right() - self.width() - 8,
+        )
+        y = min(
+            max(available.top() + 8, self.y()),
+            available.bottom() - self.height() - 8,
+        )
+        self.move(x, y)
 
     def add_button(
         self, text: str, style: str = "Secondary", callback=None
@@ -129,8 +196,11 @@ class StyledDialog(QDialog):
     def showEvent(self, event) -> None:
         super().showEvent(event)
         parent = self.parentWidget()
-        self._fit_to_screen()
-        self.adjustSize()
+        if self._body_scroll is not None:
+            self.refresh_layout()
+        elif parent is not None:
+            # 普通弹窗和以前一样，显示前按内容重新算一次高度。
+            self.adjustSize()
         screen = self.screen() or QApplication.primaryScreen()
         available = screen.availableGeometry() if screen else None
         if parent:
@@ -148,27 +218,31 @@ class StyledDialog(QDialog):
             y = min(max(available.top() + 8, y), available.bottom() - self.height() - 8)
         self.move(x, y)
 
-    # 无边框窗口没有系统标题栏，拖动只能自己实现。子控件（按钮、输入框）
-    # 会先吃掉鼠标事件，只有卡片、标签和空白处产生的拖拽才移动窗口。
-    def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.LeftButton:
-            self._drag_offset = (
-                event.globalPosition().toPoint() - self.frameGeometry().topLeft()
-            )
-            event.accept()
-            return
-        super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event) -> None:
-        if self._drag_offset is not None and event.buttons() & Qt.LeftButton:
-            self.move(event.globalPosition().toPoint() - self._drag_offset)
-            event.accept()
-            return
-        super().mouseMoveEvent(event)
-
-    def mouseReleaseEvent(self, event) -> None:
-        self._drag_offset = None
-        super().mouseReleaseEvent(event)
+    # 无边框窗口没有系统标题栏，拖动只能自己实现；只响应标题栏上的拖拽，
+    # 正文、输入框和按钮区域不移动窗口。
+    def eventFilter(self, watched, event) -> bool:
+        if watched is self._title_bar:
+            event_type = event.type()
+            if (
+                event_type == QEvent.Type.MouseButtonPress
+                and event.button() == Qt.LeftButton
+            ):
+                self._drag_offset = (
+                    event.globalPosition().toPoint()
+                    - self.frameGeometry().topLeft()
+                )
+                return True
+            if (
+                event_type == QEvent.Type.MouseMove
+                and self._drag_offset is not None
+                and event.buttons() & Qt.LeftButton
+            ):
+                self.move(event.globalPosition().toPoint() - self._drag_offset)
+                return True
+            if event_type == QEvent.Type.MouseButtonRelease:
+                self._drag_offset = None
+                return True
+        return super().eventFilter(watched, event)
 
 
 class ConfirmDialog(StyledDialog):

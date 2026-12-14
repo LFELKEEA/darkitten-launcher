@@ -15,7 +15,8 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from PySide6.QtCore import Signal  # noqa: E402
+from PySide6.QtCore import QEvent, QPoint, Qt, Signal  # noqa: E402
+from PySide6.QtGui import QMouseEvent  # noqa: E402
 from PySide6.QtWidgets import QApplication, QWidget  # noqa: E402
 
 from darkitten.ui.dialogs import ConfirmDialog  # noqa: E402
@@ -72,14 +73,76 @@ class DialogTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls._app = QApplication.instance() or QApplication([])
 
-    def test_dialog_height_is_limited_to_screen(self) -> None:
+    def test_plain_dialog_keeps_natural_height(self) -> None:
+        """普通弹窗不再套外层滚动区，高度按内容撑开，不能缩成一条。"""
         dialog = ConfirmDialog(None, "测试", "内容")
-        screen = dialog.screen() or QApplication.primaryScreen()
-        self.assertIsNotNone(screen)
-        self.assertLessEqual(
-            dialog.maximumHeight(),
-            max(360, screen.availableGeometry().height() - 96),
-        )
+        self.assertIsNone(dialog._body_scroll)
+        self.assertIsNone(dialog.body_host)
+        self.assertGreaterEqual(dialog.height(), 100)
+        dialog.deleteLater()
+
+    def test_scrollable_dialog_fits_content_and_screen(self) -> None:
+        """迁移这类长窗口：内容放得下时完整展示，放不下才滚动。"""
+        from darkitten.ui.migration_dialog import MigrationDialog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            main = _FakeMain(Path(tmp))
+            dialog = MigrationDialog(main, "")
+            dialog.show()
+            screen = dialog.screen() or QApplication.primaryScreen()
+            self.assertIsNotNone(screen)
+            self.assertIsNotNone(dialog._body_scroll)
+            self.assertLessEqual(
+                dialog.height(), screen.availableGeometry().height()
+            )
+            self.assertLessEqual(
+                dialog.maximumHeight(),
+                max(360, screen.availableGeometry().height() - 96),
+            )
+            self.assertGreater(dialog._body_scroll.height(), 200)
+            hint = dialog.body_host.sizeHint().height()
+            limit = dialog.maximumHeight() - (
+                dialog.height() - dialog._body_scroll.height()
+            )
+            self.assertGreaterEqual(
+                dialog._body_scroll.height(), min(hint, max(80, limit)) - 2
+            )
+            dialog._busy = False
+            dialog.deleteLater()
+
+    def test_dialog_drags_from_title_bar_only(self) -> None:
+        """标题栏可以拖动窗口，正文区域拖动不能把窗口带跑。"""
+        app = QApplication.instance()
+        dialog = ConfirmDialog(None, "测试", "内容")
+        dialog.show()
+        dialog.move(80, 80)
+        start = dialog.pos()
+
+        def send_drag(target) -> None:
+            press = QMouseEvent(
+                QEvent.Type.MouseButtonPress,
+                QPoint(20, 8),
+                target.mapToGlobal(QPoint(20, 8)),
+                Qt.LeftButton,
+                Qt.LeftButton,
+                Qt.NoModifier,
+            )
+            app.sendEvent(target, press)
+            move = QMouseEvent(
+                QEvent.Type.MouseMove,
+                QPoint(40, 28),
+                target.mapToGlobal(QPoint(40, 28)),
+                Qt.NoButton,
+                Qt.LeftButton,
+                Qt.NoModifier,
+            )
+            app.sendEvent(target, move)
+
+        send_drag(dialog)
+        self.assertEqual(dialog.pos(), start)
+
+        send_drag(dialog._title_bar)
+        self.assertNotEqual(dialog.pos(), start)
         dialog.deleteLater()
 
     def test_migration_close_goes_background_while_busy(self) -> None:
