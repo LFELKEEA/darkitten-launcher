@@ -211,7 +211,30 @@ def _debug(message: str) -> None:
         print(f"[{time.strftime('%H:%M:%S')}] {message}", flush=True)
 
 
+def _set_windows_app_id() -> None:
+    """让 Windows 把启动器识别为独立应用，任务栏使用自己的图标。
+
+    启动器通过 pythonw.exe 运行，任务栏默认按解释器分组，显示的是
+    Python 的文件图标，即使窗口已经 setWindowIcon。给当前进程设置
+    显式 AppUserModelID 后，任务栏会改用窗口图标，固定到任务栏也
+    会保留启动器图标。
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        shell32 = ctypes.windll.shell32
+        shell32.SetCurrentProcessExplicitAppUserModelID.argtypes = [ctypes.c_wchar_p]
+        shell32.SetCurrentProcessExplicitAppUserModelID.restype = ctypes.c_long
+        shell32.SetCurrentProcessExplicitAppUserModelID("LFELKEEA.DarkittenLauncher")
+    except Exception:
+        # 设置失败只影响任务栏图标，不能影响启动流程。
+        pass
+
+
 def main() -> int:
+    _set_windows_app_id()
     # 崩溃守护：正常情况下当前进程变成父进程，真正的界面跑在子进程里。
     # 子进程异常退出（包括 Qt 原生崩溃）会被自动拉起；连续崩溃会切到
     # 安全启动，超过上限则用系统原生弹窗说明情况。
