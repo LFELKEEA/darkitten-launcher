@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QTimer, Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -10,12 +10,13 @@ from PySide6.QtWidgets import (
     QLabel,
     QPlainTextEdit,
     QProgressBar,
+    QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
 
 from ..java import pick_java
-from ..loaders import LOADER_NAMES
+from ..loaders import LOADER_NAMES, cached_loader_versions, prefetch_loader_versions
 from ..mc_versions import release_versions
 from ..migration import (
     CATEGORY_NAMES,
@@ -55,9 +56,12 @@ class MigrationDialog(StyledDialog):
         super().__init__(main, "迁移游戏版本", "package", width=720)
         self.main = main
         self._busy = False
+        self._background = False
+        self._closing = False
         self._finished_ok = False
         self._finished_target = ""
         self._versions_worker: LoaderVersionsWorker | None = None
+        self._versions_key = ""
         self._worker: MigrationWorker | None = None
         self._plan = None
         self._loader_error = ""
@@ -68,7 +72,8 @@ class MigrationDialog(StyledDialog):
         intro = QLabel(
             "把源版本的存档、配置、资源包和 Mod 迁移到目标版本。"
             "迁移到另一个已安装版本时源版本保持不动；「修改版本 / 加载器」"
-            "可以直接换 MC 版本或切换加载器（也可以退回原版），目标 MC "
+            "可以直接换 MC 版本或切换加载器（也可以退回原版）。切换加载器"
+            "会原地替换当前实例的加载器，不会另外新建游戏版本；目标 MC "
             "不存在时会先自动安装。Mod 会按新的加载器与 MC 版本自动匹配，"
             "OptiFine 不做处理。"
         )
@@ -130,6 +135,13 @@ class MigrationDialog(StyledDialog):
         self.body.addWidget(note)
 
         self.close_btn = self.add_button("关闭", "Secondary", self.reject)
+        self.background_btn = self.add_button(
+            "后台运行", "Secondary", self._send_to_background
+        )
+        self.background_btn.setToolTip(
+            "隐藏迁移窗口，让迁移在后台继续；完成后会通知你"
+        )
+        self.background_btn.setVisible(False)
         self.start_btn = self.add_button("开始迁移", "Primary", self._start_or_finish)
         self.start_btn.setMinimumWidth(110)
 
@@ -151,6 +163,11 @@ class MigrationDialog(StyledDialog):
         main.ensure_java_detected()
         self._refresh_preview()
         self._update_action()
+        # 打开时就把源版本加载器的版本列表取回来，切到“修改版本 / 加载器”
+        # 时通常已经命中缓存，不用再等镜像。
+        source_kind = self._source_loader_kind()
+        if source_kind:
+            prefetch_loader_versions(source_kind, self._source_mc())
         self.adjustSize()
 
     # ------------------------------------------------------------------
@@ -526,6 +543,7 @@ class MigrationDialog(StyledDialog):
         kind = self.loader_tabs.current()
         if not kind:
             self._versions_worker = None
+            self._versions_key = ""
             self._loader_error = ""
             self.loader_version_combo.blockSignals(True)
             self.loader_version_combo.clear()
@@ -535,17 +553,34 @@ class MigrationDialog(StyledDialog):
             return
         mc_version = self._target_mc()
         self._loader_error = ""
+        if not mc_version:
+            self._versions_worker = None
+            self._versions_key = ""
+            self.loader_version_combo.blockSignals(True)
+            self.loader_version_combo.clear()
+            self.loader_version_combo.addItem("请先选择 Minecraft 版本", "")
+            self.loader_version_combo.blockSignals(False)
+            self._loader_error = "请先选择 Minecraft 版本。"
+            self._update_info()
+            return
+        key = f"{kind}|{mc_version}"
+        cached = cached_loader_versions(kind, mc_version)
+        if cached is not None:
+            # 预取或上一次选择已经拿到的列表，直接填进去，不再等网络。
+            self._versions_worker = None
+            self._versions_key = ""
+            self._apply_loader_versions(kind, mc_version, cached, "")
+            return
+        if key == self._versions_key and self._versions_worker is not None:
+            self._update_info()
+            return
         self.loader_version_combo.blockSignals(True)
         self.loader_version_combo.clear()
         self.loader_version_combo.blockSignals(False)
-        if not mc_version:
-            self._loader_error = "请先选择 Minecraft 版本。"
-            self.loader_version_combo.addItem("请先选择 Minecraft 版本", "")
-            self._update_info()
-            return
         self.loader_version_combo.addItem("正在获取版本列表…", "")
         worker = LoaderVersionsWorker(kind, mc_version, self)
         self._versions_worker = worker
+        self._versions_key = key
         worker.ready.connect(
             lambda data, error, w=worker: self._loader_versions_ready(
                 w, data, error
@@ -557,11 +592,18 @@ class MigrationDialog(StyledDialog):
     def _loader_versions_ready(self, worker, data, error: str) -> None:
         if worker is not self._versions_worker:
             return
+        self._versions_worker = None
+        self._versions_key = ""
+        self._apply_loader_versions(worker.kind, worker.mc_version, data, error)
+
+    def _apply_loader_versions(
+        self, kind: str, mc_version: str, data, error: str
+    ) -> None:
         self.loader_version_combo.blockSignals(True)
         self.loader_version_combo.clear()
         if error:
             self._loader_error = (
-                f"获取 {LOADER_NAMES.get(worker.kind, '')} 版本失败：{error}"
+                f"获取 {LOADER_NAMES.get(kind, '')} 版本失败：{error}"
             )
             self.loader_version_combo.addItem("获取失败", "")
             self.loader_version_combo.blockSignals(False)
@@ -570,8 +612,8 @@ class MigrationDialog(StyledDialog):
             return
         if not data:
             self._loader_error = (
-                f"{LOADER_NAMES.get(worker.kind, '')} 目前没有适配 "
-                f"{worker.mc_version} 的版本。"
+                f"{LOADER_NAMES.get(kind, '')} 目前没有适配 "
+                f"{mc_version} 的版本。"
             )
             self.loader_version_combo.addItem("没有可用版本", "")
             self.loader_version_combo.blockSignals(False)
@@ -869,6 +911,7 @@ class MigrationDialog(StyledDialog):
         )
         self.overwrite_box.setEnabled(not busy)
         self.close_btn.setEnabled(not busy)
+        self.background_btn.setVisible(busy)
         self.start_btn.setText(
             "取消迁移"
             if busy
@@ -926,8 +969,66 @@ class MigrationDialog(StyledDialog):
             self._append_log("迁移失败：" + message)
             self._update_action()
 
+        if self._closing:
+            return
+        if self._background:
+            self._background = False
+            self._notify_background(success, message)
+            self.hide()
+            if getattr(self.main, "_migration_dialog", None) is self:
+                self.main._migration_dialog = None
+            QTimer.singleShot(0, self.deleteLater)
+
+    # ------------------------------------------------------------------
+    def is_busy(self) -> bool:
+        return self._busy
+
+    def reveal(self) -> None:
+        """把已转入后台的迁移窗口重新显示出来。"""
+        self._background = False
+        if self._busy:
+            self._set_busy(True)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def _send_to_background(self) -> None:
+        """隐藏窗口但保留 Worker，让迁移继续在后台跑。"""
+        if not self._busy or self._background:
+            return
+        self._background = True
+        self.background_btn.setVisible(False)
+        self.main.set_status("版本迁移正在后台继续，完成后会通知你", "busy")
+        self.main.toast("迁移已转入后台，完成后会通知你", "info")
+        self.hide()
+        self.done(0)
+
+    def cancel_for_exit(self) -> None:
+        """主窗口确认退出时中止迁移，不再发送后台完成通知。"""
+        self._closing = True
+        self._background = False
+        if self._worker is not None:
+            self._worker.cancel()
+
+    def _notify_background(self, success: bool, message: str) -> None:
+        title = "版本迁移完成" if success else "版本迁移失败"
+        text = message or ("迁移完成" if success else "迁移失败")
+        tray = getattr(self.main, "_tray", None)
+        if tray is not None:
+            icon = (
+                QSystemTrayIcon.Information
+                if success
+                else QSystemTrayIcon.Warning
+            )
+            tray.showMessage(title, text, icon, 5000)
+        if success:
+            self.main.set_status("版本迁移完成", "success")
+        else:
+            self.main.set_status(f"迁移失败：{message}", "error")
+
     def reject(self) -> None:
         if self._busy:
-            self._cancel()
+            # 点 X / Esc 不再直接中断迁移，而是转入后台继续。
+            self._send_to_background()
             return
         super().reject()

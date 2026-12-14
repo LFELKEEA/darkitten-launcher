@@ -350,6 +350,7 @@ class MainWindow(QWidget):
         self.update_state_kind = "idle"
         self.download_center = DownloadCenter(self)
         self._download_tasks_dialog: DownloadTasksDialog | None = None
+        self._migration_dialog = None
         self._feedback_reminder_worker: FeedbackListWorker | None = None
         self._feedback_checked = False
         self._tray: QSystemTrayIcon | None = None
@@ -1307,6 +1308,21 @@ class MainWindow(QWidget):
                 return
             for task in self.download_center.active_tasks():
                 self.download_center.cancel(task.id)
+        migration = self._migration_dialog
+        if migration is not None and migration.is_busy():
+            dialog = ConfirmDialog(
+                self,
+                "迁移仍在进行",
+                "现在退出会中断版本迁移，已经复制完成的文件会保留。确定要退出吗？",
+                primary_text="退出",
+                secondary_text="继续迁移",
+                icon_name="warning",
+            )
+            if not dialog.exec():
+                self._force_quit = False
+                event.ignore()
+                return
+            migration.cancel_for_exit()
         if hasattr(self, "server_page"):
             running = self.server_page.running_server_names()
             if running:
@@ -2242,10 +2258,32 @@ class MainWindow(QWidget):
         if self.game_running:
             self.toast("游戏正在运行，先关掉游戏再迁移更安全", "info")
             return
+        existing = self._migration_dialog
+        if existing is not None:
+            if existing.is_busy():
+                existing.reveal()
+                self.toast("迁移仍在后台进行，已切回迁移窗口", "info")
+                return
+            self._migration_dialog = None
+            existing.deleteLater()
         from .migration_dialog import MigrationDialog
 
         self.ensure_java_detected()
-        MigrationDialog(self, source_id or self.selected_version).exec()
+        dialog = MigrationDialog(self, source_id or self.selected_version)
+        self._migration_dialog = dialog
+        dialog.finished.connect(
+            lambda _result=0, d=dialog: self._on_migration_dialog_closed(d)
+        )
+        dialog.exec()
+
+    def _on_migration_dialog_closed(self, dialog) -> None:
+        if dialog is not self._migration_dialog:
+            return
+        # 转入后台时 finished 也会触发，但迁移还在跑，窗口要留着。
+        if dialog.is_busy():
+            return
+        self._migration_dialog = None
+        dialog.deleteLater()
 
     def open_social_dialog(self) -> None:
         from .social_dialog import SocialDialog

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
+    QApplication,
     QDialog,
     QFrame,
     QGraphicsDropShadowEffect,
@@ -10,6 +11,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
@@ -31,8 +33,13 @@ class StyledDialog(QDialog):
         super().__init__(parent)
         self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
-        self.setModal(True)
+        # 只挡住父窗口，不接管整个应用；这样弹窗打开时仍然可以切到
+        # 资源管理器等其它程序，窗口也不会被强行压在最上层。
+        self.setWindowModality(
+            Qt.WindowModal if parent is not None else Qt.ApplicationModal
+        )
         self._width = width
+        self._drag_offset: QPoint | None = None
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(24, 24, 24, 24)
@@ -71,9 +78,24 @@ class StyledDialog(QDialog):
         header.addWidget(close_btn, 0, Qt.AlignTop)
         layout.addLayout(header)
 
-        self.body = QVBoxLayout()
+        # 内容放进滚动区：串口/迁移这类长表单在小屏或低分辨率下不会再
+        # 把底部的操作按钮顶出屏幕。短内容时滚动条不会出现。
+        self._body_scroll = QScrollArea()
+        self._body_scroll.setWidgetResizable(True)
+        self._body_scroll.setFrameShape(QFrame.NoFrame)
+        self._body_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._body_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self._body_scroll.setStyleSheet(
+            "QScrollArea { background: transparent; border: none; }"
+        )
+        self.body_host = QWidget()
+        self.body_host.setStyleSheet("background: transparent;")
+        self._body_scroll.setWidget(self.body_host)
+        layout.addWidget(self._body_scroll, 1)
+
+        self.body = QVBoxLayout(self.body_host)
+        self.body.setContentsMargins(0, 0, 0, 0)
         self.body.setSpacing(10)
-        layout.addLayout(self.body, 1)
 
         self.footer = QHBoxLayout()
         self.footer.setSpacing(8)
@@ -81,7 +103,16 @@ class StyledDialog(QDialog):
         layout.addLayout(self.footer)
 
         self.setFixedWidth(width)
+        self._fit_to_screen()
         self.adjustSize()
+
+    def _fit_to_screen(self) -> None:
+        """限制最大高度，保证标题栏和底部按钮都留在屏幕内。"""
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is None:
+            return
+        available = screen.availableGeometry()
+        self.setMaximumHeight(max(360, available.height() - 96))
 
     def add_button(
         self, text: str, style: str = "Secondary", callback=None
@@ -98,12 +129,46 @@ class StyledDialog(QDialog):
     def showEvent(self, event) -> None:
         super().showEvent(event)
         parent = self.parentWidget()
+        self._fit_to_screen()
+        self.adjustSize()
+        screen = self.screen() or QApplication.primaryScreen()
+        available = screen.availableGeometry() if screen else None
         if parent:
             geo = parent.window().frameGeometry()
-            self.adjustSize()
             x = geo.x() + (geo.width() - self.width()) // 2
             y = geo.y() + (geo.height() - self.height()) // 2
-            self.move(x, y)
+        elif available is not None:
+            x = available.x() + (available.width() - self.width()) // 2
+            y = available.y() + (available.height() - self.height()) // 2
+        else:
+            return
+        if available is not None:
+            # 高 DPI 或小屏时居中可能算出负坐标，这里把标题栏和底栏都拉回屏幕。
+            x = min(max(available.left() + 8, x), available.right() - self.width() - 8)
+            y = min(max(available.top() + 8, y), available.bottom() - self.height() - 8)
+        self.move(x, y)
+
+    # 无边框窗口没有系统标题栏，拖动只能自己实现。子控件（按钮、输入框）
+    # 会先吃掉鼠标事件，只有卡片、标签和空白处产生的拖拽才移动窗口。
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self._drag_offset = (
+                event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            )
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._drag_offset is not None and event.buttons() & Qt.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._drag_offset = None
+        super().mouseReleaseEvent(event)
 
 
 class ConfirmDialog(StyledDialog):

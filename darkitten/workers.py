@@ -1718,23 +1718,48 @@ class MigrationWorker(QObject):
                     process_cb=self._set_process,
                 )
                 self.log_line.emit(f"加载器安装完成：{target_id}")
-                # MC 内容全在原版版本目录里，加载器只是换一套启动配置。
-                content_id = (
-                    self._content_version(target_id) or desired_mc or self.source_id
-                )
-                bound_id = self._bind_loader(content_id, target_id)
+                instance_id = self._instance_for_source(desired_mc)
+                if instance_id:
+                    # 实例自己是一条游戏版本、只是继承了加载器 profile 时，
+                    # 原地改写继承关系即可换加载器，不再新建游戏版本。
+                    if not self._replace_instance_loader(instance_id, target_id):
+                        raise MigrationError(
+                            f"无法替换 {instance_id} 的加载器配置"
+                        )
+                    content_id = instance_id
+                    bound_id = instance_id
+                else:
+                    # MC 内容全在原版版本目录里，加载器只是换一套启动配置。
+                    content_id = (
+                        self._content_version(target_id)
+                        or desired_mc
+                        or self.source_id
+                    )
+                    bound_id = self._bind_loader(content_id, target_id)
                 if bound_id:
                     self.log_line.emit(f"已把 {bound_id} 的加载器切换为 {target_id}")
                 self.progress.emit(loader_span, "加载器已就绪，开始重配 Mod…")
             elif change_mode:
                 # 切换为原版：必要时安装目标 MC，并解除该版本上的加载器绑定。
                 target_id = desired_mc
-                content_id = desired_mc
-                if self.cancel_event.is_set():
-                    raise MigrationCancelled()
-                bound_id = self._bind_loader(desired_mc, "")
-                if bound_id:
-                    self.log_line.emit(f"已把 {bound_id} 的加载器切换为原版")
+                instance_id = self._instance_for_source(desired_mc)
+                if instance_id:
+                    if not self._replace_instance_loader(instance_id, ""):
+                        raise MigrationError(
+                            f"无法把 {instance_id} 切换回原版配置"
+                        )
+                    content_id = instance_id
+                    bound_id = instance_id
+                    self._bind_loader(instance_id, "")
+                    if bound_id:
+                        self.log_line.emit(f"已把 {bound_id} 切换为原版")
+                else:
+                    content_id = desired_mc
+                    if self.cancel_event.is_set():
+                        raise MigrationCancelled()
+                    bound_id = self._bind_loader(desired_mc, "")
+                    if bound_id:
+                        self.log_line.emit(f"已把 {bound_id} 切换为原版")
                 self.progress.emit(loader_span, "目标版本已就绪，开始迁移…")
 
             if self.cancel_event.is_set():
@@ -1798,6 +1823,35 @@ class MigrationWorker(QObject):
         except Exception:
             return ""
         return content_version_id(self.game_dir, resolved, loader_id)
+
+    def _instance_for_source(self, desired_mc: str) -> str:
+        """源版本是不是「JSON 直接继承加载器 profile」的游戏实例。
+
+        这种实例换加载器时要改写它自己的 ``inheritsFrom``，而不是把新的
+        加载器绑到原版版本上；否则用户会看到又冒出一个同名 MC 的新版本。
+        """
+        from .versions import base_version, instance_loader_profile, resolve_version
+
+        try:
+            resolved = resolve_version(self.game_dir, self.source_id)
+            if str(desired_mc or "") != base_version(resolved):
+                return ""
+            return (
+                self.source_id
+                if instance_loader_profile(self.game_dir, self.source_id)
+                else ""
+            )
+        except Exception:
+            return ""
+
+    def _replace_instance_loader(self, instance_id: str, loader_id: str) -> bool:
+        from .versions import set_instance_loader
+
+        try:
+            return set_instance_loader(self.game_dir, instance_id, loader_id)
+        except Exception as exc:
+            self.log_line.emit(f"{instance_id}: 替换加载器失败（{exc}）")
+            return False
 
     def _version_ready(self, version_id: str) -> bool:
         """目标原版版本是否已完整安装，避免切换版本时重复下载。"""

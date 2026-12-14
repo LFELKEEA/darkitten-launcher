@@ -103,5 +103,110 @@ class CloneVersionTests(unittest.TestCase):
         self.assertNotIn("inheritsFrom", data)
 
 
+class InstanceLoaderRewriteTests(unittest.TestCase):
+    """游戏实例直接继承加载器 profile 时，切换加载器要原地改写。"""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.game_dir = Path(self.tmp.name) / "game"
+        _make_version(self.game_dir, "1.21.4", VANILLA)
+        _make_version(
+            self.game_dir,
+            "fabric-loader-0.16.10-1.21.4",
+            {
+                "id": "fabric-loader-0.16.10-1.21.4",
+                "inheritsFrom": "1.21.4",
+                "mainClass": "net.fabricmc.loader.impl.launch.knot.KnotClient",
+                "libraries": [
+                    {"name": "net.fabricmc:fabric-loader:0.16.10"}
+                ],
+            },
+        )
+        _make_version(
+            self.game_dir,
+            "生存整合包",
+            {
+                "id": "生存整合包",
+                "type": "release",
+                "inheritsFrom": "fabric-loader-0.16.10-1.21.4",
+            },
+        )
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _json(self, version_id: str) -> dict:
+        path = self.game_dir / "versions" / version_id / f"{version_id}.json"
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def test_instance_profile_is_detected(self):
+        self.assertEqual(
+            V.instance_loader_profile(self.game_dir, "生存整合包"),
+            "fabric-loader-0.16.10-1.21.4",
+        )
+        self.assertEqual(
+            V.instance_loader_profile(
+                self.game_dir, "fabric-loader-0.16.10-1.21.4"
+            ),
+            "",
+        )
+
+    def test_switch_installs_new_profile_parent(self):
+        _make_version(
+            self.game_dir,
+            "fabric-loader-0.20.1-1.21.4",
+            {
+                "id": "fabric-loader-0.20.1-1.21.4",
+                "inheritsFrom": "1.21.4",
+                "mainClass": "net.fabricmc.loader.impl.launch.knot.KnotClient",
+                "libraries": [
+                    {"name": "net.fabricmc:fabric-loader:0.20.1"}
+                ],
+            },
+        )
+        changed = V.set_instance_loader(
+            self.game_dir, "生存整合包", "fabric-loader-0.20.1-1.21.4"
+        )
+        self.assertTrue(changed)
+        self.assertEqual(
+            self._json("生存整合包")["inheritsFrom"],
+            "fabric-loader-0.20.1-1.21.4",
+        )
+        # 实例还是同一个版本，没有新建游戏版本
+        self.assertEqual(
+            {s.id for s in V.scan_versions(self.game_dir)},
+            {
+                "1.21.4",
+                "fabric-loader-0.16.10-1.21.4",
+                "fabric-loader-0.20.1-1.21.4",
+                "生存整合包",
+            },
+        )
+        summary = next(
+            s for s in V.scan_versions(self.game_dir) if s.id == "生存整合包"
+        )
+        self.assertFalse(summary.is_loader_profile)
+        self.assertEqual(summary.base_id, "1.21.4")
+        self.assertEqual(summary.loader, "Fabric")
+
+    def test_switch_back_to_vanilla_keeps_instance(self):
+        self.assertTrue(
+            V.set_instance_loader(self.game_dir, "生存整合包", "")
+        )
+        self.assertEqual(self._json("生存整合包")["inheritsFrom"], "1.21.4")
+        summary = next(
+            s for s in V.scan_versions(self.game_dir) if s.id == "生存整合包"
+        )
+        self.assertEqual(summary.loader, "")
+        self.assertEqual(summary.base_id, "1.21.4")
+
+    def test_plain_vanilla_version_is_not_rewritten(self):
+        self.assertFalse(
+            V.set_instance_loader(
+                self.game_dir, "1.21.4", "fabric-loader-0.16.10-1.21.4"
+            )
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

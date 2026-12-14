@@ -398,6 +398,25 @@ def _matched_target_name(matched: dict, disabled: bool) -> str:
     return name + (".disabled" if disabled else "")
 
 
+def _source_is_matched_file(mod: ModCandidate, matched: dict) -> bool:
+    """本地 jar 的 SHA-1 是否就是匹配版本的主文件。
+
+    是的话不需要重新下载，直接复制/改名即可。很多 Mod 在升级加载器或
+    MC 版本后，Modrinth 上匹配到的仍然是用户手里同一个文件。
+    """
+    file = primary_file(matched) or {}
+    hashes = file.get("hashes") or {}
+    sha1 = str(hashes.get("sha1") or "").strip().lower()
+    if not sha1:
+        return False
+    if not mod.sha1:
+        try:
+            mod.sha1 = _sha1_file(mod.path)
+        except OSError:
+            return False
+    return mod.sha1.lower() == sha1
+
+
 def _find_compatible_mod(
     mod: ModCandidate,
     loader: str,
@@ -550,6 +569,18 @@ def run_migration(
                     f"{mod.base_name}: 匹配到 MC {plan.target_mc} 的对应版本 "
                     f"{final_name}"
                 )
+                if _source_is_matched_file(mod, matched):
+                    # 本地 jar 与匹配版本完全相同，直接复用，不再重新下载。
+                    if _same_path(mod.path, final):
+                        size = 0
+                    else:
+                        size = _copy_file(mod.path, final)
+                    _drop_source_mod(mod, target_mods, final, log)
+                    report.matched_mods += 1
+                    report.copied_mods += 1
+                    report.copied_bytes += size
+                    log(f"{mod.base_name}: 本地文件已是目标版本，直接复用")
+                    continue
                 downloaded = download_mod_file(
                     matched,
                     target_mods,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import platform
 import re
 from dataclasses import dataclass, field
@@ -594,6 +595,71 @@ def load_chain(game_dir: Path, version_id: str) -> list[dict[str, Any]]:
         current = data.get("inheritsFrom") or ""
     chain.reverse()
     return chain
+
+
+def instance_loader_profile(game_dir: Path, version_id: str) -> str:
+    """返回游戏实例 JSON 里直接继承的加载器 profile。
+
+    有些实例（包括整合包导入和旧版启动器建的副本）自己是一份很薄的
+    游戏清单，通过 ``inheritsFrom`` 指向某个纯加载器 profile。切换加载器
+    时应该改写这一条继承关系，而不是换到另一个游戏版本目录。
+    """
+    try:
+        resolved = resolve_version(game_dir, version_id)
+    except Exception:
+        return ""
+    parent_id = str((resolved.raw or {}).get("inheritsFrom") or "")
+    if not parent_id:
+        return ""
+    try:
+        parent = resolve_version(game_dir, parent_id)
+    except Exception:
+        return ""
+    return parent_id if parent.loader else ""
+
+
+def set_instance_loader(
+    game_dir: Path, version_id: str, loader_id: str
+) -> bool:
+    """原地替换游戏实例继承的加载器 profile。
+
+    ``loader_id`` 为空表示退回原版（改为继承该 MC 的原版版本）。
+    只处理 ``inheritsFrom`` 指向加载器 profile 的实例；其它版本返回 False。
+    改写不会动实例自己的目录、存档和 Mod，也不会新建游戏版本。
+    """
+    game_dir = Path(game_dir)
+    current_parent = instance_loader_profile(game_dir, version_id)
+    if not current_parent:
+        return False
+    try:
+        resolved = resolve_version(game_dir, version_id)
+        base = base_version(resolved)
+    except Exception:
+        return False
+    target_parent = str(loader_id or base or "")
+    if not target_parent:
+        return False
+    if target_parent == current_parent:
+        return True
+    path = find_version_json(game_dir, version_id)
+    if path is None:
+        return False
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    if not isinstance(data, dict):
+        return False
+    data["inheritsFrom"] = target_parent
+    try:
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        os.replace(tmp, path)
+    except OSError:
+        return False
+    return True
 
 
 def _base_version_of(chain: list[dict[str, Any]]) -> str:

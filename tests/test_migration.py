@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 import tempfile
@@ -224,6 +225,73 @@ class ModMigrationTests(unittest.TestCase):
              / "sodium-0.6.9-fabric-1.21.4.jar").exists()
         )
 
+    @staticmethod
+    def _matched_like(path: Path) -> dict:
+        return {
+            **MODRINTH_VERSION,
+            "files": [
+                {
+                    "primary": True,
+                    "url": "https://example.invalid/unused.jar",
+                    "filename": "sodium-0.6.9-fabric-1.21.4.jar",
+                    "size": path.stat().st_size,
+                    "hashes": {
+                        "sha1": hashlib.sha1(path.read_bytes()).hexdigest()
+                    },
+                }
+            ],
+        }
+
+    def test_matched_mod_reuses_local_file_without_download(self):
+        """匹配版本就是本地 jar 时直接复用，不再重新下载。"""
+        plan = migration.collect_migration_plan(
+            self.game, "1.21.4", content_id="1.21.4", categories=["mods"]
+        )
+        matched = self._matched_like(self.source)
+        with mock.patch.object(migration, "download_mod_file") as download, \
+                mock.patch.object(migration, "_find_compatible_mod",
+                                  return_value=matched), \
+                mock.patch.object(migration, "recycle_path",
+                                  side_effect=lambda p: Path(p).unlink()):
+            report = migration.run_migration(
+                plan, overwrite=True, log_cb=lambda _m: None
+            )
+        download.assert_not_called()
+        self.assertEqual(report.matched_mods, 1)
+        self.assertEqual(report.copied_mods, 1)
+        target = self.mods / "sodium-0.6.9-fabric-1.21.4.jar"
+        self.assertEqual(target.read_bytes(), b"old!")
+        self.assertFalse(self.source.exists())
+
+    def test_matched_local_file_copied_across_directories(self):
+        """跨版本复用本地 jar 时只复制，源版本保持不变。"""
+        _vanilla(self.game, "1.20.1")
+        old_mods = self.game / "versions" / "1.20.1" / "mods"
+        old_mods.mkdir(parents=True, exist_ok=True)
+        source = old_mods / "sodium-0.5.8-fabric-1.20.1.jar"
+        source.write_bytes(b"old!")
+        plan = migration.collect_migration_plan(
+            self.game, "1.20.1", "1.21.4", ["mods"]
+        )
+        matched = self._matched_like(source)
+        with mock.patch.object(migration, "download_mod_file") as download, \
+                mock.patch.object(migration, "_find_compatible_mod",
+                                  return_value=matched), \
+                mock.patch.object(migration, "recycle_path") as recycled:
+            report = migration.run_migration(
+                plan, overwrite=True, log_cb=lambda _m: None
+            )
+        download.assert_not_called()
+        recycled.assert_not_called()
+        self.assertTrue(source.exists())
+        self.assertEqual(report.matched_mods, 1)
+        self.assertEqual(report.copied_bytes, len(b"old!"))
+        target = (
+            self.game / "versions" / "1.21.4" / "mods"
+            / "sodium-0.6.9-fabric-1.21.4.jar"
+        )
+        self.assertEqual(target.read_bytes(), b"old!")
+
 
 class _FakeConfig:
     """只记录 loader 绑定结果的 Config 替身。"""
@@ -250,6 +318,114 @@ class _FakeReport:
 
     def summary(self) -> str:
         return "完成"
+
+
+class InstanceLoaderSwitchTests(unittest.TestCase):
+    """游戏实例自身继承加载器 profile 时，切换加载器必须原地替换。"""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.game = Path(self._tmp.name)
+        _vanilla(self.game, "1.21.11")
+        _loader(self.game, "fabric-loader-0.16.9-1.21.11", "1.21.11")
+        self.instance = "1.21.11-Fabric 0.16.9"
+        _write_version(
+            self.game,
+            self.instance,
+            {
+                "id": self.instance,
+                "type": "release",
+                "inheritsFrom": "fabric-loader-0.16.9-1.21.11",
+            },
+        )
+        (self.game / "versions" / self.instance / "mods").mkdir(
+            parents=True, exist_ok=True
+        )
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _worker(self, config, **kwargs):
+        from darkitten import workers
+
+        return workers.MigrationWorker(
+            self.game,
+            self.instance,
+            categories=["mods"],
+            config=config,
+            target_mc="1.21.11",
+            **kwargs,
+        )
+
+    def _instance_json(self) -> dict:
+        path = self.game / "versions" / self.instance / f"{self.instance}.json"
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def test_switch_loader_rewrites_instance_instead_of_new_game_version(self):
+        from darkitten import workers
+
+        config = _FakeConfig()
+        worker = self._worker(
+            config, loader_kind="fabric", loader_version="0.20.1"
+        )
+        worker._version_ready = lambda _version: True
+        plans: list[dict] = []
+        results: list[tuple] = []
+        worker.finished.connect(lambda *args: results.append(args))
+
+        def fake_install(game_dir, base_mc, kind, version, **_kwargs):
+            profile = f"fabric-loader-{version}-{base_mc}"
+            _loader(Path(game_dir), profile, base_mc)
+            return profile
+
+        with mock.patch("darkitten.loaders.install_loader", fake_install), \
+                mock.patch.object(
+                    workers, "collect_migration_plan",
+                    side_effect=lambda *a, **k: plans.append({"args": a, **k})
+                    or mock.Mock(
+                        file_counts={}, total_files=0, total_bytes=0,
+                        conflicts=0, same_dir=True,
+                    ),
+                ), \
+                mock.patch.object(workers, "run_migration",
+                                  return_value=_FakeReport()):
+            worker._run()
+
+        self.assertEqual(len(results), 1)
+        self.assertTrue(results[0][0])
+        self.assertEqual(
+            self._instance_json()["inheritsFrom"],
+            "fabric-loader-0.20.1-1.21.11",
+        )
+        # 不再把加载器绑到原版版本上，避免多出一个游戏版本
+        self.assertEqual(config.version_loaders, {})
+        self.assertEqual(results[0][3], self.instance)
+        self.assertEqual(plans[0]["content_id"], self.instance)
+
+    def test_switch_to_vanilla_rewrites_instance_parent(self):
+        from darkitten import workers
+
+        config = _FakeConfig()
+        config.bind_loader(self.instance, "fabric-loader-0.16.9-1.21.11")
+        worker = self._worker(config)
+        worker._version_ready = lambda _version: True
+        results: list[tuple] = []
+        worker.finished.connect(lambda *args: results.append(args))
+
+        with mock.patch.object(
+            workers, "collect_migration_plan",
+            return_value=mock.Mock(
+                file_counts={}, total_files=0, total_bytes=0,
+                conflicts=0, same_dir=True,
+            ),
+        ), mock.patch.object(workers, "run_migration",
+                             return_value=_FakeReport()):
+            worker._run()
+
+        self.assertTrue(results[0][0])
+        self.assertEqual(self._instance_json()["inheritsFrom"], "1.21.11")
+        self.assertEqual(config.version_loaders, {})
+        self.assertEqual(results[0][3], self.instance)
 
 
 class LoaderBindingTests(unittest.TestCase):

@@ -46,6 +46,100 @@ CREEPER_MAVEN = "https://maven.creeperhost.net/"
 
 LOADER_NAMES = {"fabric": "Fabric", "neoforge": "NeoForge", "forge": "Forge"}
 
+# 加载器版本列表变化很慢，缓存起来可以避免每次打开迁移/安装界面都重新
+# 请求镜像。内存缓存 6 小时；网络失败时允许退回 7 天内的旧列表。
+LOADER_VERSION_TTL = 6 * 60 * 60
+LOADER_VERSION_STALE_TTL = 7 * 24 * 60 * 60
+LOADER_VERSION_CACHE_PATH = APP_DIR / "cache" / "loader_versions.json"
+_LOADER_CACHE_LOCK = threading.Lock()
+_LOADER_VERSION_CACHE: dict[str, dict[str, Any]] = {}
+_LOADER_VERSION_LOADED = False
+_LOADER_VERSION_INFLIGHT: dict[str, threading.Event] = {}
+
+
+def _loader_cache_key(kind: str, mc_version: str) -> str:
+    return f"{str(kind or '').strip().lower()}|{str(mc_version or '').strip()}"
+
+
+def _load_loader_cache_locked() -> None:
+    global _LOADER_VERSION_LOADED
+    if _LOADER_VERSION_LOADED:
+        return
+    _LOADER_VERSION_LOADED = True
+    try:
+        raw = json.loads(LOADER_VERSION_CACHE_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    if not isinstance(raw, dict):
+        return
+    for key, item in raw.items():
+        if not isinstance(key, str) or not isinstance(item, dict):
+            continue
+        data = item.get("data")
+        try:
+            stamp = float(item.get("time") or 0)
+        except Exception:
+            continue
+        if isinstance(data, list) and stamp > 0:
+            _LOADER_VERSION_CACHE[key] = {"time": stamp, "data": data}
+
+
+def _save_loader_cache_locked() -> None:
+    try:
+        LOADER_VERSION_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp = LOADER_VERSION_CACHE_PATH.with_name(
+            LOADER_VERSION_CACHE_PATH.name + ".tmp"
+        )
+        tmp.write_text(
+            json.dumps(_LOADER_VERSION_CACHE, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        os.replace(tmp, LOADER_VERSION_CACHE_PATH)
+    except OSError:
+        pass
+
+
+def cached_loader_versions(
+    kind: str, mc_version: str, *, max_age: float = LOADER_VERSION_TTL
+) -> list[dict[str, Any]] | None:
+    """返回缓存中的加载器版本；没有缓存或超过 max_age 时返回 None。"""
+    key = _loader_cache_key(kind, mc_version)
+    now = time.time()
+    with _LOADER_CACHE_LOCK:
+        _load_loader_cache_locked()
+        item = _LOADER_VERSION_CACHE.get(key)
+        if not item:
+            return None
+        if now - float(item.get("time") or 0) > max_age:
+            return None
+        return [dict(entry) for entry in item.get("data") or []]
+
+
+def prefetch_loader_versions(kind: str, mc_version: str) -> None:
+    """后台预取版本列表，用户真正切到加载器页时直接命中缓存。"""
+    if not kind or not mc_version:
+        return
+    if cached_loader_versions(kind, mc_version) is not None:
+        return
+
+    def run() -> None:
+        try:
+            loader_versions(kind, mc_version)
+        except Exception:
+            pass
+
+    threading.Thread(
+        target=run, name="loader-versions-prefetch", daemon=True
+    ).start()
+
+
+def clear_loader_version_cache() -> None:
+    global _LOADER_VERSION_LOADED
+    with _LOADER_CACHE_LOCK:
+        _LOADER_VERSION_CACHE.clear()
+        _LOADER_VERSION_INFLIGHT.clear()
+        _LOADER_VERSION_LOADED = False
+
 
 class LoaderError(Exception):
     pass
@@ -61,11 +155,16 @@ def _get_json(url: str, timeout: int = 30) -> Any:
     return json.loads(raw.decode("utf-8"))
 
 
-def _first_json(urls: list[str], timeout: int = 30) -> Any:
+def _first_json(urls: list[str], timeout: int | list[int] = 30) -> Any:
     errors: list[str] = []
-    for url in urls:
+    if isinstance(timeout, (list, tuple)):
+        timeouts = list(timeout)
+    else:
+        timeouts = [timeout] * len(urls)
+    for index, url in enumerate(urls):
+        limit = timeouts[index] if index < len(timeouts) else timeouts[-1]
         try:
-            return _get_json(url, timeout=timeout)
+            return _get_json(url, timeout=limit)
         except Exception as exc:
             errors.append(f"{url}：{exc}")
     raise LoaderError("；".join(errors[-2:]) or "网络请求失败")
@@ -194,7 +293,9 @@ def fetch_fabric_versions(mc_version: str) -> list[dict[str, Any]]:
             [
                 f"{FABRIC_META_BMCL}/versions/loader/{mc_version}",
                 f"{FABRIC_META}/versions/loader/{mc_version}",
-            ]
+            ],
+            # 国内镜像通常一两秒就返回；超时后立刻走官方源，不要傻等 30 秒。
+            timeout=[10, 20],
         )
     except LoaderError as exc:
         text = str(exc)
@@ -230,7 +331,9 @@ def _short_forge_version(mc_version: str, value: str) -> str:
 
 def fetch_forge_versions(mc_version: str) -> list[str]:
     try:
-        data = _first_json([FORGE_LIST_BMCL.format(mc=mc_version)])
+        data = _first_json(
+            [FORGE_LIST_BMCL.format(mc=mc_version)], timeout=10
+        )
         result: list[str] = []
         if isinstance(data, list):
             for item in data:
@@ -243,7 +346,7 @@ def fetch_forge_versions(mc_version: str) -> list[str]:
     except LoaderError:
         pass
 
-    data = _first_json([FORGE_LIST_OFFICIAL])
+    data = _first_json([FORGE_LIST_OFFICIAL], timeout=25)
     if isinstance(data, dict):
         values = data.get(mc_version) or []
         if isinstance(values, list):
@@ -275,7 +378,9 @@ def _neoforge_group(mc_version: str) -> tuple[str, str]:
 
 def fetch_neoforge_versions(mc_version: str) -> list[str]:
     group, prefix = _neoforge_group(mc_version)
-    data = _first_json([NEOFORGE_META_BMCL.format(group=group)])
+    data = _first_json(
+        [NEOFORGE_META_BMCL.format(group=group)], timeout=12
+    )
     if not isinstance(data, dict):
         raise LoaderError("NeoForge 版本列表格式不正确")
     names: list[str] = []
@@ -295,7 +400,7 @@ def fetch_neoforge_versions(mc_version: str) -> list[str]:
     return names
 
 
-def loader_versions(kind: str, mc_version: str) -> list[dict[str, Any]]:
+def _fetch_loader_versions(kind: str, mc_version: str) -> list[dict[str, Any]]:
     if kind == "fabric":
         return fetch_fabric_versions(mc_version)
     if kind == "forge":
@@ -309,6 +414,52 @@ def loader_versions(kind: str, mc_version: str) -> list[dict[str, Any]]:
             for v in fetch_neoforge_versions(mc_version)
         ]
     raise LoaderError("未知的加载器类型")
+
+
+def loader_versions(kind: str, mc_version: str) -> list[dict[str, Any]]:
+    """带缓存和并发去重的加载器版本列表。
+
+    同一组 (加载器, MC 版本) 在多个界面同时请求时只会真正访问一次网络；
+    网络失败时优先返回旧缓存，避免整个迁移流程被镜像超时卡住。
+    """
+    key = _loader_cache_key(kind, mc_version)
+    cached = cached_loader_versions(kind, mc_version)
+    if cached is not None:
+        return cached
+
+    with _LOADER_CACHE_LOCK:
+        wait_event = _LOADER_VERSION_INFLIGHT.get(key)
+        owner = wait_event is None
+        if owner:
+            wait_event = threading.Event()
+            _LOADER_VERSION_INFLIGHT[key] = wait_event
+
+    if not owner:
+        # 已有线程在取同一份列表，等它完成即可，避免重复请求镜像。
+        wait_event.wait(timeout=60)
+        cached = cached_loader_versions(kind, mc_version)
+        if cached is not None:
+            return cached
+
+    try:
+        data = _fetch_loader_versions(kind, mc_version)
+    except BaseException:
+        stale = cached_loader_versions(
+            kind, mc_version, max_age=LOADER_VERSION_STALE_TTL
+        )
+        with _LOADER_CACHE_LOCK:
+            _LOADER_VERSION_INFLIGHT.pop(key, None)
+        wait_event.set()
+        if stale is not None:
+            return stale
+        raise
+
+    with _LOADER_CACHE_LOCK:
+        _LOADER_VERSION_CACHE[key] = {"time": time.time(), "data": data}
+        _save_loader_cache_locked()
+        _LOADER_VERSION_INFLIGHT.pop(key, None)
+    wait_event.set()
+    return [dict(entry) for entry in data]
 
 
 # ---------------------------------------------------------------------------
