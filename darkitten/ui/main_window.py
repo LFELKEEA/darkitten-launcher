@@ -572,6 +572,10 @@ class MainWindow(QWidget):
         self.status_dot.setStyleSheet(f"color: {colors()['green']}; font-size: 9px;")
         self.status_text = QLabel("就绪")
         self.status_text.setObjectName("StatusText")
+        # 状态点颜色只随状态类型和主题变化，缓存住避免每次状态文案
+        # 更新都重设样式表（会触发整条底栏重新 polish）。
+        self._status_style_key: tuple[str, str] = ("", "")
+        self._tray_tip: str = ""
         layout.addWidget(self.status_dot)
         layout.addWidget(self.status_text)
         layout.addSpacing(8)
@@ -1408,10 +1412,16 @@ class MainWindow(QWidget):
             "error": colors()["red"],
         }
         color = palette.get(kind, palette["idle"])
-        self.status_dot.setStyleSheet(f"color: {color}; font-size: 9px;")
+        key = (kind, color)
+        if key != self._status_style_key:
+            self._status_style_key = key
+            self.status_dot.setStyleSheet(f"color: {color}; font-size: 9px;")
         self.status_text.setText(text)
         if self._tray is not None:
-            self._tray.setToolTip(f"{APP_NAME} v{APP_VERSION}\n{text}")
+            tip = f"{APP_NAME} v{APP_VERSION}\n{text}"
+            if tip != self._tray_tip:
+                self._tray_tip = tip
+                self._tray.setToolTip(tip)
 
     def open_path(self, path: Path | str) -> None:
         try:

@@ -397,6 +397,9 @@ class SegmentedControl(QWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        # 高度只按按钮内容计算。默认策略下如果所在布局有富余空间，
+        # 整个分段控件会被垂直拉伸，按钮跟着变得又粗又高。
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         self._buttons: dict[str, QPushButton] = {}
         self._group = QButtonGroup(self)
         self._group.setExclusive(True)

@@ -46,6 +46,8 @@ class StyledDialog(QDialog):
         self._drag_offset: QPoint | None = None
         self._scroll_height = -1
         self._refreshing = False
+        self._settle_timer: QTimer | None = None
+        self._settle_rounds = 0
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(24, 24, 24, 24)
@@ -143,6 +145,33 @@ class StyledDialog(QDialog):
         available = screen.availableGeometry()
         self.setMaximumHeight(max(360, available.height() - 96))
 
+    def _measure_scroll_height(self) -> int:
+        """按当前宽度量出滚动区应有的内容高度。"""
+        self._fit_to_screen()
+        host = self.body_host
+        assert host is not None
+        host_layout = host.layout()
+        if host_layout is not None:
+            host_layout.activate()
+        # 窗口还没显示时 viewport 宽度不可靠，按最终宽度估算，避免用很窄
+        # 的宽度算出一大截换行高度，把窗口顶到屏幕上限。
+        width = self._body_scroll.viewport().width() if self._body_scroll else 0
+        if width <= 1:
+            width = max(200, self._width - 96)
+        hint = -1
+        if host_layout is not None and host_layout.hasHeightForWidth():
+            wrapped = host_layout.heightForWidth(width)
+            if wrapped > 0:
+                hint = wrapped
+        # heightForWidth 按当前宽度算换行，比 sizeHint 准确得多；
+        # sizeHint 只在拿不到换行高度时兜底，不能用它去压 heightForWidth，
+        # 否则字体还没最终生效时会算矮一截，窗口底部内容被裁掉。
+        if hint <= 0:
+            hint = host.sizeHint().height()
+        chrome = self._chrome_height()
+        limit = max(80, self.maximumHeight() - chrome)
+        return max(80, min(hint, limit))
+
     def refresh_layout(self, force: bool = False) -> None:
         """内容显示或隐藏后，重新按实际内容高度撑开窗口。
 
@@ -160,32 +189,8 @@ class StyledDialog(QDialog):
             return
         self._refreshing = True
         try:
-            self._fit_to_screen()
-            host = self.body_host
-            host_layout = host.layout()
-            if host_layout is not None:
-                host_layout.activate()
-            # 窗口还没显示时 viewport 宽度不可靠，按最终宽度估算，避免用很窄
-            # 的宽度算出一大截换行高度，把窗口顶到屏幕上限。
-            width = self._body_scroll.viewport().width()
-            if width <= 1:
-                width = max(200, self._width - 96)
-            hint = -1
-            if host_layout is not None and host_layout.hasHeightForWidth():
-                wrapped = host_layout.heightForWidth(width)
-                if wrapped > 0:
-                    hint = wrapped
-            # sizeHint 只在内容小于换行高度时作为上限参考：构造阶段
-            # heightForWidth 还没应用最终字体，可能虚高，取两者较小值
-            # 能让初次显示和首帧校正之间的尺寸差最小。
-            plain = host.sizeHint().height()
-            if hint <= 0:
-                hint = plain
-            elif plain > 0:
-                hint = min(hint, plain)
+            target = self._measure_scroll_height()
             chrome = self._chrome_height()
-            limit = max(80, self.maximumHeight() - chrome)
-            target = max(80, min(hint, limit))
             if target != self._scroll_height or force:
                 self._scroll_height = target
                 self._body_scroll.setFixedHeight(target)
@@ -203,6 +208,35 @@ class StyledDialog(QDialog):
         finally:
             self._refreshing = False
         self._clamp_to_screen()
+
+    def refresh_layout_later(self) -> None:
+        """内容刚变化时布局量值还是旧的，等事件循环跑完再量一次。
+
+        切换模式、更新预览文字之后立刻调 heightForWidth，拿到的经常是
+        上一轮的行数，窗口会矮一截、底部内容被裁掉并冒出滚动条；等一帧
+        后再量就是最终值。连量两轮以覆盖“出现滚动条→宽度变窄→换行更多”
+        这种二次变化。
+        """
+        if self._body_scroll is None or self.body_host is None:
+            QTimer.singleShot(0, self.adjustSize)
+            return
+        if self._settle_timer is None:
+            self._settle_timer = QTimer(self)
+            self._settle_timer.setSingleShot(True)
+            self._settle_timer.timeout.connect(self._settle_layout)
+        self._settle_rounds = 0
+        self._settle_timer.start(0)
+
+    def _settle_layout(self) -> None:
+        if self._body_scroll is None or self.body_host is None:
+            return
+        if not self.isVisible():
+            return
+        before = self._scroll_height
+        self.refresh_layout(force=True)
+        self._settle_rounds += 1
+        if self._scroll_height != before and self._settle_rounds < 3:
+            QTimer.singleShot(0, self._settle_layout)
 
     def _chrome_height(self) -> int:
         """标题栏、底栏、内外边距和布局间距的总高度（不含滚动区）。"""

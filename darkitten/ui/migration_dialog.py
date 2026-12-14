@@ -21,12 +21,10 @@ from ..mc_versions import release_versions
 from ..migration import (
     CATEGORY_NAMES,
     DEFAULT_CATEGORIES,
-    MigrationError,
-    collect_migration_plan,
 )
 from ..servers import required_java_major
 from ..versions import base_version, resolve_version
-from ..workers import LoaderVersionsWorker, MigrationWorker
+from ..workers import LoaderVersionsWorker, MigrationPlanWorker, MigrationWorker
 from .dialogs import StyledDialog
 from .widgets import Card, SegmentedControl
 
@@ -70,6 +68,16 @@ class MigrationDialog(StyledDialog):
         self._summaries = {
             v.id: v for v in main.versions
         }
+        # 迁移预览要遍历整个版本目录，放在 UI 线程会卡住窗口。这里用
+        # 120ms 防抖 + 后台线程扫描，连续切换目标或勾选分类时只算最后一次。
+        self._plan_token = 0
+        self._plan_pending = False
+        self._plan_worker: MigrationPlanWorker | None = None
+        self._plan_context: dict[str, str] = {}
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(120)
+        self._preview_timer.timeout.connect(self._request_plan)
 
         intro = QLabel(
             "把源版本的存档、配置、资源包和 Mod 迁移到目标版本。"
@@ -101,6 +109,11 @@ class MigrationDialog(StyledDialog):
         self.preview = QLabel("选择源版本后显示迁移内容。")
         self.preview.setObjectName("Tiny")
         self.preview.setWordWrap(True)
+        # 预览要等后台扫描完才有内容，先按三行预留高度。否则弹窗先按一行
+        # 文字撑开，结果回来后又长高，看起来像界面自己变了。
+        self.preview.setMinimumHeight(
+            self.preview.fontMetrics().lineSpacing() * 3
+        )
         preview_layout.addWidget(self.preview)
         self.body.addWidget(self.preview_box)
 
@@ -394,6 +407,7 @@ class MigrationDialog(StyledDialog):
         self._populate_targets()
         self._reset_change_defaults()
         self._refresh_preview()
+        self._apply_layout_change()
 
     def _mode_changed(self, mode: str) -> None:
         loader_mode = mode == "loader"
@@ -406,7 +420,19 @@ class MigrationDialog(StyledDialog):
         self._refresh_preview()
         self._update_info()
         self._update_action()
-        self.refresh_layout()
+        self._apply_layout_change()
+
+    def _apply_layout_change(self) -> None:
+        """整页切换后统一重排一次，并把滚动位置拉回顶部。
+
+        切换模式时控件会成批显示/隐藏，逐个刷新会让窗口连续跳好几次；
+        这里只在最后统一量一次高度。回到顶部是因为上一页可能把滚动条
+        拉到了中间，切过去看到的就是半截内容。
+        """
+        self.refresh_layout(force=True)
+        self.refresh_layout_later()
+        if self._body_scroll is not None:
+            self._body_scroll.verticalScrollBar().setValue(0)
 
     # ------------------------------------------------------------------
     def _source_mc(self) -> str:
@@ -477,6 +503,7 @@ class MigrationDialog(StyledDialog):
         self._sync_loader_kind()
         if reload:
             self._reload_loader_versions()
+        self.refresh_layout()
 
     def _target_mc_changed(self) -> None:
         self._update_compare()
@@ -484,24 +511,27 @@ class MigrationDialog(StyledDialog):
         self._update_info()
         self._update_action()
         self._refresh_preview()
+        self.refresh_layout()
 
     def _loader_kind_changed(self) -> None:
         self._sync_loader_kind()
         self._reload_loader_versions()
         self._refresh_preview()
+        self.refresh_layout()
 
     def _loader_version_changed(self) -> None:
         self._update_compare()
         self._update_info()
         self._refresh_preview()
+        self.refresh_layout()
 
     def _sync_loader_kind(self) -> None:
+        # 这里只改可见性，重排留给调用方统一做一次，避免连续跳高度。
         vanilla = not self.loader_tabs.current()
         self.loader_version_box.setVisible(not vanilla)
         self._update_compare()
         self._update_info()
         self._update_action()
-        self.refresh_layout()
 
     def _update_compare(self) -> None:
         source_mc = self._source_mc()
@@ -693,16 +723,24 @@ class MigrationDialog(StyledDialog):
             if key in self.category_boxes and self.category_boxes[key].isChecked()
         ]
 
+    def _cancel_preview_request(self) -> None:
+        """取消还没开始的防抖任务，并让在途结果作废。"""
+        self._preview_timer.stop()
+        self._plan_token += 1
+        self._plan_pending = False
+
     def _refresh_preview(self) -> None:
         if self._busy:
             return
         source_id = str(self.source_combo.currentData() or "")
         if not source_id:
+            self._cancel_preview_request()
             self.preview.setText("没有可迁移的源版本。")
             self._update_action()
             return
         categories = self._selected_categories()
         if not categories:
+            self._cancel_preview_request()
             self.preview.setText("还没有勾选任何内容。")
             self._plan = None
             self._update_action()
@@ -710,32 +748,91 @@ class MigrationDialog(StyledDialog):
         loader_mode = self.mode_tabs.current() == "loader"
         target_mc = self._target_mc() if loader_mode else ""
         if loader_mode and not target_mc:
+            self._cancel_preview_request()
             self.preview.setText("请先选择目标 Minecraft 版本。")
             self._plan = None
             self._update_action()
             return
-        target_id = "" if loader_mode else str(self.target_combo.currentData() or "")
-        try:
-            plan = collect_migration_plan(
-                self.main.config.game_path,
-                source_id,
-                target_id,
-                categories,
-                isolated=bool(self.main.config.version_isolation),
-                content_id=target_mc,
-                config=self.main.config,
-            )
-        except MigrationError as exc:
-            self.preview.setText(str(exc))
-            self._plan = None
-            self._update_action()
+        # 其它情况统一交给防抖计时器：连续切目标/勾分类时只扫描最后一次，
+        # 扫描本身在后台线程里做，UI 线程不会被目录遍历卡住。
+        self._preview_timer.start()
+
+    def _request_plan(self) -> None:
+        if self._busy:
             return
-        except Exception as exc:
-            self.preview.setText(f"无法读取迁移内容：{exc}")
+        source_id = str(self.source_combo.currentData() or "")
+        categories = self._selected_categories()
+        if not source_id or not categories:
+            return
+        loader_mode = self.mode_tabs.current() == "loader"
+        target_id = "" if loader_mode else str(self.target_combo.currentData() or "")
+        target_mc = self._target_mc() if loader_mode else ""
+        if loader_mode and not target_mc:
+            return
+        self._plan_token += 1
+        token = self._plan_token
+        self._plan_pending = True
+        self._plan_context = {
+            "loader_mode": "1" if loader_mode else "",
+            "target_id": target_id,
+            "target_mc": target_mc,
+            "loader_kind": self.loader_tabs.current() if loader_mode else "",
+            "loader_version": str(self.loader_version_combo.currentData() or "")
+            if loader_mode
+            else "",
+        }
+        worker = MigrationPlanWorker(
+            token,
+            self.main.config.game_path,
+            source_id,
+            target_id,
+            categories,
+            isolated=bool(self.main.config.version_isolation),
+            content_id=target_mc,
+            config=self.main.config,
+            parent=self,
+        )
+        worker.ready.connect(self._on_plan_ready)
+        self._plan_worker = worker
+        worker.start()
+        # 扫描很快时结果会在下一轮事件循环前返回，延迟一点再显示
+        # “正在统计”，避免预览文字闪一下又变回去。
+        QTimer.singleShot(220, lambda: self._show_plan_pending(token))
+
+    def _show_plan_pending(self, token: int) -> None:
+        if token != self._plan_token or not self._plan_pending:
+            return
+        self.preview.setText("正在统计迁移内容…")
+
+    def _on_plan_ready(self, token: int, plan, error: str) -> None:
+        if int(token) != self._plan_token:
+            # 参数已经变了，这份结果作废。
+            return
+        self._plan_pending = False
+        if self._plan_worker is not None:
+            worker = self._plan_worker
+            if worker.token == int(token):
+                self._plan_worker = None
+                worker.deleteLater()
+        if self._busy:
+            # 已经点下迁移，预览不再跟着变。
+            return
+        if error:
+            self.preview.setText(error)
             self._plan = None
             self._update_action()
+            self.refresh_layout()
+            return
+        if plan is None:
             return
         self._plan = plan
+        self.preview.setText(self._plan_text(plan, self._plan_context))
+        self._update_action()
+        self.refresh_layout_later()
+
+    def _plan_text(self, plan, context: dict[str, str]) -> str:
+        loader_mode = bool(context.get("loader_mode"))
+        target_id = context.get("target_id", "")
         counts = "、".join(
             f"{CATEGORY_NAMES.get(key, key)} {count}"
             for key, count in plan.file_counts.items()
@@ -753,9 +850,9 @@ class MigrationDialog(StyledDialog):
                 + "）"
             )
         elif loader_mode:
-            kind = self.loader_tabs.current()
+            kind = context.get("loader_kind", "")
             if kind:
-                version = str(self.loader_version_combo.currentData() or "")
+                version = context.get("loader_version", "")
                 name = LOADER_NAMES.get(kind, kind)
                 action = f"安装 {name}" + (f" {version}" if version else "")
                 action += "，并把该版本的加载器切换过去"
@@ -780,8 +877,7 @@ class MigrationDialog(StyledDialog):
                 f"目标已有 {plan.conflicts} 个同名文件，默认跳过；"
                 "需要替换时勾选“覆盖同名文件”。"
             )
-        self.preview.setText("\n".join(lines))
-        self._update_action()
+        return "\n".join(lines)
 
     def _update_option_state(self) -> None:
         self.copy_unmatched_box.setEnabled(
@@ -858,6 +954,8 @@ class MigrationDialog(StyledDialog):
 
         self._busy = True
         self._finished_ok = False
+        # 迁移开始后预览不再需要，先把排队中的扫描取消掉。
+        self._cancel_preview_request()
         self._set_busy(True)
         self.progress.setValue(0)
         self.progress_text.setText("准备迁移…")

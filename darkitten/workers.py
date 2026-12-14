@@ -1526,6 +1526,69 @@ class LoaderVersionsWorker(QObject):
             self.ready.emit(data, "")
 
 
+class MigrationPlanWorker(QObject):
+    """在后台线程统计迁移内容，供预览面板显示。
+
+    迁移预览要遍历源版本的存档、配置和 Mod 目录，版本越大耗时越长。
+    放在 UI 线程上会让切换模式、勾选分类时卡住，这里改成后台扫描，
+    结果带着 token 回传，过期的结果直接丢弃。
+    """
+
+    ready = Signal(int, object, str)
+
+    def __init__(
+        self,
+        token: int,
+        game_dir: Path,
+        source_id: str,
+        target_id: str,
+        categories,
+        *,
+        isolated: bool = True,
+        content_id: str = "",
+        config=None,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.token = int(token)
+        self.game_dir = Path(game_dir)
+        self.source_id = str(source_id)
+        self.target_id = str(target_id)
+        self.categories = list(categories or [])
+        self.isolated = bool(isolated)
+        self.content_id = str(content_id or "")
+        self.config = config
+
+    def start(self) -> None:
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self) -> None:
+        try:
+            plan = collect_migration_plan(
+                self.game_dir,
+                self.source_id,
+                self.target_id,
+                self.categories,
+                isolated=self.isolated,
+                content_id=self.content_id,
+                config=self.config,
+            )
+        except MigrationError as exc:
+            # 迁移相关的错误文案本身就是给用户看的，原样带回。
+            self._emit(None, str(exc))
+        except Exception as exc:
+            self._emit(None, f"无法读取迁移内容：{exc}")
+        else:
+            self._emit(plan, "")
+
+    def _emit(self, plan, error: str) -> None:
+        try:
+            self.ready.emit(self.token, plan, error)
+        except RuntimeError:
+            # 对话框已经关掉，信号宿主没了，直接丢弃结果。
+            return
+
+
 class LoaderInstallWorker(QObject):
     progress = Signal(int, str)
     log_line = Signal(str)

@@ -3,7 +3,7 @@ from __future__ import annotations
 import threading
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEventLoop, QTimer, Qt
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -374,28 +374,67 @@ class ModHealthDialog(StyledDialog):
         progress.setWindowTitle("补装前置")
         progress.setWindowModality(Qt.WindowModal)
         progress.setAutoClose(False)
+        progress.setAutoReset(False)
         progress.setMinimumDuration(0)
         cancel_event = threading.Event()
         progress.canceled.connect(cancel_event.set)
         progress.setValue(0)
+        # 补装前置要从 Modrinth 下载文件，放在 UI 线程会让整个启动器
+        # 冻住十几秒（之前的卡顿看门狗里就是这段调用栈）。这里改成后台
+        # 线程执行，用本地事件循环驱动进度条，界面仍然能重绘和取消。
+        state: dict[str, object] = {
+            "percent": 0,
+            "message": "",
+            "done": False,
+        }
+        fixes_holder: list = []
+        errors_holder: list = []
+
+        def on_progress(percent: int, message: str) -> None:
+            state["percent"] = int(percent)
+            state["message"] = str(message or "")
+
+        def work() -> None:
+            try:
+                fixes, errors = resolve_dependencies(
+                    self.mods_dir,
+                    self.plan,
+                    self.game_version,
+                    self.loader,
+                    progress_cb=on_progress,
+                    cancel_event=cancel_event,
+                )
+                fixes_holder.extend(fixes)
+                errors_holder.extend(errors)
+            except Exception as exc:
+                errors_holder.append(f"补装前置失败：{exc}")
+            finally:
+                state["done"] = True
+
+        worker = threading.Thread(target=work, daemon=True)
+        worker.start()
+        loop = QEventLoop()
+        timer = QTimer()
+        timer.setInterval(80)
+
+        def poll() -> None:
+            progress.setValue(max(0, min(100, int(state["percent"]))))
+            message = str(state["message"] or "")
+            if message:
+                progress.setLabelText(message)
+            if state["done"]:
+                loop.quit()
+
+        timer.timeout.connect(poll)
+        timer.start()
+        progress.show()
         try:
-            fixes, errors = resolve_dependencies(
-                self.mods_dir,
-                self.plan,
-                self.game_version,
-                self.loader,
-                progress_cb=lambda percent, message: (
-                    progress.setValue(max(0, min(100, percent))),
-                    progress.setLabelText(message),
-                ),
-                cancel_event=cancel_event,
-            )
-        except Exception as exc:
-            fixes, errors = [], [f"补装前置失败：{exc}"]
+            loop.exec()
         finally:
+            timer.stop()
             progress.close()
-        self.dependency_fixes = list(fixes)
-        self.remaining_errors = list(errors)
+        self.dependency_fixes = list(fixes_holder)
+        self.remaining_errors = list(errors_holder)
 
     def _open_ai_diagnosis(self) -> None:
         from ..ai_diagnosis import collect_game_context

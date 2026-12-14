@@ -122,6 +122,10 @@ class DownloadCenter(QObject):
         self._order: list[int] = []
         self._relays: dict[int, _TaskRelay] = {}
         self._next_id = 1
+        # 进度信号每 0.12 秒一次。如果每次都通知全局，顶栏 chip、下载窗口
+        # 和底栏导入状态会一直重排重绘，启动器明显发卡。行内进度仍走
+        # task_progress 实时更新，这里只节流全局刷新。
+        self._last_notified = 0.0
 
     # ------------------------------------------------------------------
     # 任务生命周期
@@ -285,6 +289,10 @@ class DownloadCenter(QObject):
         task.progress = max(0, min(100, int(percent)))
         task.message = str(message or "")
         self.task_progress.emit(task.id, task.progress, task.message)
+        now = time.monotonic()
+        if now - self._last_notified < 0.4:
+            return
+        self._last_notified = now
         self.tasks_changed.emit()
 
     def _on_finished(
@@ -423,6 +431,7 @@ class DownloadTaskRow(QFrame):
         self.cancel_btn.setAttribute(Qt.WA_TransparentForMouseEvents, False)
         self.folder_btn.setAttribute(Qt.WA_TransparentForMouseEvents, False)
         self.import_btn.setAttribute(Qt.WA_TransparentForMouseEvents, False)
+        self._status_drawn = ""
         self.update_task(task)
 
     def update_task(self, task: DownloadTask) -> None:
@@ -432,6 +441,12 @@ class DownloadTaskRow(QFrame):
         self.message_label.setText(task.message or task.display_name)
         self.progress.setValue(task.progress)
         self.percent_label.setText(f"{task.progress}%")
+        # 进度每 0.1 秒就来一次，状态徽章、图标和按钮显隐只跟任务状态
+        # 有关。状态没变就跳过 setStyleSheet 和图标重建，否则整个下载
+        # 列表会一直重绘，启动器明显发卡。
+        if task.status == self._status_drawn:
+            return
+        self._status_drawn = task.status
         color = {
             TASK_RUNNING: "blue",
             TASK_SUCCESS: "green",
@@ -593,6 +608,11 @@ class TopDownloadChip(QFrame):
         self._final_task_id = 0
         self._compact = False
         self._icon_only: bool | None = None
+        # 下面三个缓存记录已经画上去的状态，避免每次进度刷新都重设
+        # 样式、重建图标和改宽度（都会触发重绘或重排）。
+        self._drawn_state = ""
+        self._drawn_icon = ""
+        self._drawn_limits = (-1, -1)
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
         self._hide_timer.setInterval(8000)
@@ -658,6 +678,34 @@ class TopDownloadChip(QFrame):
             self._outer.setContentsMargins(7, 4, 9, 4)
             self._outer.setSpacing(7)
 
+    def _set_limits(self, minimum: int, maximum: int) -> None:
+        """宽度没变化就不重设，setMinimum/MaximumWidth 会触发几何刷新。"""
+        if (minimum, maximum) == self._drawn_limits:
+            return
+        self._drawn_limits = (minimum, maximum)
+        self.setMinimumWidth(minimum)
+        self.setMaximumWidth(maximum)
+        self.updateGeometry()
+
+    def _set_state(self, state: str) -> None:
+        if state == self._drawn_state:
+            return
+        self._drawn_state = state
+        self.setProperty("state", state)
+        repolish(self)
+
+    def _set_icon(self, name: str, tint: str, soft: str) -> None:
+        tint_color = colors()[tint]
+        soft_color = colors()[soft]
+        key = f"{name}|{tint_color}|{soft_color}"
+        if key == self._drawn_icon:
+            return
+        self._drawn_icon = key
+        self.icon_box.setPixmap(icons.pixmap(name, tint_color, 14))
+        self.icon_box.setStyleSheet(
+            f"background: {soft_color}; border-radius: 7px;"
+        )
+
     def set_compact(self, compact: bool) -> None:
         """窄窗口固定为图标大小，任务运行时也不再横向撑开顶栏。"""
         compact = bool(compact)
@@ -665,13 +713,10 @@ class TopDownloadChip(QFrame):
             return
         self._compact = compact
         if compact:
-            self.setMinimumWidth(48)
-            self.setMaximumWidth(48)
+            self._set_limits(48, 48)
         else:
-            self.setMaximumWidth(196)
             active = self._task is not None and self._task.running
-            self.setMinimumWidth(120 if active else 48)
-        self.updateGeometry()
+            self._set_limits(120 if active else 48, 196)
 
     def sync(self, center: DownloadCenter) -> None:
         active = center.active_tasks()
@@ -693,37 +738,27 @@ class TopDownloadChip(QFrame):
     def _apply_idle(self) -> None:
         self._task = None
         self._hide_timer.stop()
-        self.setProperty("state", "idle")
-        repolish(self)
-        self.setMinimumWidth(48)
-        self.setMaximumWidth(48)
+        self._set_state("idle")
+        self._set_limits(48, 48)
         self.status_label.setText("下载中心")
         self.percent_label.setText("")
         self.message_label.setText("没有进行中的任务")
         self.progress.setValue(0)
-        self.icon_box.setPixmap(icons.pixmap("download", colors()["accent"], 14))
-        self.icon_box.setStyleSheet(
-            f"background: {colors()['accent_soft']}; border-radius: 7px;"
-        )
+        self._set_icon("download", "accent", "accent_soft")
         self.setToolTip("下载中心\n没有进行中的任务\n点击查看下载与导入记录")
         self.show()
-        self.updateGeometry()
 
     def _apply(
         self, task: DownloadTask, running_count: int, final: bool = False
     ) -> None:
         self._task = task
         if self._compact:
-            self.setMinimumWidth(48)
-            self.setMaximumWidth(48)
+            self._set_limits(48, 48)
         elif final:
-            self.setMinimumWidth(48)
-            self.setMaximumWidth(196)
+            self._set_limits(48, 196)
         else:
-            self.setMinimumWidth(120)
-            self.setMaximumWidth(196)
-        self.setProperty("state", task.status)
-        repolish(self)
+            self._set_limits(120, 196)
+        self._set_state(task.status)
         self.status_label.setText(
             f"{task.action_text} · {running_count} 项"
             if running_count > 1
@@ -736,20 +771,11 @@ class TopDownloadChip(QFrame):
             f"{task.title}\n{task.message}\n目标：{task.target}\n点击查看下载任务"
         )
         if task.status == TASK_SUCCESS:
-            self.icon_box.setPixmap(icons.pixmap("check", colors()["green"], 14))
-            self.icon_box.setStyleSheet(
-                f"background: {colors()['green_soft']}; border-radius: 7px;"
-            )
+            self._set_icon("check", "green", "green_soft")
         elif task.status in (TASK_ERROR, TASK_CANCELLED):
-            self.icon_box.setPixmap(icons.pixmap("warning", colors()["orange"], 14))
-            self.icon_box.setStyleSheet(
-                f"background: {colors()['orange_soft']}; border-radius: 7px;"
-            )
+            self._set_icon("warning", "orange", "orange_soft")
         else:
-            self.icon_box.setPixmap(icons.pixmap("download", colors()["accent"], 14))
-            self.icon_box.setStyleSheet(
-                f"background: {colors()['accent_soft']}; border-radius: 7px;"
-            )
+            self._set_icon("download", "accent", "accent_soft")
         self.show()
         self.updateGeometry()
 
