@@ -100,6 +100,20 @@ class DialogTests(unittest.TestCase):
                 max(360, screen.availableGeometry().height() - 96),
             )
             self.assertGreater(dialog._body_scroll.height(), 200)
+            # 标题栏只占内容高度，窗口有富余空间时不能被拉伸，
+            # 否则标题下方会出现一大块空白。
+            self.assertEqual(
+                dialog._title_bar.height(),
+                dialog._title_bar.sizeHint().height(),
+            )
+            # 窗口高度应当正好等于固定区域加滚动区，没有多余空间。
+            self.assertLessEqual(
+                abs(
+                    dialog.height()
+                    - (dialog._chrome_height() + dialog._body_scroll.height())
+                ),
+                2,
+            )
             hint = dialog.body_host.sizeHint().height()
             limit = dialog.maximumHeight() - (
                 dialog.height() - dialog._body_scroll.height()

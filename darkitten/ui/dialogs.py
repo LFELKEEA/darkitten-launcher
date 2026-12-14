@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QPoint, Qt
+from PySide6.QtCore import QEvent, QPoint, QTimer, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractScrollArea,
@@ -11,8 +11,10 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QLayout,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -42,6 +44,8 @@ class StyledDialog(QDialog):
         )
         self._width = width
         self._drag_offset: QPoint | None = None
+        self._scroll_height = -1
+        self._refreshing = False
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(24, 24, 24, 24)
@@ -65,6 +69,9 @@ class StyledDialog(QDialog):
         # 不参与拖动，避免操作表单时把窗口带跑。
         self._title_bar = QWidget()
         self._title_bar.setStyleSheet("background: transparent;")
+        # 标题栏只占自身内容的高度。窗口若有富余空间，默认策略会把它
+        # 垂直拉伸，标题下方就会出现一大块空白。
+        self._title_bar.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         header = QHBoxLayout(self._title_bar)
         header.setContentsMargins(0, 0, 0, 0)
         header.setSpacing(10)
@@ -92,6 +99,10 @@ class StyledDialog(QDialog):
         self._body_scroll: QScrollArea | None = None
         self.body_host: QWidget | None = None
         if scrollable:
+            # 窗口尺寸由 refresh_layout 显式控制。布局默认会把窗口
+            # minimumSize 抬到内容的完整高度，内容一变 resize 就被旧
+            # 值抬回去，窗口表现为卡在屏幕上限或突然跳动。
+            outer.setSizeConstraint(QLayout.SetNoConstraint)
             scroll = QScrollArea()
             scroll.setSizeAdjustPolicy(QAbstractScrollArea.AdjustToContents)
             scroll.setWidgetResizable(True)
@@ -132,54 +143,127 @@ class StyledDialog(QDialog):
         available = screen.availableGeometry()
         self.setMaximumHeight(max(360, available.height() - 96))
 
-    def refresh_layout(self) -> None:
+    def refresh_layout(self, force: bool = False) -> None:
         """内容显示或隐藏后，重新按实际内容高度撑开窗口。
 
         滚动区默认的 sizeHint 很小，直接放进布局会把窗口压成一条；这里先
-        让 Qt 算一遍标题栏和底栏占用的高度，再把剩余空间按内容高度分配，
-        只有内容真的超过屏幕时才压缩滚动区出现滚动条。
+        量出标题栏、底栏、内外边距和间距占用的高度，剩余空间全部按内容
+        高度分配，只有内容真的超过屏幕时才压缩滚动区出现滚动条。
+
+        尺寸没有变化时直接跳过重排：窗口带模糊阴影，显示过程中反复
+        重排会让整块卡片重绘，表现出来就是卡顿。
         """
         if self._body_scroll is None or self.body_host is None:
             self.adjustSize()
             return
-        self._fit_to_screen()
-        card_layout = self.card.layout()
-        if card_layout is not None:
-            card_layout.activate()
-        self.adjustSize()
-        if card_layout is not None:
-            card_layout.activate()
-        chrome = max(0, self.height() - self._body_scroll.height())
-        host = self.body_host
-        host_layout = host.layout()
-        if host_layout is not None:
-            host_layout.activate()
-        hint = host.sizeHint().height()
-        if (
-            host_layout is not None
-            and host.width() > 1
-            and host_layout.hasHeightForWidth()
-        ):
-            hint = max(hint, host_layout.heightForWidth(host.width()))
-        limit = max(120, self.maximumHeight() - chrome)
-        self._body_scroll.setFixedHeight(max(80, min(hint, limit)))
-        self.adjustSize()
+        if self._refreshing:
+            return
+        self._refreshing = True
+        try:
+            self._fit_to_screen()
+            host = self.body_host
+            host_layout = host.layout()
+            if host_layout is not None:
+                host_layout.activate()
+            # 窗口还没显示时 viewport 宽度不可靠，按最终宽度估算，避免用很窄
+            # 的宽度算出一大截换行高度，把窗口顶到屏幕上限。
+            width = self._body_scroll.viewport().width()
+            if width <= 1:
+                width = max(200, self._width - 96)
+            hint = -1
+            if host_layout is not None and host_layout.hasHeightForWidth():
+                wrapped = host_layout.heightForWidth(width)
+                if wrapped > 0:
+                    hint = wrapped
+            # sizeHint 只在内容小于换行高度时作为上限参考：构造阶段
+            # heightForWidth 还没应用最终字体，可能虚高，取两者较小值
+            # 能让初次显示和首帧校正之间的尺寸差最小。
+            plain = host.sizeHint().height()
+            if hint <= 0:
+                hint = plain
+            elif plain > 0:
+                hint = min(hint, plain)
+            chrome = self._chrome_height()
+            limit = max(80, self.maximumHeight() - chrome)
+            target = max(80, min(hint, limit))
+            if target != self._scroll_height or force:
+                self._scroll_height = target
+                self._body_scroll.setFixedHeight(target)
+                # 构造阶段还没显示，字体度量不稳定，算出来的高度可能偏大。
+                # 这时只记下目标值，等 showEvent 里布局稳定后再统一设置
+                # 窗口尺寸，避免隐藏时先撑大、显示时再缩回。
+                if self.isVisible():
+                    # 直接按 chrome + 内容高度设置窗口尺寸。adjustSize()
+                    # 依赖布局的 sizeHint 缓存，内容变化后经常拿到旧值：
+                    # 窗口会先显示成一条，再被撑到屏幕上限。
+                    self.resize(
+                        self.width(),
+                        min(chrome + target, self.maximumHeight()),
+                    )
+        finally:
+            self._refreshing = False
         self._clamp_to_screen()
 
+    def _chrome_height(self) -> int:
+        """标题栏、底栏、内外边距和布局间距的总高度（不含滚动区）。"""
+        total = 0
+        outer = self.layout()
+        if outer is not None:
+            margins = outer.contentsMargins()
+            total += margins.top() + margins.bottom()
+        card_layout = self.card.layout()
+        if card_layout is not None:
+            margins = card_layout.contentsMargins()
+            total += margins.top() + margins.bottom()
+            for index in range(card_layout.count()):
+                item = card_layout.itemAt(index)
+                if item is None or item.widget() is self._body_scroll:
+                    continue
+                total += item.sizeHint().height()
+            total += card_layout.spacing() * max(0, card_layout.count() - 1)
+        return total
+
+    def _refresh_after_show(self) -> None:
+        """首帧显示后再兜底校正一次高度。
+
+        showEvent 里已经同步算过一次，这里主要处理显示后才生效的字体
+        度量；尺寸没有变化时不会触发重排。
+        """
+        if self._body_scroll is None or not self.isVisible():
+            return
+        self.refresh_layout(force=True)
+        self._center_window()
+
+    def _center_window(self) -> None:
+        parent = self.parentWidget()
+        screen = self.screen() or QApplication.primaryScreen()
+        available = screen.availableGeometry() if screen else None
+        if parent:
+            geo = parent.window().frameGeometry()
+            x = geo.x() + (geo.width() - self.width()) // 2
+            y = geo.y() + (geo.height() - self.height()) // 2
+        elif available is not None:
+            x = available.x() + (available.width() - self.width()) // 2
+            y = available.y() + (available.height() - self.height()) // 2
+        else:
+            return
+        self._place_in_screen(x, y)
+
     def _clamp_to_screen(self) -> None:
+        self._place_in_screen(self.x(), self.y())
+
+    def _place_in_screen(self, x: int, y: int) -> None:
         screen = self.screen() or QApplication.primaryScreen()
         if screen is None:
             return
         available = screen.availableGeometry()
-        x = min(
-            max(available.left() + 8, self.x()),
-            available.right() - self.width() - 8,
-        )
+        x = min(max(available.left() + 8, x), available.right() - self.width() - 8)
         y = min(
-            max(available.top() + 8, self.y()),
+            max(available.top() + 8, y),
             available.bottom() - self.height() - 8,
         )
-        self.move(x, y)
+        if (x, y) != (self.x(), self.y()):
+            self.move(x, y)
 
     def add_button(
         self, text: str, style: str = "Secondary", callback=None
@@ -197,26 +281,15 @@ class StyledDialog(QDialog):
         super().showEvent(event)
         parent = self.parentWidget()
         if self._body_scroll is not None:
-            self.refresh_layout()
+            # 显示时布局已经拿到最终宽度，先同步算一次，让窗口直接以
+            # 正确高度出现；首帧后再兜底校正一次，防止个别主题下字体
+            # 度量在显示后才生效。
+            self.refresh_layout(force=True)
+            QTimer.singleShot(0, self._refresh_after_show)
         elif parent is not None:
             # 普通弹窗和以前一样，显示前按内容重新算一次高度。
             self.adjustSize()
-        screen = self.screen() or QApplication.primaryScreen()
-        available = screen.availableGeometry() if screen else None
-        if parent:
-            geo = parent.window().frameGeometry()
-            x = geo.x() + (geo.width() - self.width()) // 2
-            y = geo.y() + (geo.height() - self.height()) // 2
-        elif available is not None:
-            x = available.x() + (available.width() - self.width()) // 2
-            y = available.y() + (available.height() - self.height()) // 2
-        else:
-            return
-        if available is not None:
-            # 高 DPI 或小屏时居中可能算出负坐标，这里把标题栏和底栏都拉回屏幕。
-            x = min(max(available.left() + 8, x), available.right() - self.width() - 8)
-            y = min(max(available.top() + 8, y), available.bottom() - self.height() - 8)
-        self.move(x, y)
+        self._center_window()
 
     # 无边框窗口没有系统标题栏，拖动只能自己实现；只响应标题栏上的拖拽，
     # 正文、输入框和按钮区域不移动窗口。
