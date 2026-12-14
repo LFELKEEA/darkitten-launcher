@@ -78,9 +78,13 @@ class TuningTests(unittest.TestCase):
 
     def test_limits_by_level(self) -> None:
         _reset("fast")
-        self.assertEqual(net_tune.connections(8), 6)
-        self.assertEqual(net_tune.workers(8), 6)
+        self.assertEqual(net_tune.connections(8), 8)
+        self.assertEqual(net_tune.workers(8), 8)
         self.assertEqual(net_tune.attempts(), 3)
+
+        _reset("normal")
+        self.assertEqual(net_tune.connections(8), 6)
+        self.assertEqual(net_tune.workers(8), 8)
 
         _reset("weak")
         self.assertEqual(net_tune.connections(8), 2)
@@ -95,6 +99,10 @@ class TuningTests(unittest.TestCase):
     def test_small_default_is_not_raised(self) -> None:
         _reset("fast")
         self.assertEqual(net_tune.connections(1), 1)
+        # 用户设置里给了 16 线程时，良好网络下不应再被砍到 8 以下。
+        self.assertEqual(net_tune.workers(16), 16)
+        _reset("normal")
+        self.assertEqual(net_tune.workers(16), 12)
 
 
 class AdaptTests(unittest.TestCase):
@@ -132,6 +140,11 @@ class AdaptTests(unittest.TestCase):
         for _ in range(5):
             net_tune.note_success()
         self.assertEqual(net_tune.current().level, "weak")
+
+    def test_success_after_offline_jumps_to_normal(self) -> None:
+        _reset("offline")
+        net_tune.note_success()
+        self.assertEqual(net_tune.current().level, "normal")
 
 
 if __name__ == "__main__":

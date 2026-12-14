@@ -143,19 +143,52 @@ def account_skin_file(account) -> Path | None:
     return None
 
 
+_SKIN_IMAGE_CACHE: dict[tuple[str, int, int], QImage] = {}
+_FACE_CACHE: dict[tuple, QImage] = {}
+_FACE_CACHE_MAX = 32
+
+
+def _cached_skin_image(path: Path) -> QImage:
+    try:
+        stat = path.stat()
+    except OSError:
+        return QImage()
+    key = (str(path), stat.st_mtime_ns, stat.st_size)
+    cached = _SKIN_IMAGE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        image = QImage(str(path))
+    except Exception:
+        image = QImage()
+    if image.isNull():
+        return image
+    if len(_SKIN_IMAGE_CACHE) >= _FACE_CACHE_MAX:
+        _SKIN_IMAGE_CACHE.clear()
+    _SKIN_IMAGE_CACHE[key] = image
+    return image
+
+
 def account_face_pixmap(account, size: int = 48) -> QPixmap:
     """按账户绑定的皮肤渲染圆角头像；账户没有皮肤时回退到默认皮肤。"""
     image = QImage()
+    source_key: tuple = ("", 0, 0)
     for path in account_skin_candidates(account):
-        try:
-            candidate = QImage(str(path))
-        except Exception:
-            candidate = QImage()
+        candidate = _cached_skin_image(path)
         if not candidate.isNull():
             image = candidate
+            try:
+                stat = path.stat()
+                source_key = (str(path), stat.st_mtime_ns, stat.st_size)
+            except OSError:
+                source_key = (str(path), 0, 0)
             break
     if image.isNull():
         image = default_skin()
+    key = (source_key, int(size))
+    cached = _FACE_CACHE.get(key)
+    if cached is not None:
+        return QPixmap.fromImage(cached)
     face = image.copy(8, 8, 8, 8)
     scaled = face.scaled(
         size, size, Qt.IgnoreAspectRatio, Qt.FastTransformation
@@ -170,6 +203,9 @@ def account_face_pixmap(account, size: int = 48) -> QPixmap:
     painter.setClipPath(clip)
     painter.drawImage(0, 0, scaled)
     painter.end()
+    if len(_FACE_CACHE) >= _FACE_CACHE_MAX:
+        _FACE_CACHE.clear()
+    _FACE_CACHE[key] = canvas
     return QPixmap.fromImage(canvas)
 
 
@@ -443,13 +479,25 @@ def bundled_skin_path() -> Path:
     return APP_DIR / "assets" / "dkl_skin.png"
 
 
+_DEFAULT_SKIN: QImage | None = None
+
+
 def default_skin() -> QImage:
-    """优先使用内置的官方 Steve 皮肤，缺失时回退到程序绘制的 Steve 占位皮肤。"""
+    """优先使用内置的官方 Steve 皮肤，缺失时回退到程序绘制的 Steve 占位皮肤。
+
+    绘制一次后缓存起来：调用方都是绘制/拷贝使用，QImage 隐式共享，
+    返回同一份不会互相污染。
+    """
+    global _DEFAULT_SKIN
+    if _DEFAULT_SKIN is not None:
+        return _DEFAULT_SKIN
+
     bundled = bundled_skin_path()
     if bundled.is_file():
         image = QImage(str(bundled), "PNG")
         if not image.isNull() and (image.width(), image.height()) in ((64, 64), (64, 32)):
-            return image.convertToFormat(QImage.Format_ARGB32)
+            _DEFAULT_SKIN = image.convertToFormat(QImage.Format_ARGB32)
+            return _DEFAULT_SKIN
 
     image = QImage(64, 64, QImage.Format_ARGB32)
     image.fill(Qt.transparent)
@@ -509,4 +557,5 @@ def default_skin() -> QImage:
         _fill(painter, ox + 12, oy + 4, 4, 12, pants_dark)
 
     painter.end()
+    _DEFAULT_SKIN = image
     return image

@@ -28,6 +28,8 @@ from .config import APP_DIR, APP_VERSION
 
 CACHE_PATH = APP_DIR / "cache" / "net_profile.json"
 PROFILE_TTL = 600.0
+# 探测失败时网络可能只是短暂抖动，缓存短一点，恢复后尽快回到正常并发。
+OFFLINE_TTL = 120.0
 PROBE_TIMEOUT = 2.5
 
 PROBE_URLS = (
@@ -43,16 +45,16 @@ _TUNING = {
     "fast": {
         "timeout": 14.0,
         "attempts": 3,
-        "connections": 6,
+        "connections": 8,
         "stall": 12.0,
-        "workers": 6,
+        "workers": 16,
     },
     "normal": {
         "timeout": 12.0,
         "attempts": 3,
-        "connections": 4,
+        "connections": 6,
         "stall": 20.0,
-        "workers": 4,
+        "workers": 12,
     },
     "weak": {
         "timeout": 20.0,
@@ -129,7 +131,8 @@ def _read_disk() -> "NetProfile | None":
         )
     except Exception:
         return None
-    if profile.updated and time.time() - profile.updated < PROFILE_TTL:
+    ttl = OFFLINE_TTL if profile.level == "offline" else PROFILE_TTL
+    if profile.updated and time.time() - profile.updated < ttl:
         return profile
     return None
 
@@ -188,19 +191,26 @@ def _probe(url: str) -> tuple[bool, int]:
         return False, 0
 
 
+def _fresh_enough(profile: "NetProfile | None", now: float) -> bool:
+    if profile is None:
+        return False
+    ttl = OFFLINE_TTL if profile.level == "offline" else PROFILE_TTL
+    return now - _profiled_at < ttl
+
+
 def ensure_profile(force: bool = False) -> NetProfile:
     """确保有一个不太旧的探测结果；必要时现场测速（最多约 2.5 秒）。"""
     now = time.time()
     with _memo_lock:
         cached = _profile
-        if cached is not None and not force and now - _profiled_at < PROFILE_TTL:
+        if not force and _fresh_enough(cached, now):
             return cached
 
     with _probe_lock:
         now = time.time()
         with _memo_lock:
             cached = _profile
-            if cached is not None and not force and now - _profiled_at < PROFILE_TTL:
+            if not force and _fresh_enough(cached, now):
                 return cached
         with ThreadPoolExecutor(max_workers=len(PROBE_URLS)) as pool:
             results = list(pool.map(_probe, [url for url, _ in PROBE_URLS]))
@@ -319,12 +329,19 @@ def _step(delta: int) -> None:
 def note_success() -> None:
     """一次完整下载成功后调用；连续成功会慢慢恢复并发。"""
     global _consecutive_failures, _consecutive_successes
+    # 探测失败过一次并不代表真的离线：只要还能下载成功，直接跳回
+    # normal，不要让整个会话都卡在单连接上。
+    was_offline = current().level == "offline"
     with _state_lock:
         _consecutive_failures = 0
         _consecutive_successes += 1
-        if _consecutive_successes >= _SUCCESSES_TO_RECOVER:
+        recover = _consecutive_successes >= _SUCCESSES_TO_RECOVER
+        if recover:
             _consecutive_successes = 0
-            _step(1)
+    if was_offline:
+        _step(2)
+    elif recover:
+        _step(1)
 
 
 def note_failure() -> None:

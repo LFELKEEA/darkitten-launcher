@@ -253,6 +253,7 @@ class Installer:
         self.segments = min(12, max(3, self.threads))
 
         self._last_percent = 0
+        self._last_emit = 0.0
         self._downloaded_bytes = 0
         self._speed_mark_time = time.time()
         self._speed_mark_bytes = 0
@@ -294,7 +295,16 @@ class Installer:
     def _set_progress(self, percent: int, message: str) -> None:
         with self._progress_lock:
             percent = max(self._last_percent, min(100, int(percent)))
+            same = percent == self._last_percent
             self._last_percent = percent
+            now = time.monotonic()
+            # 资源文件阶段每完成一个文件就调一次这里，几千次跨线程信号
+            # 会把界面线程的事件队列塞满，表现为进度数字狂跳、界面卡顿。
+            # 百分比没变时最多每 0.4 秒发一次；阶段收尾和完成立即发。
+            force = percent >= 100 or "就绪" in message or "完成" in message
+            if not force and same and now - self._last_emit < 0.4:
+                return
+            self._last_emit = now
             self.progress_cb(percent, message)
 
     def _stage_percent(
@@ -368,7 +378,9 @@ class Installer:
             if connections is None
             else max(1, min(16, int(connections)))
         )
-        for candidate in mirror_urls(url, self.effective_source):
+        # 用用户偏好（auto 时传到 order_sources 里按实测吞吐动态排序），
+        # 不固化到启动时测速选出的线路——清单延迟低不代表资源传得快。
+        for candidate in mirror_urls(url, self.source):
             self._check_cancel()
             last = [0]
 
@@ -521,7 +533,7 @@ class Installer:
         fallback = (
             f"https://bmclapi2.bangbang93.com/version/{resolved.jar_id}/client"
         )
-        urls = mirror_urls(url, self.effective_source)
+        urls = mirror_urls(url, self.source)
         if self.effective_source == "bmclapi":
             urls.insert(0, fallback)
         elif fallback not in urls:

@@ -32,6 +32,16 @@ FAILURE_COOLDOWN = 5 * 60
 USER_AGENT = "DarkittenLauncher/1.9"
 
 _lock = threading.RLock()
+# 源状态在同进程内读写都在本模块完成，缓存到内存即可。安装原版时要为
+# 几千个资源文件逐文件选择镜像，之前每选一次都读一遍 JSON，磁盘和杀毒
+# 扫描的代价会直接拖慢下载。
+_state_cache: dict[str, Any] | None = None
+# 真实下载吞吐（MB/s）只放内存：清单测速拿到的是延迟，延迟低不代表
+# 传得快，BMCLAPI 的清单可能更快、资源镜像反而更慢。用实际下载结果
+# 做指数滑动平均，下一批文件就能优先走更快的线路。
+_throughput: dict[str, float] = {}
+_THROUGHPUT_MIN_SAMPLE = 256 * 1024
+_THROUGHPUT_ALPHA = 0.35
 
 
 def source_for_url(url: str) -> str:
@@ -58,16 +68,25 @@ def _default_state() -> dict[str, Any]:
 
 
 def _read_state() -> dict[str, Any]:
+    global _state_cache
+    with _lock:
+        if _state_cache is not None:
+            return _state_cache
     try:
         data = json.loads(Path(STATE_PATH).read_text(encoding="utf-8"))
     except (OSError, ValueError, UnicodeDecodeError):
-        return _default_state()
+        data = _default_state()
     if not isinstance(data, dict) or not isinstance(data.get("sources"), dict):
-        return _default_state()
+        data = _default_state()
+    with _lock:
+        _state_cache = data
     return data
 
 
 def _write_state(state: dict[str, Any]) -> None:
+    global _state_cache
+    with _lock:
+        _state_cache = state
     path = Path(STATE_PATH)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -201,12 +220,16 @@ def order_sources(
     if not available:
         available = list(SOURCES)
 
-    def rank(source: str) -> tuple[int, float]:
+    def rank(source: str) -> tuple[int, float, float]:
         entry = entries[source]
         latency = entry.get("latency_ms")
         if entry.get("ok") is False or latency is None:
-            return (1, float("inf"))
-        return (0, float(latency))
+            return (2, 0.0, float("inf"))
+        throughput = _throughput.get(source, 0.0)
+        if throughput > 0:
+            # 有实测吞吐时按吞吐降序，延迟只作为同速兜底。
+            return (0, -throughput, float(latency))
+        return (1, 0.0, float(latency))
 
     available.sort(key=lambda source: (rank(source), SOURCES.index(source)))
     # 未被探测过的源也放入兜底，避免因为缓存缺失只能走一条线路。
@@ -276,9 +299,25 @@ def report_failure(url: str, error: object = "") -> None:
         _write_state(state)
 
 
+def note_throughput(url: str, size: int, seconds: float) -> None:
+    """记录一次真实下载的吞吐，供 order_sources 优先选择更快的线路。"""
+    source = source_for_url(url)
+    if not source or size < _THROUGHPUT_MIN_SAMPLE or seconds <= 0:
+        return
+    mbps = size / seconds / 1024 / 1024
+    with _lock:
+        previous = _throughput.get(source, 0.0)
+        _throughput[source] = (
+            mbps
+            if previous <= 0
+            else previous * (1 - _THROUGHPUT_ALPHA) + mbps * _THROUGHPUT_ALPHA
+        )
+
+
 def reset_health() -> None:
     """清空测速与熔断记录（设置页/诊断用）。"""
     with _lock:
+        _throughput.clear()
         _write_state(_default_state())
 
 

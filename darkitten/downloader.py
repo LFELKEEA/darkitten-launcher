@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Callable
 
 from .config import APP_VERSION
-from . import net_tune
+from . import net_tune, sources
 
 USER_AGENT = f"DarkittenLauncher/{APP_VERSION} (Minecraft Launcher)"
 # 256 KiB 一块：既能保持吞吐，又能让“长时间无数据”看门狗及时拿到
@@ -27,6 +27,10 @@ USER_AGENT = f"DarkittenLauncher/{APP_VERSION} (Minecraft Launcher)"
 CHUNK_SIZE = 256 * 1024
 MIN_SEGMENT_SIZE = 1024 * 1024
 MIN_CONNECTION_SIZE = 512 * 1024
+# 小于该大小的单流文件不写 .part.json：断点信息对几百 KB 的文件价值很低，
+# 而安装原版时几千个资源文件每个都写一次 JSON 再删掉，在 Windows 上会被
+# 文件创建和实时扫描拖慢不少。
+META_MIN_SIZE = 512 * 1024
 DEFAULT_TIMEOUT = 8.0
 DEFAULT_STALL_TIMEOUT = 10.0
 
@@ -885,7 +889,7 @@ def _download_to_file_impl(
     cancel_event = cancel_event or threading.Event()
     # 参数没显式指定时按当前网络档位取：弱网少并发、长超时、多重试。
     timeout = float(timeout or net_tune.timeout())
-    connections = net_tune.connections(4 if connections is None else connections)
+    connections = net_tune.connections(6 if connections is None else connections)
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")
@@ -965,16 +969,17 @@ def _download_to_file_impl(
         if total:
             downloaded = min(downloaded, total)
 
-    _write_part_meta(
-        part,
-        {
-            "url": str(url),
-            "size": total,
-            "sha1": str(sha1 or "").lower(),
-            "mode": "segments" if segment_count > 1 else "single",
-            "ranges": [list(item) for item in ranges],
-        },
-    )
+    if segment_count > 1 or total <= 0 or total >= META_MIN_SIZE:
+        _write_part_meta(
+            part,
+            {
+                "url": str(url),
+                "size": total,
+                "sha1": str(sha1 or "").lower(),
+                "mode": "segments" if segment_count > 1 else "single",
+                "ranges": [list(item) for item in ranges],
+            },
+        )
 
     def report(count: int) -> None:
         nonlocal downloaded
@@ -1108,8 +1113,9 @@ def download_to_file(
     guard = _DownloadGuard(
         cancel_event, stall_timeout or net_tune.stall_timeout()
     )
+    started = time.monotonic()
     try:
-        return _download_to_file_impl(
+        written = _download_to_file_impl(
             url,
             dest,
             sha1=sha1,
@@ -1123,6 +1129,9 @@ def download_to_file(
         )
     finally:
         guard.stop()
+    # 记录实测吞吐：清单测速只能反映延迟，真正下载后才能知道哪条线路快。
+    sources.note_throughput(url, written, time.monotonic() - started)
+    return written
 
 
 @dataclass
