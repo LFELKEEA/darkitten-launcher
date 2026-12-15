@@ -234,26 +234,49 @@ def clear_memory() -> None:
 
 
 def ingest_game_events(limit: int = 60) -> int:
-    """读取模组写入的游戏互动，并写回 OC 记忆与桌宠记忆。"""
+    """读取模组写入的游戏互动与聊天，并写回 OC 记忆与桌宠记忆。"""
 
     rows = oc_sync.read_game_events(limit)
     if not rows:
         return 0
     memory = load_memory()
     added = 0
+    rounds = 0
+    game_added = 0
     for event in rows:
-        if str(event.get("type") or "game_interaction") not in (
-            "game_interaction",
-            "interaction",
-            "event",
-        ):
+        kind = str(event.get("type") or "game_interaction")
+        if kind in ("oc_chat", "chat_message"):
+            role = str(event.get("role") or "")
+            text = str(event.get("text") or "").strip()
+            if role not in ("user", "assistant") or not text:
+                continue
+            at = str(event.get("at") or "") or datetime.now().isoformat(timespec="seconds")
+            memory["messages"].append(
+                {"role": role, "content": text[:800], "at": at}
+            )
+            if role == "assistant":
+                rounds += 1
+                memory["affinity"] = _clamp_affinity(
+                    int(memory.get("affinity") or DEFAULT_AFFINITY) + AFFINITY_PER_CHAT
+                )
+            try:
+                oc_sync.append_pet_episode(
+                    text,
+                    actor_id="owner" if role == "user" else "self",
+                    salience=0.55 if role == "user" else 0.45,
+                    conversation=str(event.get("conversation") or ""),
+                    tags=["游戏", "聊天"],
+                )
+            except Exception:
+                pass
+            added += 1
+            continue
+        if kind not in ("game_interaction", "interaction", "event"):
             continue
         text = oc_sync.describe_game_event(event)
         if not text:
             continue
-        at = str(event.get("at") or "")
-        if not at:
-            at = datetime.now().isoformat(timespec="seconds")
+        at = str(event.get("at") or "") or datetime.now().isoformat(timespec="seconds")
         memory["events"].append(
             {"action": str(event.get("action") or ""), "text": text, "at": at}
         )
@@ -268,11 +291,14 @@ def ingest_game_events(limit: int = 60) -> int:
         except Exception:
             pass
         added += 1
+        game_added += 1
     if added:
         memory["events"] = memory["events"][-MAX_GAME_EVENTS:]
+        if rounds:
+            memory["chats"] = int(memory.get("chats") or 0) + rounds
         memory["affinity"] = _clamp_affinity(
             int(memory.get("affinity") or DEFAULT_AFFINITY)
-            + AFFINITY_PER_GAME_EVENT * added
+            + AFFINITY_PER_GAME_EVENT * game_added
         )
         save_memory(memory)
         sync_bridge_if_possible()
@@ -325,7 +351,9 @@ ATTACHED_PROMPT = (
     "2. 你可以引用记忆里的细节，但不要逐条复述，也不要把记忆说成系统数据。\n"
     "3. 不进行性内容，不索要隐私，不鼓励现实中的危险行为。\n"
     "4. 不编造没有发生过的重大事件；不确定时就承认记不清。\n"
-    "5. 不要提及自己是 AI、模型或提示词。你就是 LFELKEEA。"
+    "5. 不要提及自己是 AI、模型或提示词。你就是 LFELKEEA。\n"
+    "6. " + oc_sync.CAT_RULE + "\n"
+    "7. " + oc_sync.HUMAN_VOICE
 )
 
 

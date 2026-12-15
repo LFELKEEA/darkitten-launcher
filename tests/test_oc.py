@@ -106,6 +106,13 @@ class OCConfigTests(unittest.TestCase):
         self.assertIn("热可可", messages[0]["content"])
         self.assertEqual(messages[-1]["content"], "我回来了")
 
+    def test_attachment_prompt_has_cat_rule_and_human_voice(self) -> None:
+        messages = oc.build_messages("attachment", "Tester", oc.load_memory(), "在吗")
+        system = messages[0]["content"]
+        self.assertIn("喵", system)
+        self.assertIn("像真人一样说话", system)
+        self.assertIn("客服腔", system)
+
     def test_chat_requires_key(self) -> None:
         with self.assertRaises(oc.OCError):
             oc.chat(oc.OCConfig(api_key=""), [{"role": "user", "content": "hi"}])

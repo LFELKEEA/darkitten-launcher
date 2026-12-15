@@ -392,6 +392,11 @@ class OCChatDialog(StyledDialog):
         self._refresh_header()
         self._greet()
         self.adjustSize()
+        # 对话框开着的时候也定时收取模组写入的聊天与互动，别等下次重开。
+        self._sync_timer = QTimer(self)
+        self._sync_timer.setInterval(15000)
+        self._sync_timer.timeout.connect(self._pull_shared_events)
+        self._sync_timer.start()
 
     # -- 界面 ----------------------------------------------------------
     def _build(self) -> None:
@@ -552,6 +557,12 @@ class OCChatDialog(StyledDialog):
     def _scroll_bottom(self) -> None:
         bar = self.scroll.verticalScrollBar()
         bar.setValue(bar.maximum())
+
+    def _pull_shared_events(self) -> None:
+        try:
+            oc.ingest_game_events()
+        except Exception:
+            pass
 
     # -- 发送 ----------------------------------------------------------
     def _send(self) -> None:

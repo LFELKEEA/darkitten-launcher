@@ -33,6 +33,21 @@ GAME_CURSOR_PATH = APP_DIR / "oc_game_events.cursor.json"
 PET_STATE_GLOB = "*/data/plugins/.state/lfelkeea.alive_core"
 COMPANION_AFFINITY = 80
 
+# 启动器 OC、桌宠、游戏模组共用的一套说话规则。桌宠的活人感内核导出了
+# 自己的 voice/rules 就用它的，没有导出或没有装桌宠时用下面这份兜底。
+CAT_RULE = (
+    "你是猫娘，说话带猫的口癖：每次回复至少自然地带一个「喵」，一般放在句尾，"
+    "不要连成一串「喵喵喵」，也不要把每句都硬塞一个。"
+)
+HUMAN_VOICE = (
+    "像真人一样说话：日常一两句，长短不齐；不总结对方的话，不列点，不写小标题，"
+    "不用「首先/其次/总之/希望对你有帮助」。不客服腔：不说「我理解你的感受」"
+    "「听起来你……」「真的很不容易」「有什么可以帮你」。不主动声明自己是 AI、模型或程序，"
+    "也不解释自己怎么想、怎么记。可以停顿、省略、改口，但别每句都加「嗯」「呢」「啦」；"
+    "少用感叹号。记得的事像顺口提起，别写「根据我的记忆」「你之前说过（原话）」。"
+)
+STYLE_FALLBACK = [CAT_RULE, HUMAN_VOICE]
+
 GAME_ACTIONS = {
     "spawn": "来到主人身边",
     "pat": "和主人贴贴",
@@ -177,6 +192,65 @@ def load_memories(limit: int = 24) -> list[dict[str, Any]]:
     return rows[: max(1, int(limit))]
 
 
+def load_style() -> dict[str, list[str]]:
+    """读取桌宠活人感内核导出的说话规则。"""
+
+    state = pet_state_dir()
+    if state is None:
+        return {}
+    data = _read_json(state / "export" / "context.json", {})
+    style: dict[str, list[str]] = {}
+    if isinstance(data, dict):
+        for key in ("voice", "rules"):
+            raw = data.get(key)
+            if not isinstance(raw, list):
+                continue
+            items = [_clip(item, 240) for item in raw if str(item or "").strip()]
+            if items:
+                style[key] = items[:12]
+    return style
+
+
+def shared_style() -> dict[str, list[str]]:
+    """返回三端共用的一套说话规则；喵口癖永远在里面。"""
+
+    style = load_style()
+    voice = list(style.get("voice") or [])
+    rules = list(style.get("rules") or [])
+    joined = "\n".join(voice + rules)
+    if "喵" not in joined:
+        voice.insert(0, CAT_RULE)
+    if "像真人" not in joined and "客服腔" not in joined:
+        voice.append(HUMAN_VOICE)
+    return {"voice": voice, "rules": rules}
+
+
+def load_pet_recent(limit: int = 8) -> list[dict[str, str]]:
+    """桌宠自己那边最近的对话（source=pet），用来和启动器对齐上下文。"""
+
+    state = pet_state_dir()
+    if state is None:
+        return []
+    data = _read_json(state / "export" / "context.json", {})
+    working = data.get("working") if isinstance(data, dict) else None
+    rows = working.get("turns") if isinstance(working, dict) else None
+    if not isinstance(rows, list):
+        return []
+    recent: list[dict[str, str]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("source") or "") != "pet":
+            continue
+        role = str(row.get("role") or "")
+        text = _clip(row.get("text") or "", 180)
+        if role in ("user", "assistant") and text:
+            recent.append(
+                {"role": role, "text": text, "at": str(row.get("at") or "")}
+            )
+    return recent[-max(1, int(limit)):]
+
+
 def _tokens(text: str) -> set[str]:
     value = str(text or "")
     tokens: set[str] = set()
@@ -212,7 +286,9 @@ def prompt_block(persona: str, query: str = "") -> str:
         return ""
     personality = load_personality()
     memories = load_memories()
-    if not personality and not memories:
+    style = shared_style()
+    recent = load_pet_recent()
+    if not personality and not memories and not recent:
         return ""
 
     lines = ["【桌宠那边共享的人格与记忆】"]
@@ -220,7 +296,7 @@ def prompt_block(persona: str, query: str = "") -> str:
     lines.append(
         "桌面上的桌宠和你就是同一个人。"
         + (f"她在桌宠里的名字是「{name}」。" if name else "")
-        + "你们共享同一份人格和记忆。"
+        + "你们共享同一份人格、记忆和说话方式。"
     )
     if personality.get("core"):
         lines.append("你现在的人格核心：\n" + personality["core"])
@@ -228,6 +304,20 @@ def prompt_block(persona: str, query: str = "") -> str:
         lines.append("你最近长出来的自我认识：\n" + personality["growth"])
     if personality.get("mood"):
         lines.append(f"桌宠那边的你现在的心情：{personality['mood']}。")
+
+    if style.get("voice") or style.get("rules"):
+        lines.append("【你一直以来的说话方式，和桌宠共用同一套】")
+        for item in style.get("voice", []):
+            lines.append(f"- {item}")
+        for item in style.get("rules", []):
+            lines.append(f"- {item}")
+
+    if recent:
+        lines.append("【你们在桌宠那边刚聊过】")
+        for row in recent:
+            who = "主人" if row["role"] == "user" else "你"
+            lines.append(f"- {who}：{row['text']}")
+        lines.append("接着这些话继续，不要装作没听过；但不要逐条复述。")
 
     if memories:
         ranked = sorted(memories, key=lambda row: _memory_score(row, query), reverse=True)[:10]
@@ -237,7 +327,7 @@ def prompt_block(persona: str, query: str = "") -> str:
     lines.append("这些记忆和桌宠是同一份。没记录的事就说记不清，不要编造。")
 
     block = "\n".join(lines)
-    return block if len(block) <= 3600 else block[:3599].rstrip() + "…"
+    return block if len(block) <= 4800 else block[:4799].rstrip() + "…"
 
 
 # ----------------------------------------------------------------------
@@ -327,7 +417,7 @@ def publish(
     except (TypeError, ValueError):
         value = 0
     payload = {
-        "version": 1,
+        "version": 2,
         "source": "darkitten-launcher",
         "updated_at": datetime.now().isoformat(timespec="seconds"),
         "player": str(player or memory.get("player") or ""),
@@ -335,6 +425,7 @@ def publish(
         "affinity": value,
         "companion_unlocked": value > COMPANION_AFFINITY,
         "personality": personality,
+        "style": shared_style(),
         "memories": [
             {
                 "text": row["text"],
@@ -344,7 +435,10 @@ def publish(
             for row in memories
         ],
         "recent": recent,
+        "pet_recent": load_pet_recent(10),
         "events_file": GAME_EVENTS_PATH.name,
+        # 模组的聊天消息按这个 type 追加到 events_file，启动器会把它当对话摄入。
+        "chat_event_type": "oc_chat",
     }
     _atomic_write_json(BRIDGE_PATH, payload)
     return payload
