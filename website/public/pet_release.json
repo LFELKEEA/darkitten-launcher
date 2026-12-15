@@ -1,13 +1,13 @@
 {
   "name": "LFELKEEA 桌宠",
-  "version": "1.4.6",
-  "released": "2026-11-16",
-  "size": 64569599,
-  "sha256": "89758a7c1bcbffd809a8a90b8dcb591d2984fb7d939e111b2cc7f6f8d97833d6",
-  "download_url": "https://github.com/LFELKEEA/darkitten-launcher/releases/download/pet-v1.4.6/LFELKEEA-1.4.6.zip",
+  "version": "1.4.7",
+  "released": "2026-12-15",
+  "size": 64565204,
+  "sha256": "9be55b488f987617f8ec75d8c5e961fd3f35e52ced6f129b475a493423058cb2",
+  "download_url": "https://github.com/LFELKEEA/darkitten-launcher/releases/download/pet-v1.4.7/LFELKEEA-1.4.7.zip",
   "notes": [
-    "插件可以往桌宠右键菜单加入口：新增 pet.menu 权限和 api.add_menu_item / api.remove_menu_item，插件卸载或重载时自动移除，回调异常会被隔离并写入插件日志。",
-    "做题助手 1.1.0：右键桌宠就能选「识别屏幕上的题目」，点一下直接截屏答题；原有的聊天触发词、插件设置和戳一戳触发保持不变。",
-    "兼容 1.4.5 的全部修复，插件 API 版本仍为 1；旧插件不声明 pet.menu 时右键菜单不会多出插件项。"
+    "猫娘口癖修复：所有 AI 回复（聊天、语音、屏幕搭话）的基底提示词加上口癖规则，每次至少自然地带一个「喵」。",
+    "主动发言同步修复：活人感内核升级到 2.1.4，主动开口时也会带「喵」。",
+    "本地台词整体重写：摸头、戳一戳、拖动、睡觉、起床、闲聊、打开聊天、动作台词和网络失败兜底全部带「喵」，断网时也不会掉口癖。"
   ]
 }

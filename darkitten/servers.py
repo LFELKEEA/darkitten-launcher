@@ -2221,6 +2221,9 @@ class ServerProcess(QObject):
             startupinfo.wShowWindow = subprocess.SW_HIDE
         env = os.environ.copy()
         env.pop("JAVA_TOOL_OPTIONS", None)
+        # 与客户端启动保持一致：服务端模组也要能找到 OC 桥与游戏事件文件。
+        env["DARKITTEN_OC_BRIDGE"] = str(APP_DIR / "oc_bridge.json")
+        env["DARKITTEN_OC_EVENTS"] = str(APP_DIR / "oc_game_events.jsonl")
         try:
             self.process = subprocess.Popen(
                 command,
