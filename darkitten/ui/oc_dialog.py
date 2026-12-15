@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import judgement, oc
+from .. import judgement, oc, oc_sync
 from ..config import APP_DIR
 from . import icons, theme
 from .dialogs import ConfirmDialog, NoticeDialog, StyledDialog
@@ -367,6 +367,14 @@ class OCConfigDialog(StyledDialog):
 
 class OCChatDialog(StyledDialog):
     def __init__(self, main, parent: QWidget | None = None) -> None:
+        try:
+            oc.ingest_game_events()
+        except Exception:
+            pass
+        try:
+            oc.sync_bridge_if_possible()
+        except Exception:
+            pass
         state = judgement.load_state()
         persona = judgement.active_persona(state)
         super().__init__(parent, "LFELKEEA", "message", width=560)
@@ -468,9 +476,13 @@ class OCChatDialog(StyledDialog):
             memory = oc.load_memory()
             count = len(memory.get("messages") or [])
             chats = int(memory.get("chats") or 0)
-            self.memory_label.setText(
-                f"记得 {count // 2} 轮对话 · 聊过 {chats} 次" if count else "还没有留下记忆"
+            affinity = int(memory.get("affinity") or 0)
+            text = (
+                f"记得 {count // 2} 轮对话 · 聊过 {chats} 次"
+                if count
+                else "还没有留下记忆"
             )
+            self.memory_label.setText(f"{text} · 好感度 {affinity}")
         else:
             self.memory_label.setText("无感情 · 无记忆")
 
@@ -558,11 +570,16 @@ class OCChatDialog(StyledDialog):
         self._add_bubble(text, mine=True)
         self._pending = self._add_bubble("……", pending=True)
         memory = oc.load_memory()
+        try:
+            shared = oc_sync.prompt_block(self.persona, text)
+        except Exception:
+            shared = ""
         messages = oc.build_messages(
             self.persona,
             _player_name(self.main),
             memory,
             text,
+            shared,
         )
         self._set_busy(True)
         self._worker = ChatWorker(config, messages, self)
@@ -593,6 +610,10 @@ class OCChatDialog(StyledDialog):
             try:
                 oc.remember(_player_name(self.main), self._pending_text, text)
             except OSError:
+                pass
+            try:
+                oc.sync_bridge_if_possible()
+            except Exception:
                 pass
         self._refresh_memory()
         self._set_busy(False)
@@ -638,6 +659,10 @@ class OCChatDialog(StyledDialog):
         except ValueError:
             return
         self.persona = target
+        try:
+            oc.sync_bridge_if_possible()
+        except Exception:
+            pass
         self._refresh_header()
         if target == judgement.REWARD_ATTACHMENT:
             self._add_notice("她抬起眼，像是终于认出了你。")

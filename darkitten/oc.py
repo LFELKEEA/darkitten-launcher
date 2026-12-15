@@ -20,10 +20,18 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from . import oc_sync
 from .config import APP_DIR
 
 CONFIG_PATH = APP_DIR / "oc_ai.json"
 MEMORY_PATH = APP_DIR / "oc_memory.json"
+
+DEFAULT_AFFINITY = 50
+MAX_AFFINITY = 100
+AFFINITY_PER_CHAT = 2
+AFFINITY_PER_GAME_EVENT = 1
+COMPANION_AFFINITY = oc_sync.COMPANION_AFFINITY
+MAX_GAME_EVENTS = 40
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "base_url": "https://api.openai.com/v1",
@@ -128,6 +136,14 @@ def save_config(config: OCConfig) -> None:
     _write_json(CONFIG_PATH, config.to_dict())
 
 
+def _clamp_affinity(value: Any) -> int:
+    try:
+        number = int(float(value))
+    except (TypeError, ValueError):
+        number = DEFAULT_AFFINITY
+    return max(0, min(MAX_AFFINITY, number))
+
+
 def load_memory() -> dict[str, Any]:
     data = _read_json(MEMORY_PATH)
     messages = data.get("messages")
@@ -141,21 +157,41 @@ def load_memory() -> dict[str, Any]:
         content = str(item.get("content") or "")
         if role in ("user", "assistant") and content:
             clean.append({"role": role, "content": content, "at": str(item.get("at") or "")})
+    events = data.get("events")
+    clean_events: list[dict[str, str]] = []
+    if isinstance(events, list):
+        for item in events[-MAX_GAME_EVENTS:]:
+            if not isinstance(item, dict):
+                continue
+            text = str(item.get("text") or "")
+            if text:
+                clean_events.append(
+                    {
+                        "action": str(item.get("action") or ""),
+                        "text": text,
+                        "at": str(item.get("at") or ""),
+                    }
+                )
     return {
         "player": str(data.get("player") or ""),
         "first_met": str(data.get("first_met") or ""),
         "chats": int(data.get("chats") or 0),
+        "affinity": _clamp_affinity(data.get("affinity", DEFAULT_AFFINITY)),
         "messages": clean,
+        "events": clean_events,
     }
 
 
 def save_memory(memory: dict[str, Any]) -> None:
     messages = [m for m in memory.get("messages", []) if isinstance(m, dict)][-MAX_MESSAGES:]
+    events = [e for e in memory.get("events", []) if isinstance(e, dict)][-MAX_GAME_EVENTS:]
     payload = {
         "player": str(memory.get("player") or ""),
         "first_met": str(memory.get("first_met") or ""),
         "chats": int(memory.get("chats") or 0),
+        "affinity": _clamp_affinity(memory.get("affinity", DEFAULT_AFFINITY)),
         "messages": messages,
+        "events": events,
     }
     _write_json(MEMORY_PATH, payload)
 
@@ -167,9 +203,24 @@ def remember(player_name: str, user_text: str, reply: str) -> dict[str, Any]:
     if not memory.get("first_met"):
         memory["first_met"] = datetime.now().isoformat(timespec="seconds")
     memory["chats"] = int(memory.get("chats") or 0) + 1
+    memory["affinity"] = _clamp_affinity(
+        int(memory.get("affinity") or DEFAULT_AFFINITY) + AFFINITY_PER_CHAT
+    )
     stamp = datetime.now().isoformat(timespec="seconds")
     memory["messages"].append({"role": "user", "content": user_text, "at": stamp})
     memory["messages"].append({"role": "assistant", "content": reply, "at": stamp})
+    save_memory(memory)
+    # 同一段对话也写回桌宠的活人感内核，让两边共享记忆。
+    try:
+        oc_sync.reflect_chat(user_text, reply)
+    except Exception:
+        pass
+    return memory
+
+
+def set_affinity(value: Any) -> dict[str, Any]:
+    memory = load_memory()
+    memory["affinity"] = _clamp_affinity(value)
     save_memory(memory)
     return memory
 
@@ -178,6 +229,75 @@ def clear_memory() -> None:
     try:
         if MEMORY_PATH.is_file():
             MEMORY_PATH.unlink()
+    except OSError:
+        pass
+
+
+def ingest_game_events(limit: int = 60) -> int:
+    """读取模组写入的游戏互动，并写回 OC 记忆与桌宠记忆。"""
+
+    rows = oc_sync.read_game_events(limit)
+    if not rows:
+        return 0
+    memory = load_memory()
+    added = 0
+    for event in rows:
+        if str(event.get("type") or "game_interaction") not in (
+            "game_interaction",
+            "interaction",
+            "event",
+        ):
+            continue
+        text = oc_sync.describe_game_event(event)
+        if not text:
+            continue
+        at = str(event.get("at") or "")
+        if not at:
+            at = datetime.now().isoformat(timespec="seconds")
+        memory["events"].append(
+            {"action": str(event.get("action") or ""), "text": text, "at": at}
+        )
+        try:
+            oc_sync.append_pet_episode(
+                f"在游戏里，{text}",
+                actor_id="self",
+                kind="chat",
+                salience=0.55,
+                tags=["游戏", "恶魔小猫伴侣"],
+            )
+        except Exception:
+            pass
+        added += 1
+    if added:
+        memory["events"] = memory["events"][-MAX_GAME_EVENTS:]
+        memory["affinity"] = _clamp_affinity(
+            int(memory.get("affinity") or DEFAULT_AFFINITY)
+            + AFFINITY_PER_GAME_EVENT * added
+        )
+        save_memory(memory)
+        sync_bridge_if_possible()
+    return added
+
+
+def sync_bridge_if_possible(player: str = "") -> None:
+    """把当前人格、好感度与记忆摘要写给游戏模组；没装桌宠也能写。"""
+
+    try:
+        from . import judgement
+
+        state = judgement.load_state()
+        persona = judgement.active_persona(state)
+    except Exception:
+        persona = ""
+    memory = load_memory()
+    name = str(player or memory.get("player") or "")
+    try:
+        oc_sync.publish(
+            persona=persona,
+            affinity=int(memory.get("affinity") or 0),
+            player=name,
+            memory=memory,
+        )
     except OSError:
         pass
 
@@ -223,6 +343,11 @@ def _memory_text(memory: dict[str, Any], player_name: str) -> str:
             lines.append(f"{who}：{item.get('content')}")
     else:
         lines.append("这是你们第一次在启动器里说话。")
+    events = memory.get("events") or []
+    if events:
+        lines.append("你们最近在游戏里一起经历的事：")
+        for item in events[-8:]:
+            lines.append(f"- {item.get('text')}")
     return "\n".join(lines)
 
 
@@ -231,9 +356,13 @@ def build_messages(
     player_name: str,
     memory: dict[str, Any],
     user_text: str,
+    shared_block: str = "",
 ) -> list[dict[str, str]]:
     if persona == "attachment":
         system = ATTACHED_PROMPT + "\n\n你记得的事：\n" + _memory_text(memory, player_name)
+        extra = str(shared_block or "").strip()
+        if extra:
+            system += "\n\n" + extra
         messages: list[dict[str, str]] = [{"role": "system", "content": system}]
         for item in (memory.get("messages") or [])[-HISTORY_FOR_PROMPT:]:
             if item.get("content"):

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import re
 import shlex
 import subprocess
@@ -16,7 +17,7 @@ from typing import Any, Callable
 from PySide6.QtCore import QObject, Signal
 
 from .accounts import Account, offline_uuid, valid_player_name
-from .config import APP_NAME, APP_VERSION, Config
+from .config import APP_DIR, APP_NAME, APP_VERSION, Config
 from .java import JavaInfo, detect_java_installs, pick_java
 from .paths import version_game_dir
 from . import game_guard, proc_tune
@@ -59,6 +60,8 @@ class LaunchPlan:
     log_file: str = ""
     warnings: list[str] = field(default_factory=list)
     cleanup: Any = None
+    # 传给游戏的环境变量（OC 同步桥路径等），不覆盖系统环境。
+    env: dict[str, str] = field(default_factory=dict)
     # 游戏窗口出现后自动降优先级，让启动器与前台应用保持响应。
     background_tune: bool = False
     # 游戏自动优化：启动即提升优先级，检测到未响应时临时再提一档。
@@ -516,6 +519,10 @@ def prepare_launch(
         log_file=log_config,
         warnings=warnings,
         cleanup=offline_runtime,
+        env={
+            "DARKITTEN_OC_BRIDGE": str(APP_DIR / "oc_bridge.json"),
+            "DARKITTEN_OC_EVENTS": str(APP_DIR / "oc_game_events.jsonl"),
+        },
         background_tune=bool(getattr(cfg, "launch_background", False)),
         auto_optimize=bool(getattr(cfg, "game_auto_optimize", True)),
     )
@@ -548,9 +555,13 @@ class GameProcess(QObject):
             startupinfo.wShowWindow = subprocess.SW_HIDE
 
         try:
+            env = None
+            if self.plan.env:
+                env = {**os.environ, **self.plan.env}
             self._process = subprocess.Popen(
                 self.plan.command,
                 cwd=self.plan.cwd,
+                env=env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,

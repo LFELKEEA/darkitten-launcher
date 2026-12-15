@@ -3381,6 +3381,12 @@ class MainWindow(QWidget):
         self.config.last_version = version
         self.config.save()
         log_file, log_path = self._open_game_log(key)
+        try:
+            from .. import oc
+
+            oc.sync_bridge_if_possible(str(getattr(account, "name", "") or ""))
+        except Exception:
+            pass
         process = GameProcess(plan, self)
         self.game_sessions[key] = GameSession(
             key=key,

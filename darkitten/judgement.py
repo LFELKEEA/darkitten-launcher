@@ -200,6 +200,37 @@ def apply_result(
     return {"reward": reward, "first_unlock": first_unlock, "state": state, "last": record}
 
 
+def unlock_all_by_developer() -> dict[str, Any]:
+    """开发者模式直接补上两件信物，供调试 OC 互动使用。
+
+    只写本机 judgement.json，和正常通关得到的状态完全一样；退出开发者
+    模式不会回收，之后仍然可以正常切换人格。
+    """
+
+    state = load_state()
+    rewards = state.setdefault("rewards", {})
+    stamp = _now()
+    added: list[str] = []
+    for reward in VALID_REWARDS:
+        if reward in rewards:
+            continue
+        rewards[reward] = {
+            "unlocked_at": stamp,
+            "turns": 0,
+            "damage": 0,
+            "hits": 0,
+            "source": "developer",
+        }
+        added.append(reward)
+    if added:
+        # 和正常通关保持一致：两件都有时默认停在眷恋之心。
+        state["active"] = (
+            REWARD_ATTACHMENT if unlocked(state, REWARD_ATTACHMENT) else REWARD_SHATTERED
+        )
+        save_state(state)
+    return {"added": added, "state": state}
+
+
 def reward_story(reward: str) -> list[str]:
     return list(STORIES.get(reward, []))
 

@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSlider,
+    QSpinBox,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -48,6 +49,7 @@ from ...config import (
     APP_VERSION,
     DEFAULT_UPDATE_URL,
 )
+from ... import judgement, oc
 from ...java import JavaInfo, probe_java
 from ...microsoft_auth import is_legacy_client_id
 from ...skins import account_face_pixmap
@@ -1733,6 +1735,37 @@ class SettingsPage(QWidget):
         action_layout.addStretch(1)
         layout.addWidget(self.developer_actions)
 
+        self.developer_tools = QWidget()
+        tools_layout = QHBoxLayout(self.developer_tools)
+        tools_layout.setContentsMargins(0, 0, 0, 0)
+        tools_layout.setSpacing(8)
+        self.developer_judge_btn = QPushButton("解锁审判站互动")
+        self.developer_judge_btn.setObjectName("Secondary")
+        self.developer_judge_btn.setCursor(Qt.PointingHandCursor)
+        self.developer_judge_btn.setToolTip(
+            "直接补上「破碎之躯」和「眷恋之心」，退出开发者模式后仍然保留。"
+        )
+        self.developer_judge_btn.clicked.connect(self._unlock_judgement)
+        tools_layout.addWidget(self.developer_judge_btn)
+
+        affinity_label = QLabel("OC 好感度")
+        affinity_label.setObjectName("Tiny")
+        tools_layout.addWidget(affinity_label)
+        self.developer_affinity_spin = QSpinBox()
+        self.developer_affinity_spin.setRange(0, oc.MAX_AFFINITY)
+        self.developer_affinity_spin.setFixedWidth(72)
+        tools_layout.addWidget(self.developer_affinity_spin)
+        self.developer_affinity_btn = QPushButton("保存好感度")
+        self.developer_affinity_btn.setObjectName("Ghost")
+        self.developer_affinity_btn.setCursor(Qt.PointingHandCursor)
+        self.developer_affinity_btn.setToolTip(
+            f"好感度大于 {oc.COMPANION_AFFINITY} 时解锁游戏内的恶魔小猫伴侣。"
+        )
+        self.developer_affinity_btn.clicked.connect(self._save_affinity)
+        tools_layout.addWidget(self.developer_affinity_btn)
+        tools_layout.addStretch(1)
+        layout.addWidget(self.developer_tools)
+
         self.developer_status = QLabel("")
         self.developer_status.setObjectName("Tiny")
         self.developer_status.setWordWrap(True)
@@ -1750,7 +1783,12 @@ class SettingsPage(QWidget):
         repolish(self.developer_badge)
         self.developer_unlock_row.setVisible(not unlocked)
         self.developer_actions.setVisible(unlocked)
+        self.developer_tools.setVisible(unlocked)
         if unlocked:
+            try:
+                self.developer_affinity_spin.setValue(int(oc.load_memory().get("affinity") or 0))
+            except Exception:
+                self.developer_affinity_spin.setValue(0)
             self.developer_hint.setText(
                 "开发者模式已开启。网站反馈表只能从启动器这里的入口打开；"
                 "反馈内容由下载站读取 GitHub Issues 展示。"
@@ -1797,6 +1835,59 @@ class SettingsPage(QWidget):
             self.main._update_account()
         try:
             self.main.toast("已退出开发者模式", "info")
+        except Exception:
+            pass
+
+    def _unlock_judgement(self) -> None:
+        if not bool(getattr(self.main.config, "developer_unlocked", False)):
+            return
+        try:
+            result = judgement.unlock_all_by_developer()
+        except OSError as error:
+            self.developer_status.setText(f"解锁失败：{error}")
+            self.developer_status.setStyleSheet(
+                f"color: {colors()['red']}; font-size: 11px;"
+            )
+            return
+        added = result.get("added") or []
+        if added:
+            self.developer_status.setText(
+                "已解锁「破碎之躯」与「眷恋之心」。退出开发者模式后仍然保留，"
+                "可以在 OC 对话里切换人格。"
+            )
+            try:
+                self.main.toast("审判站互动已解锁", "success")
+            except Exception:
+                pass
+        else:
+            self.developer_status.setText("两件信物之前就已经解锁了，不需要重复操作。")
+        self.developer_status.setStyleSheet(
+            f"color: {colors()['green']}; font-size: 11px;"
+        )
+
+    def _save_affinity(self) -> None:
+        if not bool(getattr(self.main.config, "developer_unlocked", False)):
+            return
+        try:
+            memory = oc.set_affinity(self.developer_affinity_spin.value())
+        except OSError as error:
+            self.developer_status.setText(f"保存失败：{error}")
+            self.developer_status.setStyleSheet(
+                f"color: {colors()['red']}; font-size: 11px;"
+            )
+            return
+        value = int(memory.get("affinity") or 0)
+        unlocked = value > oc.COMPANION_AFFINITY
+        self.developer_status.setText(
+            f"好感度已保存为 {value}，"
+            + ("已解锁游戏内的恶魔小猫伴侣。" if unlocked else
+               f"超过 {oc.COMPANION_AFFINITY} 后才会解锁游戏内的恶魔小猫伴侣。")
+        )
+        self.developer_status.setStyleSheet(
+            f"color: {colors()['green']}; font-size: 11px;"
+        )
+        try:
+            oc.sync_bridge_if_possible()
         except Exception:
             pass
 

@@ -46,6 +46,9 @@ EXCLUDED_NAMES = {
     "judgement.json",
     "oc_ai.json",
     "oc_memory.json",
+    "oc_bridge.json",
+    "oc_game_events.jsonl",
+    "oc_game_events.cursor.json",
     "ai_assistant.json",
 }
 EXCLUDED_PARTS = {
