@@ -668,7 +668,7 @@
       "id": "lfelkeea.snowluma_manager",
       "name": "SnowLuma 管理器",
       "tagline": "下载、启停、更新本机 SnowLuma，打开 WebUI 并查看绑定的 QQ 账号。",
-      "category": "tools",
+      "category": "efficiency",
       "version": "1.0.0",
       "author": "LFELKEEA",
       "description": "一站式管理本机的 SnowLuma：自动扫描设备上已有的实例（包括 D:\\SnowLuma、桌宠目录和 QQ 桥接插件配置过的路径），显示版本、WebUI 端口和绑定的 QQ 账号；可以下载最新发行包到桌宠文件夹、一键更新旧实例（只替换程序文件，保留 config、data 和日志），启动或停止实例、关闭不用的实例回收端口，直接打开对应实例的 WebUI 页面，读取实例配置里的账号信息，并在填写 WebUI 密码后显示在线昵称。所有进程操作都按「node.exe + 实例目录 + index.mjs」精确匹配，不会碰其它 node 进程；停止前会弹确认框。",
@@ -735,8 +735,8 @@
       "bundled": false,
       "featured": false,
       "file": "plugins/lfelkeea.snowluma_manager-1.0.0.zip",
-      "size": 33648,
-      "sha256": "c0239aac706345299560e44f75589c2929e9077667cb331d41d7fae6a69e5253"
+      "size": 33652,
+      "sha256": "6c0f05cf6ac7833626401befd8f171e1bcceb47f7516488ccf2c55d09135ef38"
     },
     {
       "id": "example.hello",
