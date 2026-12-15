@@ -1,5 +1,5 @@
 ﻿Darkitten Launcher 1.27.4 完整源代码
-生成时间：2026-12-15 15:13:34
+生成时间：2026-12-15 15:22:43
 文本文件：234
 ================================================================================
 目录
@@ -130125,23 +130125,24 @@ body.lightbox-open { overflow: hidden; }
 # FILE: website/public/update.json
 ################################################################################
 {
-  "version": "1.27.3",
+  "version": "1.27.4",
   "released": "2026-12-15",
   "notes": [
-    "专用服务器启动时补上 OC 桥环境变量：服务端进程现在和客户端一样拿到 DARKITTEN_OC_BRIDGE 与 DARKITTEN_OC_EVENTS，分别指向启动器目录下的 oc_bridge.json 与 oc_game_events.jsonl。服主从服务端页启动的服务器，模组不配置也能读到人格、好感度与记忆摘要，并把游戏互动写回 OC。",
-    "这次只影响由启动器服务端页启动的进程；手动用 start.bat 起的服务端不在启动器管辖内，模组仍按自身配置的路径兜底，找不到桥文件时安静降级。",
-    "回归测试 600 项全部通过，版本号更新到 1.27.3。"
+    "修复启动器 OC「眷恋之心」说话不带「喵」、不够像真人的问题：提示词现在要求每次回复至少自然地带一个「喵」，并按桌宠活人内核的口语规则说话，不总结、不列点、不客服腔、长短不齐。",
+    "三端共用同一套说话方式：启动器 OC 读取桌宠活人内核导出的 voice/rules 和最近对话；oc_bridge.json 升级到 v2，新增 style（含喵口癖）、pet_recent（桌宠最近对话）和 chat_event_type，游戏模组直接使用这份 style 与记忆。",
+    "模组聊天按 oc_chat 写回 oc_game_events.jsonl，启动器摄入为 OC 对话并写回桌宠记忆；游戏内聊天也计入好感与聊天次数，OC 对话框开着时每 15 秒自动收取，不必重开。",
+    "活人内核插件 2.1.5：导出的 voice 增加喵口癖，启动器与模组可以直接共用同一套规则。"
   ],
-  "download_url": "downloads/DKL-1.27.3-update.zip",
+  "download_url": "downloads/DKL-1.27.4-update.zip",
   "page_url": "https://lfelkeea.github.io/darkitten-launcher/",
-  "source_url": "downloads/DarkittenLauncher-1.27.3-source.zip",
-  "source_txt_url": "downloads/DarkittenLauncher-1.27.3-source.txt",
-  "sha256": "1c8317ccdb4d6b28bfc5d653d9f3f1de5307c7e979fac97c044ed6625be04611",
-  "size": 2753195,
-  "source_sha256": "7e2a3bf53f358574461410628fe6455cc327620a7a0f7a66d092ddb103364c77",
-  "source_size": 8239830,
-  "source_txt_sha256": "840241d2f6f864162a6ff00fcbfce264716c1afc0e978704f0d464366184b3e6",
-  "source_txt_size": 5374214,
+  "source_url": "downloads/DarkittenLauncher-1.27.4-source.zip",
+  "source_txt_url": "downloads/DarkittenLauncher-1.27.4-source.txt",
+  "sha256": "8d505ea0072a7d8cf773daf87af517c0f5f58117d1a0d3fb1fc82a19ea26d0d6",
+  "size": 2754971,
+  "source_sha256": "88a812c136fe244723e5b50be7cd398ce0c7734ed936f0de28167d088d5f6a9e",
+  "source_size": 8315795,
+  "source_txt_sha256": "ce19b6698f58007ccc54bffed75bbc2963ff8a11c655fad43d595c48db1f3d22",
+  "source_txt_size": 5387785,
   "pet": {
     "name": "LFELKEEA 桌宠",
     "version": "1.4.7",
