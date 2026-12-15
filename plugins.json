@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-07",
+  "updated": "2026-12-15",
   "api_version": 1,
   "pet_version": "1.4.6",
   "plugins": [
@@ -663,6 +663,80 @@
       "file": "plugins/lfelkeea.self_dev-1.6.5.zip",
       "size": 166787,
       "sha256": "6406cedb20fb6a3c69aef7e33e6fa2a2426005370577aca61c5818d42d77bbf0"
+    },
+    {
+      "id": "lfelkeea.snowluma_manager",
+      "name": "SnowLuma 管理器",
+      "tagline": "下载、启停、更新本机 SnowLuma，打开 WebUI 并查看绑定的 QQ 账号。",
+      "category": "tools",
+      "version": "1.0.0",
+      "author": "LFELKEEA",
+      "description": "一站式管理本机的 SnowLuma：自动扫描设备上已有的实例（包括 D:\\SnowLuma、桌宠目录和 QQ 桥接插件配置过的路径），显示版本、WebUI 端口和绑定的 QQ 账号；可以下载最新发行包到桌宠文件夹、一键更新旧实例（只替换程序文件，保留 config、data 和日志），启动或停止实例、关闭不用的实例回收端口，直接打开对应实例的 WebUI 页面，读取实例配置里的账号信息，并在填写 WebUI 密码后显示在线昵称。所有进程操作都按「node.exe + 实例目录 + index.mjs」精确匹配，不会碰其它 node 进程；停止前会弹确认框。",
+      "api_version": 1,
+      "permissions": [
+        "pet.say",
+        "pet.menu",
+        "settings",
+        "storage"
+      ],
+      "permission_labels": [
+        "让桌宠说话",
+        "在右键菜单中加入入口",
+        "读写插件设置",
+        "读写插件存储"
+      ],
+      "requires": [
+        {
+          "name": "Windows",
+          "version": "10+",
+          "note": "进程枚举、端口查询和隐藏窗口启动依赖 Windows 接口。"
+        },
+        {
+          "name": "桌宠 LFELKEEA",
+          "version": ">=1.4.1",
+          "url": "https://github.com/LFELKEEA/darkitten-launcher/releases",
+          "note": "1.4.1 起支持插件右键菜单，管理面板需要它。"
+        }
+      ],
+      "highlights": [
+        {
+          "label": "实例识别",
+          "value": "自动扫描 + 进程反查"
+        },
+        {
+          "label": "下载与更新",
+          "value": "完整版 / 轻量版"
+        },
+        {
+          "label": "更新方式",
+          "value": "保留 config 与 data"
+        },
+        {
+          "label": "进程控制",
+          "value": "精确匹配，停止前确认"
+        },
+        {
+          "label": "WebUI",
+          "value": "一键打开"
+        },
+        {
+          "label": "账号信息",
+          "value": "离线配置 + 在线昵称"
+        }
+      ],
+      "settings": {
+        "instance_paths": [],
+        "download_dir": "",
+        "edition": "full",
+        "mirror": "auto",
+        "backup_before_update": true,
+        "remember_passwords": false
+      },
+      "bundled": false,
+      "featured": false,
+      "file": "plugins/lfelkeea.snowluma_manager-1.0.0.zip",
+      "size": 33648,
+      "sha256": "c0239aac706345299560e44f75589c2929e9077667cb331d41d7fae6a69e5253"
     },
     {
       "id": "example.hello",
