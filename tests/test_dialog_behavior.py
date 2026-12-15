@@ -159,6 +159,25 @@ class DialogTests(unittest.TestCase):
         self.assertNotEqual(dialog.pos(), start)
         dialog.deleteLater()
 
+    def test_command_palette_constructs_before_input_exists(self) -> None:
+        # 基类构造期间标题栏就会分发事件；此时 input 还没创建，不能崩。
+        from darkitten.ui.command_palette import CommandPalette
+
+        dialog = CommandPalette(
+            None,
+            [
+                {
+                    "id": "download",
+                    "title": "下载",
+                    "subtitle": "打开下载页",
+                    "keywords": "download",
+                }
+            ],
+        )
+        self.assertIsNotNone(dialog.input)
+        self.assertEqual(dialog.list.count(), 1)
+        dialog.deleteLater()
+
     def test_migration_close_goes_background_while_busy(self) -> None:
         from darkitten.ui.migration_dialog import MigrationDialog
 

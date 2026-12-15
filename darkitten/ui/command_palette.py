@@ -129,7 +129,9 @@ class CommandPalette(StyledDialog):
             self.accept()
 
     def eventFilter(self, obj, event) -> bool:
-        if obj is self.input and event.type() == QEvent.KeyPress:
+        # 基类构造时会把标题栏事件送进来，此时 self.input 还没创建。
+        current_input = getattr(self, "input", None)
+        if current_input is not None and obj is current_input and event.type() == QEvent.KeyPress:
             key = event.key()
             if key == Qt.Key_Down:
                 self._move(1)
