@@ -265,6 +265,19 @@ code { font-family: var(--mono); }
 .btn-ghost:hover { background: rgba(255, 255, 255, 0.07); border-color: rgba(255, 255, 255, 0.24); }
 .btn.big { height: 50px; padding: 0 26px; font-size: 14.5px; border-radius: 14px; }
 
+.mirror-hint { margin: 10px 0 0; }
+.mirror-link {
+  display: inline-block;
+  margin-top: 10px;
+  color: var(--muted);
+  font-size: 12px;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: rgba(255, 255, 255, 0.24);
+}
+.mirror-link:hover { color: var(--text); }
+.mirror-link[hidden] { display: none !important; }
+
 main {
   position: relative;
   width: min(var(--max), calc(100% - 48px));

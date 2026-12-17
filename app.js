@@ -24,6 +24,42 @@
     $$(selector).forEach((node) => { node.setAttribute("href", href); });
   }
 
+  function jsdelivrMirror(url) {
+    if (!url) return "";
+    try {
+      const parsed = new URL(url, location.href);
+      const prefix = "/darkitten-launcher/";
+      if (parsed.hostname === "lfelkeea.github.io" && parsed.pathname.startsWith(prefix)) {
+        const rel = parsed.pathname.slice(prefix.length);
+        return "https://cdn.jsdelivr.net/gh/LFELKEEA/darkitten-launcher@gh-pages/" + rel + parsed.search;
+      }
+    } catch (error) {
+      console.warn("镜像地址生成失败", error);
+    }
+    return "";
+  }
+
+  function githubMirror(url) {
+    if (!url) return "";
+    try {
+      const parsed = new URL(url, location.href);
+      if (parsed.hostname === "github.com") {
+        return "https://ghfast.top/" + parsed.href;
+      }
+    } catch (error) {
+      console.warn("镜像地址生成失败", error);
+    }
+    return "";
+  }
+
+  function setMirror(selector, href) {
+    if (!href) return;
+    $$(selector).forEach((node) => {
+      node.setAttribute("href", href);
+      node.hidden = false;
+    });
+  }
+
   let manifest = null;
 
   async function loadManifest() {
@@ -49,6 +85,8 @@
     setHref("[data-source-download]", sourceUrl);
     setHref("[data-update-download]", manifest.download_url);
     setHref("[data-source-txt]", manifest.source_txt_url);
+    setMirror("[data-source-mirror]", jsdelivrMirror(sourceUrl));
+    setMirror("[data-update-mirror]", jsdelivrMirror(manifest.download_url));
 
     const versionInput = $('input[name="version"]', $("#feedbackForm") || document);
     if (versionInput && !versionInput.dataset.touched) versionInput.value = version;
@@ -79,6 +117,7 @@
     setText("[data-pet-size]", formatBytes(pet.size));
     setText("[data-pet-date]", pet.released || "—");
     setHref("[data-pet-download]", pet.download_url);
+    setMirror("[data-pet-mirror]", githubMirror(pet.download_url));
     const link = $("[data-pet-download]");
     if (link && pet.size) {
       link.setAttribute("title", "桌宠完整包 · " + formatBytes(pet.size));
@@ -102,6 +141,7 @@
     setText("[data-agent-date]", agentManifest.released || "—");
     setText("[data-agent-sha]", agentManifest.sha256 || "未提供校验值");
     setHref("[data-agent-download]", agentManifest.download_url);
+    setMirror("[data-agent-mirror]", githubMirror(agentManifest.download_url));
     const link = $("[data-agent-download]");
     if (link && agentManifest.size) {
       link.setAttribute("title", "模组工坊完整包 · " + formatBytes(agentManifest.size));
@@ -340,7 +380,7 @@
 
   const FEEDBACK_EMAIL = "lfel278623@outlook.com";
   const GITHUB_NEW_ISSUE = "https://github.com/LFELKEEA/darkitten-launcher/issues/new";
-  const FEEDBACK_VERSION_FALLBACK = "1.27.5";
+  const FEEDBACK_VERSION_FALLBACK = "1.27.6";
   const KIND_LABELS = {
     bug: "Bug",
     suggestion: "改进建议",
