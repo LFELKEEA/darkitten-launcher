@@ -254,6 +254,35 @@ class SmartCompleteTests(unittest.TestCase):
             )
         fake.install.assert_not_called()
 
+    def test_parallel_folder_copy_imports_every_file(self) -> None:
+        source = self.root / "src"
+        _write_version(source, "A")
+        nested = source / "libraries" / "demo"
+        nested.mkdir(parents=True)
+        for index in range(12):
+            (nested / f"lib{index}.jar").write_bytes(b"x" * (index + 1))
+        progress: list[int] = []
+        with mock.patch.object(
+            local_import, "installation_ready", return_value=True
+        ):
+            result = local_import.import_version_folder(
+                source,
+                self.game,
+                "A",
+                complete=True,
+                threads=4,
+                progress_cb=lambda percent, _message: progress.append(percent),
+            )
+        version_dir = self.game / "versions" / "A"
+        self.assertTrue((version_dir / "A.json").is_file())
+        self.assertTrue((version_dir / "A.jar").is_file())
+        self.assertEqual(len(list(nested.glob("*.jar"))), 12)
+        self.assertEqual(
+            len(list((version_dir / "libraries" / "demo").glob("*.jar"))), 12
+        )
+        self.assertEqual(result.imported_files, 14)
+        self.assertEqual(progress[-1], 100)
+
 
 if __name__ == "__main__":
     unittest.main()

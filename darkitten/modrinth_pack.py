@@ -626,7 +626,7 @@ def import_modrinth_pack(
     cancel = cancel_event or threading.Event()
     loader_installer = loader_installer or install_loader
     download_func = download_func or download_to_file
-    connections = min(6, max(2, max(1, int(threads)) // 2))
+    connections = min(4, max(2, max(1, int(threads)) // 2))
 
     def check_cancel() -> None:
         if cancel.is_set():
@@ -867,7 +867,7 @@ def import_modrinth_pack(
             pending,
             cancel_event=cancel,
             connections=connections,
-            max_workers=min(16, max(2, int(threads))),
+            max_workers=min(24, max(6, int(threads) * 2)),
             progress_cb=progress,
             percent_range=(start_percent, 92),
             log_cb=log,

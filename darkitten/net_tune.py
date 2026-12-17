@@ -45,23 +45,23 @@ _TUNING = {
     "fast": {
         "timeout": 14.0,
         "attempts": 3,
-        "connections": 8,
+        "connections": 12,
         "stall": 12.0,
-        "workers": 16,
+        "workers": 24,
     },
     "normal": {
         "timeout": 12.0,
         "attempts": 3,
-        "connections": 6,
+        "connections": 8,
         "stall": 20.0,
-        "workers": 12,
+        "workers": 18,
     },
     "weak": {
         "timeout": 20.0,
         "attempts": 5,
         "connections": 2,
         "stall": 60.0,
-        "workers": 2,
+        "workers": 3,
     },
     "offline": {
         "timeout": 10.0,

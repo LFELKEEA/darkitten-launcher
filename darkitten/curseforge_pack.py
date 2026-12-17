@@ -672,7 +672,7 @@ def import_curseforge_pack(
             pending,
             cancel_event=cancel,
             connections=connections,
-            max_workers=min(16, max(2, int(threads))),
+            max_workers=min(24, max(6, int(threads) * 2)),
             progress_cb=progress,
             percent_range=(start_percent, 92),
             log_cb=log,

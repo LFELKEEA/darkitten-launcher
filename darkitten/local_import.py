@@ -5,8 +5,10 @@ import json
 import os
 import shutil
 import threading
+import time
 import uuid
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
@@ -1036,62 +1038,107 @@ def import_version_folder(
     done = 0
     imported = imported_bytes = 0
     skipped = 0
+    state_lock = threading.Lock()
+    last_progress = [0.0]
+
+    def advance(relative: str, force: bool = False) -> None:
+        nonlocal done
+        with state_lock:
+            done += 1
+            current = done
+            now = time.monotonic()
+            # 并行复制时每个文件都发一次进度会淹没界面线程，按时间节流。
+            if not force and now - last_progress[0] < 0.08 and current < total_files:
+                return
+            last_progress[0] = now
+        progress(3 + int(45 * current / total_files), f"直接复制 {relative}")
+
+    def copy_version_file(path: Path, relative: str) -> None:
+        nonlocal imported, imported_bytes
+        if cancel.is_set():
+            raise LocalImportError("导入已取消")
+        if path == candidate.json_path:
+            payload = dict(candidate.json_data)
+            payload["id"] = target_id
+            remap = inherits_map or {}
+            jar = str(payload.get("jar") or "")
+            if jar and jar in remap:
+                payload["jar"] = remap[jar]
+            elif jar == candidate.version_id:
+                payload["jar"] = target_id
+            inherit = str(payload.get("inheritsFrom") or "")
+            if inherit and inherit in remap:
+                payload["inheritsFrom"] = remap[inherit]
+            destination = staging / f"{target_id}.json"
+            destination.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        elif candidate.jar_path is not None and path == candidate.jar_path:
+            destination = staging / f"{target_id}.jar"
+            shutil.copy2(path, destination)
+        else:
+            destination = staging / PurePosixPath(relative)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, destination)
+        size = max(0, path.stat().st_size)
+        with state_lock:
+            imported += 1
+            imported_bytes += size
+        advance(relative)
+
+    def merge_shared(path: Path, relative: str) -> None:
+        nonlocal imported, imported_bytes, skipped
+        if cancel.is_set():
+            raise LocalImportError("导入已取消")
+        destination = game_dir / PurePosixPath(relative)
+        if destination.exists():
+            with state_lock:
+                skipped += 1
+        else:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, destination)
+            size = max(0, path.stat().st_size)
+            with state_lock:
+                imported += 1
+                imported_bytes += size
+        advance(relative)
+
+    # 版本文件夹里常见几千个文件，逐个 copy 在 SSD 上也只有几十 MB/s；
+    # 并行复制能吃掉 Windows 文件创建与杀毒扫描的串行开销。
+    file_workers = max(
+        1,
+        min(8, int(threads or 8), max(len(files), len(shared_files), 1)),
+    )
 
     try:
-        for path, relative in files:
-            if cancel.is_set():
-                raise LocalImportError("导入已取消")
-            if path == candidate.json_path:
-                payload = dict(candidate.json_data)
-                payload["id"] = target_id
-                remap = inherits_map or {}
-                jar = str(payload.get("jar") or "")
-                if jar and jar in remap:
-                    payload["jar"] = remap[jar]
-                elif jar == candidate.version_id:
-                    payload["jar"] = target_id
-                inherit = str(payload.get("inheritsFrom") or "")
-                if inherit and inherit in remap:
-                    payload["inheritsFrom"] = remap[inherit]
-                destination = staging / f"{target_id}.json"
-                destination.write_text(
-                    json.dumps(payload, ensure_ascii=False, indent=2),
-                    encoding="utf-8",
-                )
-            elif candidate.jar_path is not None and path == candidate.jar_path:
-                destination = staging / f"{target_id}.jar"
-                shutil.copy2(path, destination)
-            else:
-                destination = staging / PurePosixPath(relative)
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(path, destination)
-            imported += 1
-            imported_bytes += max(0, path.stat().st_size)
-            done += 1
-            progress(
-                3 + int(45 * done / total_files),
-                f"直接复制 {relative}",
-            )
+        if file_workers > 1 and len(files) > 1:
+            with ThreadPoolExecutor(max_workers=file_workers) as pool:
+                futures = [
+                    pool.submit(copy_version_file, path, relative)
+                    for path, relative in files
+                ]
+                for future in futures:
+                    future.result()
+        else:
+            for path, relative in files:
+                copy_version_file(path, relative)
 
         if not (staging / f"{target_id}.json").is_file():
             raise LocalImportError("版本 JSON 复制失败，无法完成导入")
 
-        for path, relative in shared_files:
-            if cancel.is_set():
-                raise LocalImportError("导入已取消")
-            destination = game_dir / PurePosixPath(relative)
-            if destination.exists():
-                skipped += 1
+        if shared_files:
+            if file_workers > 1 and len(shared_files) > 1:
+                with ThreadPoolExecutor(max_workers=file_workers) as pool:
+                    futures = [
+                        pool.submit(merge_shared, path, relative)
+                        for path, relative in shared_files
+                    ]
+                    for future in futures:
+                        future.result()
             else:
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(path, destination)
-                imported += 1
-                imported_bytes += max(0, path.stat().st_size)
-            done += 1
-            progress(
-                3 + int(45 * done / total_files),
-                f"合并 {relative}",
-            )
+                for path, relative in shared_files:
+                    merge_shared(path, relative)
 
         if cancel.is_set():
             raise LocalImportError("导入已取消")

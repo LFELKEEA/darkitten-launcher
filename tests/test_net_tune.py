@@ -83,12 +83,13 @@ class TuningTests(unittest.TestCase):
         self.assertEqual(net_tune.attempts(), 3)
 
         _reset("normal")
-        self.assertEqual(net_tune.connections(8), 6)
+        self.assertEqual(net_tune.connections(8), 8)
+        self.assertEqual(net_tune.connections(32), 8)
         self.assertEqual(net_tune.workers(8), 8)
 
         _reset("weak")
         self.assertEqual(net_tune.connections(8), 2)
-        self.assertEqual(net_tune.workers(8), 2)
+        self.assertEqual(net_tune.workers(8), 3)
         self.assertEqual(net_tune.attempts(), 5)
         self.assertGreaterEqual(net_tune.timeout(), 20.0)
 
@@ -101,8 +102,10 @@ class TuningTests(unittest.TestCase):
         self.assertEqual(net_tune.connections(1), 1)
         # 用户设置里给了 16 线程时，良好网络下不应再被砍到 8 以下。
         self.assertEqual(net_tune.workers(16), 16)
+        self.assertEqual(net_tune.workers(64), 24)
         _reset("normal")
-        self.assertEqual(net_tune.workers(16), 12)
+        self.assertEqual(net_tune.workers(16), 16)
+        self.assertEqual(net_tune.workers(64), 18)
 
 
 class AdaptTests(unittest.TestCase):

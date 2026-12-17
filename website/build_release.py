@@ -595,7 +595,9 @@ def upload_tree(
     for relative, path in files:
         content = base64.b64encode(path.read_bytes()).decode("ascii")
         blob: dict = {}
-        for attempt in range(3):
+        # GitHub 偶发 502/503，短重试不够；退避到十几秒再试，避免整次发布白做。
+        delays = (2, 5, 10, 20)
+        for attempt in range(len(delays) + 1):
             try:
                 blob = gh_api(
                     gh, f"repos/{full}/git/blobs", "POST",
@@ -603,9 +605,9 @@ def upload_tree(
                 )
                 break
             except SystemExit:
-                if attempt == 2:
+                if attempt == len(delays):
                     raise
-                time.sleep(2)
+                time.sleep(delays[attempt])
         entries.append(
             {"path": relative, "mode": "100644", "type": "blob", "sha": blob["sha"]}
         )

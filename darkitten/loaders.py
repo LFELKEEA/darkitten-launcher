@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .config import APP_DIR
+from . import net_tune
 from .installer import (
     BMCL_MAVEN,
     InstallCancelled,
@@ -654,7 +655,7 @@ def _preseed_libraries(
             log_cb(f"依赖预下载失败：{path}（{exc}）")
             return False
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=net_tune.workers(16)) as pool:
         futures = [pool.submit(task, lib) for lib in libs]
         try:
             for future in as_completed(futures):

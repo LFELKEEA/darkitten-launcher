@@ -250,7 +250,7 @@ class Installer:
         self.log_cb = log_cb or (lambda m: None)
         self.cancel_event = cancel_event or threading.Event()
         self.threads = max(1, min(16, int(threads)))
-        self.segments = min(12, max(3, self.threads))
+        self.segments = min(16, max(3, self.threads))
 
         self._last_percent = 0
         self._last_emit = 0.0
@@ -572,7 +572,9 @@ class Installer:
             return 1
         if size < 4 * 1024 * 1024:
             return min(segments, 2)
-        return min(segments, 4)
+        if size < 16 * 1024 * 1024:
+            return min(segments, 4)
+        return min(segments, 6)
 
     def _install_libraries(self, resolved: ResolvedVersion, verify: bool = False) -> None:
         arts = active_library_artifacts(resolved)
@@ -664,7 +666,7 @@ class Installer:
         if total:
             with ThreadPoolExecutor(
                 max_workers=net_tune.workers(
-                    max(4, min(20, self.threads + 4))
+                    max(4, min(28, self.threads + 8))
                 )
             ) as pool:
                 futures = [pool.submit(worker, art) for art in all_arts]
@@ -824,7 +826,7 @@ class Installer:
             self.log(f"需要下载 {len(tasks)} 个资源文件")
             with ThreadPoolExecutor(
                 max_workers=net_tune.workers(
-                    max(4, min(32, self.threads * 3))
+                    max(8, min(48, self.threads * 4))
                 )
             ) as pool:
                 futures = [pool.submit(worker, task) for task in tasks]
