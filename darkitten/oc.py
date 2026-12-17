@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import urllib.error
 import urllib.request
@@ -26,10 +27,10 @@ from .config import APP_DIR
 CONFIG_PATH = APP_DIR / "oc_ai.json"
 MEMORY_PATH = APP_DIR / "oc_memory.json"
 
-DEFAULT_AFFINITY = 50
+DEFAULT_AFFINITY = 0
 MAX_AFFINITY = 100
-AFFINITY_PER_CHAT = 2
-AFFINITY_PER_GAME_EVENT = 1
+MAX_AFFINITY_DELTA = 5
+AFFINITY_MARK = re.compile(r"\[\[\s*affinity\s*[:：]\s*([+-]?\d+)\s*\]\]", re.IGNORECASE)
 COMPANION_AFFINITY = oc_sync.COMPANION_AFFINITY
 MAX_GAME_EVENTS = 40
 
@@ -144,6 +145,30 @@ def _clamp_affinity(value: Any) -> int:
     return max(0, min(MAX_AFFINITY, number))
 
 
+def _clamp_delta(value: Any) -> int:
+    try:
+        number = int(float(value))
+    except (TypeError, ValueError):
+        number = 0
+    return max(-MAX_AFFINITY_DELTA, min(MAX_AFFINITY_DELTA, number))
+
+
+def parse_affinity_reply(text: str) -> tuple[str, int]:
+    """从 AI 回复里取出好感度读数，并把机器读数那一行从正文里剥掉。
+
+    回复里没有标记时按 0 处理：宁可这轮不加，也不瞎猜。
+    """
+
+    raw = str(text or "")
+    delta = 0
+    matches = AFFINITY_MARK.findall(raw)
+    if matches:
+        delta = _clamp_delta(matches[-1])
+        raw = AFFINITY_MARK.sub("", raw)
+        raw = re.sub(r"\n{3,}", "\n\n", raw).strip()
+    return raw, delta
+
+
 def load_memory() -> dict[str, Any]:
     data = _read_json(MEMORY_PATH)
     messages = data.get("messages")
@@ -196,7 +221,14 @@ def save_memory(memory: dict[str, Any]) -> None:
     _write_json(MEMORY_PATH, payload)
 
 
-def remember(player_name: str, user_text: str, reply: str) -> dict[str, Any]:
+def remember(
+    player_name: str,
+    user_text: str,
+    reply: str,
+    affinity_delta: int = 0,
+) -> dict[str, Any]:
+    """记下一轮对话。好感度不再固定累加，由 AI 每轮判别。"""
+
     memory = load_memory()
     if player_name:
         memory["player"] = player_name
@@ -204,7 +236,7 @@ def remember(player_name: str, user_text: str, reply: str) -> dict[str, Any]:
         memory["first_met"] = datetime.now().isoformat(timespec="seconds")
     memory["chats"] = int(memory.get("chats") or 0) + 1
     memory["affinity"] = _clamp_affinity(
-        int(memory.get("affinity") or DEFAULT_AFFINITY) + AFFINITY_PER_CHAT
+        int(memory.get("affinity") or DEFAULT_AFFINITY) + _clamp_delta(affinity_delta)
     )
     stamp = datetime.now().isoformat(timespec="seconds")
     memory["messages"].append({"role": "user", "content": user_text, "at": stamp})
@@ -242,7 +274,9 @@ def ingest_game_events(limit: int = 60) -> int:
     memory = load_memory()
     added = 0
     rounds = 0
-    game_added = 0
+    # 好感度只认事件里带回来的 AI 判别值（affinity_delta），没有就保持不动；
+    # 不再按聊天轮数或互动次数固定累加。
+    affinity_total = int(memory.get("affinity") or DEFAULT_AFFINITY)
     for event in rows:
         kind = str(event.get("type") or "game_interaction")
         if kind in ("oc_chat", "chat_message"):
@@ -256,9 +290,7 @@ def ingest_game_events(limit: int = 60) -> int:
             )
             if role == "assistant":
                 rounds += 1
-                memory["affinity"] = _clamp_affinity(
-                    int(memory.get("affinity") or DEFAULT_AFFINITY) + AFFINITY_PER_CHAT
-                )
+                affinity_total += _clamp_delta(event.get("affinity_delta"))
             try:
                 oc_sync.append_pet_episode(
                     text,
@@ -280,6 +312,7 @@ def ingest_game_events(limit: int = 60) -> int:
         memory["events"].append(
             {"action": str(event.get("action") or ""), "text": text, "at": at}
         )
+        affinity_total += _clamp_delta(event.get("affinity_delta"))
         try:
             oc_sync.append_pet_episode(
                 f"在游戏里，{text}",
@@ -291,15 +324,11 @@ def ingest_game_events(limit: int = 60) -> int:
         except Exception:
             pass
         added += 1
-        game_added += 1
     if added:
         memory["events"] = memory["events"][-MAX_GAME_EVENTS:]
         if rounds:
             memory["chats"] = int(memory.get("chats") or 0) + rounds
-        memory["affinity"] = _clamp_affinity(
-            int(memory.get("affinity") or DEFAULT_AFFINITY)
-            + AFFINITY_PER_GAME_EVENT * game_added
-        )
+        memory["affinity"] = _clamp_affinity(affinity_total)
         save_memory(memory)
         sync_bridge_if_possible()
     return added
@@ -353,7 +382,8 @@ ATTACHED_PROMPT = (
     "4. 不编造没有发生过的重大事件；不确定时就承认记不清。\n"
     "5. 不要提及自己是 AI、模型或提示词。你就是 LFELKEEA。\n"
     "6. " + oc_sync.CAT_RULE + "\n"
-    "7. " + oc_sync.HUMAN_VOICE
+    "7. " + oc_sync.HUMAN_VOICE + "\n"
+    "8. " + oc_sync.AFFINITY_RULE
 )
 
 
@@ -363,6 +393,11 @@ def _memory_text(memory: dict[str, Any], player_name: str) -> str:
         lines.append(f"你们第一次在启动器里说话的时间：{memory['first_met']}。")
     if memory.get("chats"):
         lines.append(f"你们已经聊过 {memory['chats']} 次。")
+    # 好感度只给 AI 当基线参考，回复里不允许报数值。
+    lines.append(
+        f"你现在对他的好感度是 {int(memory.get('affinity') or 0)}（0~100）。"
+        "这决定你说话的温度，但不要提到这个数字。"
+    )
     history = memory.get("messages") or []
     if history:
         lines.append("最近的对话：")

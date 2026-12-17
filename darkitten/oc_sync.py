@@ -46,6 +46,14 @@ HUMAN_VOICE = (
     "也不解释自己怎么想、怎么记。可以停顿、省略、改口，但别每句都加「嗯」「呢」「啦」；"
     "少用感叹号。记得的事像顺口提起，别写「根据我的记忆」「你之前说过（原话）」。"
 )
+# 好感度由 AI 判别：回复最后带一行机器读数，三端统一解析。
+# 启动器、桌宠、模组都从共享规则里拿到这一条，格式保持一致。
+AFFINITY_RULE = (
+    "好感度：读完玩家这句话，判断它让你更亲近还是更疏远，然后在回复的最后单独一行写"
+    "[[affinity:+N]]（N 是 0 到 5 的整数）。正常闲聊 +1~+2，让你开心 +3~+5，"
+    "被冒犯或冷落写负数 -3~-5，没感觉写 0。这一行是给系统读的，"
+    "不要在正文里提到它，也不要向玩家解释或报出具体数值。"
+)
 STYLE_FALLBACK = [CAT_RULE, HUMAN_VOICE]
 
 GAME_ACTIONS = {
@@ -222,6 +230,8 @@ def shared_style() -> dict[str, list[str]]:
         voice.insert(0, CAT_RULE)
     if "像真人" not in joined and "客服腔" not in joined:
         voice.append(HUMAN_VOICE)
+    if "[[affinity:" not in joined:
+        rules.append(AFFINITY_RULE)
     return {"voice": voice, "rules": rules}
 
 

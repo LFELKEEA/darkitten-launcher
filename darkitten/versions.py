@@ -991,3 +991,18 @@ def check_installation(
             missing.append("资源索引损坏")
 
     return missing
+
+
+def installation_ready(
+    game_dir: Path, version_id: str, check_assets: bool = True
+) -> bool:
+    """纯本地检查版本是否已经完整，不发任何网络请求。
+
+    导入本地版本包时先跑一遍：已经完整的包直接落到 versions 目录，
+    不再走 Installer 的测速与补全流程，弱网下也不会白等。
+    """
+    try:
+        resolved = resolve_version(game_dir, version_id)
+        return not check_installation(game_dir, resolved, check_assets=check_assets)
+    except Exception:
+        return False

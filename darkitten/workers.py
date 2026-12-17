@@ -34,7 +34,12 @@ from .packs import (
 from .modrinth_pack import import_modrinth_pack
 from .curseforge_pack import import_curseforge_pack
 from .version_zip import import_version_zip
-from .local_import import import_version_folder, install_local_contents
+from .local_import import (
+    ContainerItem,
+    import_container,
+    import_version_folder,
+    install_local_contents,
+)
 from .migration import (
     MigrationCancelled,
     MigrationError,
@@ -85,6 +90,14 @@ from .mod_agent import (
     download_mod_agent,
     fetch_mod_agent_release,
     install_mod_agent,
+)
+from .companion import (
+    CompanionRelease,
+    InstallPlan,
+    TargetVersion,
+    build_plan,
+    fetch_companion_release,
+    install_plan,
 )
 from .updater import check_for_update, download_update, prepare_update
 from .sakura import (
@@ -1193,6 +1206,64 @@ class VersionZipImportWorker(QObject):
                 ),
                 result.version_id,
             )
+
+
+class ContainerImportWorker(QObject):
+    """批量导入一个文件夹里的多个版本文件夹 / 版本 ZIP。"""
+
+    progress = Signal(int, str)
+    log_line = Signal(str)
+    finished = Signal(bool, str, object)
+
+    def __init__(
+        self,
+        items: list[ContainerItem],
+        game_dir: Path,
+        *,
+        complete: bool = True,
+        isolated: bool = True,
+        source: str = "official",
+        threads: int = 8,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.items = list(items)
+        self.game_dir = Path(game_dir)
+        self.complete = bool(complete)
+        self.isolated = bool(isolated)
+        self.source = source
+        self.threads = max(1, min(16, int(threads)))
+        self.cancel_event = threading.Event()
+
+    def start(self) -> None:
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+
+    def _run(self) -> None:
+        try:
+            result = import_container(
+                self.items,
+                self.game_dir,
+                complete=self.complete,
+                isolated=self.isolated,
+                source=self.source,
+                threads=self.threads,
+                progress_cb=lambda p, m: self.progress.emit(p, m),
+                log_cb=lambda m: self.log_line.emit(m),
+                cancel_event=self.cancel_event,
+            )
+        except Exception as exc:
+            if self.cancel_event.is_set():
+                self.finished.emit(False, "导入已取消", None)
+            else:
+                self.finished.emit(False, str(exc), None)
+        else:
+            message = f"已导入 {len(result.imported)} 个版本"
+            if result.errors:
+                message += f"，{len(result.errors)} 个失败"
+            self.finished.emit(bool(result.imported), message, result)
 
 
 class LocalContentImportWorker(QObject):
@@ -3596,3 +3667,95 @@ class AIDiagnosisApplyWorker(QObject):
             safe_emit(self.finished, [], str(exc))
         else:
             safe_emit(self.finished, results, "")
+
+
+class CompanionManifestWorker(QObject):
+    ready = Signal(object, str)
+
+    def __init__(self, url: str, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.url = str(url)
+
+    def start(self) -> None:
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self) -> None:
+        try:
+            release = fetch_companion_release(self.url)
+        except Exception as exc:
+            safe_emit(self.ready, None, str(exc))
+        else:
+            safe_emit(self.ready, release, "")
+
+
+class CompanionPlanWorker(QObject):
+    ready = Signal(object, str)
+
+    def __init__(
+        self,
+        target: TargetVersion,
+        release: CompanionRelease | None,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.target = target
+        self.release = release
+
+    def start(self) -> None:
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self) -> None:
+        try:
+            plan = build_plan(self.target, self.release)
+        except Exception as exc:
+            safe_emit(self.ready, None, str(exc))
+        else:
+            safe_emit(self.ready, plan, "")
+
+
+class CompanionInstallWorker(QObject):
+    progress = Signal(int, str)
+    finished = Signal(bool, str, str)
+
+    def __init__(
+        self,
+        plan: InstallPlan,
+        threads: int = 8,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.plan = plan
+        self.threads = max(1, min(8, int(threads)))
+        self.cancel_event = threading.Event()
+
+    def start(self) -> None:
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+
+    def _run(self) -> None:
+        try:
+            report = install_plan(
+                self.plan,
+                progress_cb=lambda percent, message: safe_emit(
+                    self.progress, max(0, min(100, int(percent))), message
+                ),
+                cancel_event=self.cancel_event,
+                threads=self.threads,
+            )
+        except DownloadCancelled:
+            safe_emit(self.finished, False, "伴侣模组安装已取消", "")
+        except Exception as exc:
+            safe_emit(self.finished, False, str(exc), "")
+        else:
+            problems: list[str] = []
+            try:
+                from .companion import verify
+
+                problems = verify(self.plan.target.mods_dir, self.plan.release)
+            except Exception:
+                problems = []
+            detail = "\n".join(problems)
+            message = report.message if report.installed or report.errors else "所有项目都已就绪"
+            safe_emit(self.finished, report.ok, message, detail)

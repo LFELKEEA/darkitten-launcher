@@ -10,7 +10,7 @@ from typing import Any, Callable
 from .installer import Installer
 from .packs import human_size, normalize_version_id
 from .paths import version_game_dir
-from .versions import detect_loader, version_json_path
+from .versions import detect_loader, installation_ready, version_json_path
 from .zip_extract import (
     DEFAULT_EXTRACT_THREADS,
     ExtractJob,
@@ -471,6 +471,7 @@ def import_version_zip(
     source: str = "official",
     threads: int = 8,
     installer: Any | None = None,
+    inherits_map: dict[str, str] | None = None,
     progress_cb: ProgressCallback | None = None,
     log_cb: LogCallback | None = None,
     cancel_event: threading.Event | None = None,
@@ -546,8 +547,15 @@ def import_version_zip(
     else:
         data = dict(candidate.json_data)
         data["id"] = version_id
-        if str(data.get("jar") or "") == candidate.version_id:
+        remap = inherits_map or {}
+        jar = str(data.get("jar") or "")
+        if jar and jar in remap:
+            data["jar"] = remap[jar]
+        elif jar == candidate.version_id:
             data["jar"] = version_id
+        inherit = str(data.get("inheritsFrom") or "")
+        if inherit and inherit in remap:
+            data["inheritsFrom"] = remap[inherit]
         json_destination.parent.mkdir(parents=True, exist_ok=True)
         json_destination.write_text(
             json.dumps(data, ensure_ascii=False, indent=2),
@@ -594,7 +602,12 @@ def import_version_zip(
         + (f"，跳过 {skipped} 个已存在文件" if skipped else "")
     )
 
-    if complete:
+    if complete and installation_ready(game_dir, version_id):
+        # 包内已带齐 jar、依赖库和资源文件：只做本地校验，
+        # 不发起测速或补全下载，避免弱网下导入被网络拖住。
+        progress(99, "版本文件已完整，无需联网补齐")
+        log("包内文件已完整，跳过联网补齐")
+    elif complete:
         progress(56, "补齐原版、依赖库与资源文件…")
 
         def mapped_progress(percent: int, message: str) -> None:

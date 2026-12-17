@@ -29,6 +29,22 @@ from .downloader import download_to_file
 from .updater import sha256_file
 
 BRIDGE_FILE = APP_DIR / "bridge.json"
+
+
+def _descriptor_paths() -> list[Path]:
+    """联动桥描述文件要写的位置。
+
+    安装版目录形如 D:\\Darkitten Launcher\\DarkittenLauncher，工坊的旧版本只在
+    外层目录找 bridge.json，所以父目录再写一份兜底；源码运行时保持只写自己目录。
+    """
+
+    paths = [BRIDGE_FILE]
+    if APP_DIR.name.lower() == "darkittenlauncher":
+        parent = APP_DIR.parent / "bridge.json"
+        if parent != BRIDGE_FILE:
+            paths.append(parent)
+    return paths
+
 LEARN_DIR = APP_DIR / "learn"
 USER_AGENT = f"DarkittenLauncher/{APP_VERSION} (bridge)"
 SITE = "https://lfelkeea.github.io/darkitten-launcher/"
@@ -148,10 +164,11 @@ class BridgeServer:
                 server.server_close()
             except Exception:
                 pass
-        try:
-            BRIDGE_FILE.unlink(missing_ok=True)
-        except OSError:
-            pass
+        for path in _descriptor_paths():
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def descriptor(self) -> dict:
         return {
@@ -169,13 +186,14 @@ class BridgeServer:
         }
 
     def _write_descriptor(self) -> None:
-        try:
-            BRIDGE_FILE.write_text(
-                json.dumps(self.descriptor(), ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-        except OSError:
-            pass
+        payload = None
+        for path in _descriptor_paths():
+            try:
+                if payload is None:
+                    payload = json.dumps(self.descriptor(), ensure_ascii=False, indent=2)
+                path.write_text(payload, encoding="utf-8")
+            except OSError:
+                pass
 
     # ------------------------------------------------------------------
     # 业务实现（都在 HTTP 线程里执行，不碰 Qt 控件）

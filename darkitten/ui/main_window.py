@@ -2316,7 +2316,8 @@ class MainWindow(QWidget):
     # OC：右键菜单、审判战与对话
 
     def open_oc_menu(self, global_pos=None) -> None:
-        from .. import judgement
+        from .. import companion as companion_mod
+        from .. import judgement, oc
 
         state = judgement.load_state()
         reward = judgement.active_persona(state)
@@ -2326,6 +2327,10 @@ class MainWindow(QWidget):
         if reward:
             status = menu.addAction(judgement.REWARDS[reward]["name"])
             status.setEnabled(False)
+        # 好感度在这里也给一行，不用打开对话窗才看得到。
+        affinity = max(0, min(oc.MAX_AFFINITY, int(oc.load_memory().get("affinity") or 0)))
+        affinity_action = menu.addAction(f"好感度：{affinity} / {oc.MAX_AFFINITY}")
+        affinity_action.setEnabled(False)
         menu.addSeparator()
         battle = menu.addAction("进入审判战")
         battle.triggered.connect(self.open_judgement_dialog)
@@ -2334,6 +2339,15 @@ class MainWindow(QWidget):
         chat.triggered.connect(self.open_oc_chat)
         if not judgement.has_any(state):
             chat.setToolTip("先在困难模式的审判战里带回一件信物")
+        menu.addSeparator()
+        companion = menu.addAction("下载伴侣模组")
+        if companion_mod.unlocked(affinity, bool(self.config.developer_unlocked)):
+            companion.setToolTip("把 LFELKEEA 装进 1.21.11 的 Fabric 版本")
+        else:
+            companion.setToolTip(
+                f"好感度达到 {companion_mod.MIN_AFFINITY} 后解锁"
+            )
+        companion.triggered.connect(self.open_companion_dialog)
         menu.addSeparator()
         config = menu.addAction("AI 接口设置")
         config.triggered.connect(self.open_oc_config)
@@ -2381,6 +2395,11 @@ class MainWindow(QWidget):
         from .oc_dialog import OCConfigDialog
 
         OCConfigDialog(self).exec()
+
+    def open_companion_dialog(self) -> None:
+        from .companion_dialog import CompanionDialog
+
+        CompanionDialog(self, self).exec()
 
     # ------------------------------------------------------------------
     # 快捷命令 / 开发者反馈提醒
@@ -2817,6 +2836,14 @@ class MainWindow(QWidget):
                 return
             if info.kind == "modpack":
                 self.open_pack_import(info.path)
+                return
+            if info.kind == "container":
+                from .container_import_dialog import ContainerImportDialog
+
+                dialog = ContainerImportDialog(self, info)
+                dialog.exec()
+                if dialog.imported_version:
+                    self.select_version(dialog.imported_version)
                 return
             if info.kind == "version_zip":
                 self.open_version_import(info.path)

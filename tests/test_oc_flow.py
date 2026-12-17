@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import time
 import unittest
 import urllib.parse
 from pathlib import Path
@@ -16,6 +17,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from PySide6.QtCore import QUrl  # noqa: E402
+from PySide6.QtNetwork import QTcpSocket  # noqa: E402
 from PySide6.QtWidgets import QApplication, QWidget  # noqa: E402
 
 from darkitten import judgement  # noqa: E402
@@ -80,8 +82,10 @@ class FlowTests(unittest.TestCase):
         self.assertIn("url", self.captured)
 
         parsed = QUrl(self.captured["url"])
-        self.assertEqual(parsed.scheme(), "file")
-        self.assertTrue(parsed.path().endswith("judgement-lfelkeea.html"))
+        # 页面由本地 HTTP 服务提供：file:// 在部分浏览器里会停在开始页。
+        self.assertEqual(parsed.scheme(), "http")
+        self.assertEqual(parsed.host(), "127.0.0.1")
+        self.assertEqual(parsed.path(), "/")
         query = urllib.parse.parse_qs(parsed.query())
         callback = (query.get("cb") or [""])[0]
         token = (query.get("token") or [""])[0]
@@ -133,6 +137,66 @@ class FlowTests(unittest.TestCase):
         self.assertFalse(dialog._playing)
         self.assertIsNone(dialog._server)
         dialog.close()
+
+
+class ResultServerHttpTests(unittest.TestCase):
+    """本地服务必须能返回页面，否则浏览器会停在开始页。"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._app = QApplication.instance() or QApplication([])
+
+    def setUp(self) -> None:
+        self.server = oc_dialog.ResultServer()
+        self.assertTrue(self.server.start())
+        self.port = self.server.port
+
+    def tearDown(self) -> None:
+        self.server.stop()
+        self.server.deleteLater()
+
+    def _request(self, target: str, timeout: float = 5.0) -> bytes:
+        sock = QTcpSocket()
+        sock.connectToHost("127.0.0.1", self.port)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            QApplication.processEvents()
+            if sock.state() == QTcpSocket.ConnectedState:
+                break
+            sock.waitForConnected(50)
+        self.assertEqual(sock.state(), QTcpSocket.ConnectedState)
+        payload = (
+            f"GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii")
+        sock.write(payload)
+        chunks = bytearray()
+        while time.time() < deadline:
+            QApplication.processEvents()
+            if sock.bytesAvailable():
+                chunks.extend(bytes(sock.readAll()))
+            if sock.state() == QTcpSocket.UnconnectedState:
+                if sock.bytesAvailable():
+                    chunks.extend(bytes(sock.readAll()))
+                break
+            sock.waitForReadyRead(30)
+        sock.abort()
+        return bytes(chunks)
+
+    def test_index_serves_html(self) -> None:
+        raw = self._request("/")
+        head, _, body = raw.partition(b"\r\n\r\n")
+        self.assertTrue(head.startswith(b"HTTP/1.1 200"), head[:80])
+        self.assertIn(b"text/html", head)
+        self.assertIn(b"<", body[:200])
+
+    def test_result_rejects_bad_token(self) -> None:
+        raw = self._request("/result?token=wrong")
+        self.assertTrue(raw.startswith(b"HTTP/1.1 403"), raw[:80])
+
+    def test_result_accepts_token(self) -> None:
+        raw = self._request("/result?token=" + self.server.token + "&route=mercy")
+        self.assertTrue(raw.startswith(b"HTTP/1.1 204"), raw[:80])
 
 
 if __name__ == "__main__":

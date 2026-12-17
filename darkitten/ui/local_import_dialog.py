@@ -55,7 +55,8 @@ class LocalImportDialog(StyledDialog):
 
         intro = QLabel(
             "把文件直接拖进来。Mod 会原样复制到 mods；材质和光影保持 ZIP 让游戏直接读取；"
-            "版本文件夹会直接搬进 versions；整合包和服务端会转到各自的专属导入流程。"
+            "版本文件夹会直接搬进 versions；文件夹里装着多个版本或版本包时会逐个导入；"
+            "整合包和服务端会转到各自的专属导入流程。"
         )
         intro.setObjectName("DialogText")
         intro.setWordWrap(True)
@@ -141,7 +142,7 @@ class LocalImportDialog(StyledDialog):
         self.name_hint.setObjectName("Tiny")
         self.name_hint.setWordWrap(True)
         version_layout.addWidget(self.name_hint)
-        self.complete = QCheckBox("自动补齐依赖库和资源文件（需要联网）")
+        self.complete = QCheckBox("缺少依赖库或资源文件时联网补齐（包内完整时不联网）")
         self.complete.setChecked(True)
         version_layout.addWidget(self.complete)
         self.version_options.setVisible(False)
@@ -231,7 +232,11 @@ class LocalImportDialog(StyledDialog):
             self._show_error(str(exc))
             return
 
-        special = [info for info in infos if info.kind in ("server", "modpack", "version_zip")]
+        special = [
+            info
+            for info in infos
+            if info.kind in ("server", "modpack", "version_zip", "container")
+        ]
         if special:
             if len(infos) != 1:
                 self._show_error("专属导入包一次只能处理一个。")

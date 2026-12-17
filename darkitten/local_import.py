@@ -11,9 +11,9 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
 from .paths import version_game_dir
-from .packs import PackError, human_size, normalize_version_id
-from .version_zip import VersionZipError, inspect_version_zip
-from .versions import version_json_path
+from .packs import PackError, human_size, normalize_version_id, unique_version_id
+from .version_zip import VersionZipError, inspect_version_zip, import_version_zip
+from .versions import installation_ready, version_json_path
 
 ProgressCallback = Callable[[int, str], None]
 LogCallback = Callable[[str], None]
@@ -914,6 +914,7 @@ def import_version_folder(
     source: str = "official",
     threads: int = 8,
     installer: Any | None = None,
+    inherits_map: dict[str, str] | None = None,
     progress_cb: ProgressCallback | None = None,
     log_cb: LogCallback | None = None,
     cancel_event: threading.Event | None = None,
@@ -953,8 +954,15 @@ def import_version_folder(
             if path == candidate.json_path:
                 payload = dict(candidate.json_data)
                 payload["id"] = target_id
-                if str(payload.get("jar") or "") == candidate.version_id:
+                remap = inherits_map or {}
+                jar = str(payload.get("jar") or "")
+                if jar and jar in remap:
+                    payload["jar"] = remap[jar]
+                elif jar == candidate.version_id:
                     payload["jar"] = target_id
+                inherit = str(payload.get("inheritsFrom") or "")
+                if inherit and inherit in remap:
+                    payload["inheritsFrom"] = remap[inherit]
                 destination = staging / f"{target_id}.json"
                 destination.write_text(
                     json.dumps(payload, ensure_ascii=False, indent=2),
@@ -1002,7 +1010,12 @@ def import_version_folder(
             f"文件夹已直接放进 versions/{target_id}"
             + (f"，跳过 {skipped} 个已有依赖文件" if skipped else "")
         )
-        if complete:
+        if complete and installation_ready(game_dir, target_id):
+            # 文件夹里已经带齐依赖库和资源文件：纯本地放置即可，
+            # 不进入 Installer 的测速与补全流程。
+            progress(99, "版本文件已完整，无需联网补齐")
+            log("包内文件已完整，跳过联网补齐")
+        elif complete:
             progress(50, "补齐依赖库与资源文件…")
 
             def mapped_progress(percent: int, message: str) -> None:
@@ -1040,6 +1053,195 @@ def import_version_folder(
 
 
 # ---------------------------------------------------------------------------
+# 多版本合集：一个文件夹里装着多个版本文件夹或版本 ZIP
+
+@dataclass
+class ContainerItem:
+    path: Path
+    kind: str  # version_folder / version_zip
+    title: str
+    detail: str = ""
+    version_id: str = ""
+    candidate_json: str = ""
+    json_member: str = ""
+
+
+@dataclass
+class ContainerImportResult:
+    imported: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    skipped: list[str] = field(default_factory=list)
+
+
+def _zip_container_items(source: Path) -> list[ContainerItem]:
+    """扫顶层 *.zip，把像版本包的文件展开成条目；其他 ZIP 直接忽略。"""
+    items: list[ContainerItem] = []
+    try:
+        children = sorted(source.iterdir(), key=lambda item: item.name.lower())
+    except OSError:
+        return items
+    for child in children:
+        if not child.is_file() or child.suffix.lower() != ".zip":
+            continue
+        try:
+            info = inspect_version_zip(child)
+        except VersionZipError:
+            continue
+        except Exception:
+            continue
+        for candidate in info.candidates:
+            items.append(
+                ContainerItem(
+                    path=child,
+                    kind="version_zip",
+                    title=candidate.version_id,
+                    detail=(
+                        f"ZIP · {candidate.layout_label} · "
+                        f"{candidate.total_files} 个文件"
+                    ),
+                    version_id=candidate.version_id,
+                    json_member=candidate.json_member,
+                )
+            )
+    return items
+
+
+def _version_folder_item(folder: Path, candidate: VersionFolderCandidate) -> ContainerItem:
+    return ContainerItem(
+        path=folder,
+        kind="version_folder",
+        title=candidate.version_id,
+        detail=f"{candidate.layout_label} · {candidate.total_files} 个文件",
+        version_id=candidate.version_id,
+        candidate_json=str(candidate.json_path),
+    )
+
+
+def import_container(
+    items: list[ContainerItem],
+    game_dir: Path | str,
+    *,
+    complete: bool = True,
+    isolated: bool = True,
+    source: str = "official",
+    threads: int = 8,
+    progress_cb: ProgressCallback | None = None,
+    log_cb: LogCallback | None = None,
+    cancel_event: threading.Event | None = None,
+) -> ContainerImportResult:
+    """把多个版本文件夹 / 版本 ZIP 逐个放进 versions，重名自动加序号。
+
+    每个条目都走纯文件系统解压与复制；只有包内缺少依赖库或资源文件、
+    且用户勾选了自动补齐时才会联网。
+    """
+    game_dir = Path(game_dir)
+    if not items:
+        raise LocalImportError("没有可以导入的版本")
+    progress = progress_cb or (lambda _p, _m: None)
+    log = log_cb or (lambda _m: None)
+    cancel = cancel_event or threading.Event()
+    result = ContainerImportResult()
+    total = len(items)
+
+    used: set[str] = set()
+
+    def reserve(base: str) -> str:
+        candidate = unique_version_id(game_dir, base)
+        if candidate.lower() not in used:
+            used.add(candidate.lower())
+            return candidate
+        index = 2
+        while True:
+            suffix = f"-{index}"
+            trimmed = candidate[: 64 - len(suffix)].rstrip(" .") or "DKL-Pack"
+            value = trimmed + suffix
+            if value.lower() not in used:
+                used.add(value.lower())
+                return value
+            index += 1
+
+    # 先为每个条目预留目标名，再做继承映射：原版因重名改成 1.21.11-2 时，
+    # 同一批里的 Fabric 配置会跟着把 inheritsFrom / jar 指到新名字。
+    targets: list[str] = []
+    for item in items:
+        try:
+            targets.append(reserve(item.version_id or item.path.stem))
+        except Exception:
+            targets.append("")
+    remap: dict[str, str] = {}
+    for item, target in zip(items, targets):
+        if target and item.version_id and item.version_id != target:
+            remap[item.version_id] = target
+
+    for index, item in enumerate(items):
+        if cancel.is_set():
+            raise LocalImportError("导入已取消")
+        base = int(100 * index / total)
+        span = max(1, int(100 / total))
+
+        def mapped(value: int, message: str, base=base, span=span) -> None:
+            progress(
+                min(99, base + int(span * max(0, min(100, value)) / 100)),
+                message,
+            )
+
+        target = targets[index]
+        if not target:
+            result.errors.append(f"{item.title}: 无法生成导入名称")
+            continue
+        log(f"[{index + 1}/{total}] {item.title} → versions/{target}")
+        try:
+            if item.kind == "version_folder":
+                import_version_folder(
+                    item.path,
+                    game_dir,
+                    target,
+                    candidate_json=item.candidate_json,
+                    complete=complete,
+                    source=source,
+                    threads=threads,
+                    inherits_map=remap,
+                    progress_cb=mapped,
+                    log_cb=log,
+                    cancel_event=cancel,
+                )
+            elif item.kind == "version_zip":
+                import_version_zip(
+                    item.path,
+                    game_dir,
+                    target,
+                    candidate_json=item.json_member,
+                    overwrite=False,
+                    resume=False,
+                    isolated=isolated,
+                    complete=complete,
+                    source=source,
+                    threads=threads,
+                    inherits_map=remap,
+                    progress_cb=mapped,
+                    log_cb=log,
+                    cancel_event=cancel,
+                )
+            else:
+                result.skipped.append(item.title)
+                continue
+        except Exception as exc:
+            if cancel.is_set():
+                raise LocalImportError("导入已取消") from exc
+            result.errors.append(f"{item.title}: {exc}")
+            log(f"{item.title} 导入失败：{exc}")
+            continue
+        result.imported.append(target)
+
+    progress(100, f"批量导入完成：{len(result.imported)} 个版本")
+    log(
+        f"批量导入完成：成功 {len(result.imported)} 个"
+        + (f"，失败 {len(result.errors)} 个" if result.errors else "")
+    )
+    return result
+
+
+# ---------------------------------------------------------------------------
 # 统一识别
 
 @dataclass
@@ -1051,6 +1253,7 @@ class LocalImportInfo:
     detail: str
     version_folder: VersionFolderInfo | None = None
     content_plan: ContentPlan | None = None
+    container_items: list[ContainerItem] = field(default_factory=list)
 
 
 def _modpack_info(path: Path) -> LocalImportInfo | None:
@@ -1131,6 +1334,32 @@ def _content_info(path: Path) -> LocalImportInfo | None:
     )
 
 
+def _version_folder_info(source: Path, info: VersionFolderInfo) -> LocalImportInfo:
+    candidate = info.primary
+    return LocalImportInfo(
+        path=source,
+        kind="version_folder",
+        label="版本文件夹",
+        title=candidate.version_id,
+        detail=(
+            f"{candidate.layout_label} · {candidate.total_files} 个文件 · "
+            f"{human_size(candidate.total_bytes)}"
+        ),
+        version_folder=info,
+    )
+
+
+def _container_info(source: Path, items: list[ContainerItem]) -> LocalImportInfo:
+    return LocalImportInfo(
+        path=source,
+        kind="container",
+        label="多版本合集",
+        title=source.name,
+        detail=f"识别到 {len(items)} 个版本，将逐个放进对应的 versions 文件夹",
+        container_items=items,
+    )
+
+
 def detect_local_import(path: Path | str) -> LocalImportInfo:
     source = Path(path)
     if not source.exists():
@@ -1139,23 +1368,29 @@ def detect_local_import(path: Path | str) -> LocalImportInfo:
         server = _server_info(source)
         if server:
             return server
+        info: VersionFolderInfo | None = None
+        folder_error: LocalImportError | None = None
         try:
             info = inspect_version_folder(source)
         except LocalImportError as exc:
-            raise LocalImportError(
-                "这个文件夹既不像服务端，也没有找到 Minecraft 版本 JSON"
-            ) from exc
-        candidate = info.primary
-        return LocalImportInfo(
-            path=source,
-            kind="version_folder",
-            label="版本文件夹",
-            title=candidate.version_id,
-            detail=(
-                f"{candidate.layout_label} · {candidate.total_files} 个文件 · "
-                f"{human_size(candidate.total_bytes)}"
-            ),
-            version_folder=info,
+            folder_error = exc
+        # 文件夹本身就是版本：保持原来的单版本流程（可改名再导入）。
+        if info is not None and info.candidates[0].version_root == source:
+            return _version_folder_info(source, info)
+        # 顶层还可能有版本 ZIP，和子版本文件夹一起收集。
+        zip_items = _zip_container_items(source)
+        if info is not None:
+            if len(info.candidates) == 1 and not zip_items:
+                return _version_folder_info(source, info)
+            items = [
+                _version_folder_item(source, candidate)
+                for candidate in info.candidates
+            ] + zip_items
+            return _container_info(source, items)
+        if zip_items:
+            return _container_info(source, zip_items)
+        raise folder_error or LocalImportError(
+            "这个文件夹既不像服务端，也没有找到 Minecraft 版本 JSON"
         )
 
     suffix = source.suffix.lower()

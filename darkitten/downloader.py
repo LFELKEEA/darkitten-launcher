@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Callable
 
 from .config import APP_VERSION
-from . import net_tune, sources
+from . import mirrors, net_tune, sources
 
 USER_AGENT = f"DarkittenLauncher/{APP_VERSION} (Minecraft Launcher)"
 # 256 KiB 一块：既能保持吞吐，又能让“长时间无数据”看门狗及时拿到
@@ -1132,6 +1132,73 @@ def download_to_file(
     # 记录实测吞吐：清单测速只能反映延迟，真正下载后才能知道哪条线路快。
     sources.note_throughput(url, written, time.monotonic() - started)
     return written
+
+
+def download_with_mirrors(
+    url: str,
+    dest: Path,
+    *,
+    sha1: str = "",
+    size: int = 0,
+    cancel_event: threading.Event | None = None,
+    progress_cb: BytesCallback | None = None,
+    connections: int | None = None,
+    stall_timeout: float | None = None,
+    verify: Callable[[Path], bool] | None = None,
+) -> int:
+    """按 mirrors 给出的线路依次尝试下载，线路失败自动切换。
+
+    verify 在整文件下载完成后做内容校验，返回 False 视为该线路失败
+    （镜像内容不可信，必须以哈希校验为准）；全部线路失败时抛
+    TransferError，并带上最后几条线路的错误原因。
+    """
+    cancel_event = cancel_event or threading.Event()
+    routes = mirrors.candidates(url, prefer_mirror=True)
+    if not routes:
+        raise TransferError("没有可用的下载地址")
+    errors: list[str] = []
+    for route in routes:
+        _check_cancel(cancel_event)
+        started = time.monotonic()
+        try:
+            written = download_to_file(
+                route,
+                dest,
+                sha1=sha1,
+                size=size,
+                cancel_event=cancel_event,
+                progress_cb=progress_cb,
+                connections=connections,
+                stall_timeout=stall_timeout,
+            )
+        except DownloadCancelled:
+            raise
+        except Exception as exc:
+            mirrors.note_result(route, False)
+            errors.append(f"{mirrors.route_label(route)}：{exc}")
+            continue
+        if verify is not None:
+            try:
+                passed = bool(verify(dest))
+            except DownloadCancelled:
+                raise
+            except Exception:
+                passed = False
+            if not passed:
+                mirrors.note_result(route, False)
+                errors.append(f"{mirrors.route_label(route)}：内容校验失败")
+                try:
+                    dest.unlink()
+                except OSError:
+                    pass
+                continue
+        mirrors.note_result(
+            route, True, written, time.monotonic() - started
+        )
+        return written
+    raise TransferError(
+        "所有下载线路都失败了（" + "；".join(errors[-4:]) + "）"
+    )
 
 
 @dataclass

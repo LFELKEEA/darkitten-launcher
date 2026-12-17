@@ -19,10 +19,11 @@ from PySide6.QtWidgets import (
 )
 
 from ..config import APP_DIR
+from ..local_import import ContainerImportResult, ContainerItem
 from ..modrinth_pack import inspect_modrinth_pack, looks_like_modrinth_pack
 from ..packs import human_size, inspect_pack, normalize_version_id, unique_version_id
 from ..version_zip import VersionZipCandidate, VersionZipInfo, inspect_version_zip
-from ..workers import PackFetchWorker, VersionZipImportWorker
+from ..workers import ContainerImportWorker, PackFetchWorker, VersionZipImportWorker
 from . import icons
 from .dialogs import StyledDialog
 from .download_center import TASK_CANCELLED, DownloadTask, TASK_SUCCESS
@@ -163,7 +164,14 @@ class VersionZipDialog(StyledDialog):
         self.name_hint.setObjectName("Tiny")
         self.name_hint.setWordWrap(True)
         options_layout.addWidget(self.name_hint)
-        self.complete = QCheckBox("自动补齐原版、依赖库和资源文件（需要联网）")
+        self.import_all = QCheckBox("导入压缩包里的全部版本")
+        self.import_all.setToolTip(
+            "压缩包里包含多个版本时，每个版本分别放进 versions，重名自动加序号。"
+        )
+        self.import_all.toggled.connect(self._on_import_all_toggled)
+        self.import_all.setVisible(False)
+        options_layout.addWidget(self.import_all)
+        self.complete = QCheckBox("缺少依赖库或资源文件时联网补齐（包内完整时不联网）")
         self.complete.setChecked(True)
         self.complete.setToolTip(
             "ZIP 里只有版本 JSON 和 jar 时建议勾选；已经完整的离线包可以取消。"
@@ -274,7 +282,20 @@ class VersionZipDialog(StyledDialog):
         picker.setVisible(len(self._info.candidates) > 1)
         picker.setCurrentIndex(0)
         picker.blockSignals(False)
+        multiple = len(self._info.candidates) > 1
+        self.import_all.setVisible(multiple)
+        self.import_all.setChecked(multiple)
+        self._on_import_all_toggled(self.import_all.isChecked())
         self._show_candidate(self._info.candidates[0])
+
+    def _on_import_all_toggled(self, checked: bool) -> None:
+        self.name_edit.setEnabled(not checked)
+        if checked:
+            self.name_hint.setText(
+                "每个版本会用自己的名称放进 versions，重名自动加序号。"
+            )
+        elif self._candidate is not None:
+            self._show_candidate(self._candidate)
 
     def _on_candidate_changed(self, index: int) -> None:
         if not self._info or index < 0:
@@ -327,6 +348,13 @@ class VersionZipDialog(StyledDialog):
             return False, str(error), ""
         target = Path(path)
         return True, "压缩包下载完成", target.name
+
+    @staticmethod
+    def _batch_result_adapter(success: bool, message: str, result) -> tuple[bool, str, str]:
+        last = ""
+        if isinstance(result, ContainerImportResult) and result.imported:
+            last = result.imported[-1]
+        return bool(success), str(message), last
 
     def _bind_download_center(self) -> None:
         if self._download_bound:
@@ -433,6 +461,13 @@ class VersionZipDialog(StyledDialog):
     def _start_import(self) -> None:
         if self._mode != "idle" or not self._candidate:
             return
+        if (
+            self.import_all.isChecked()
+            and self._info is not None
+            and len(self._info.candidates) > 1
+        ):
+            self._start_batch_import()
+            return
         target = normalize_version_id(self.name_edit.text())
         if not target:
             self._show_error("导入名称不能为空。")
@@ -476,6 +511,43 @@ class VersionZipDialog(StyledDialog):
             target=version_dir,
         )
 
+    def _start_batch_import(self) -> None:
+        info = self._info
+        if info is None:
+            return
+        items = [
+            ContainerItem(
+                path=info.path,
+                kind="version_zip",
+                title=candidate.version_id,
+                detail=(
+                    f"{candidate.layout_label} · {candidate.total_files} 个文件"
+                ),
+                version_id=candidate.version_id,
+                json_member=candidate.json_member,
+            )
+            for candidate in info.candidates
+        ]
+        self._begin_busy("import")
+        worker = ContainerImportWorker(
+            items,
+            self.main.config.game_path,
+            complete=self.complete.isChecked(),
+            isolated=self.main.config.version_isolation,
+            source=self.main.config.download_source,
+            threads=self.main.config.download_threads,
+            parent=self,
+        )
+        self._bind_download_center()
+        self._task = self.main.download_center.start_worker(
+            worker,
+            title=f"批量导入版本 · {info.path.stem}",
+            content_type="version-import",
+            source=self.main.config.download_source,
+            target=self.main.config.game_path / "versions",
+            finished_adapter=self._batch_result_adapter,
+        )
+
     def _begin_busy(self, mode: str) -> None:
         self._mode = mode
         self._hide_error()
@@ -493,9 +565,10 @@ class VersionZipDialog(StyledDialog):
         self.choose_btn.setEnabled(enabled)
         self.download_btn.setEnabled(enabled)
         self.url_edit.setEnabled(enabled)
-        self.name_edit.setEnabled(enabled)
+        self.name_edit.setEnabled(enabled and not self.import_all.isChecked())
         self.complete.setEnabled(enabled)
         self.overwrite.setEnabled(enabled)
+        self.import_all.setEnabled(enabled)
         self.candidate_picker.setEnabled(enabled)
         self.import_btn.setEnabled(enabled and self._candidate is not None)
 

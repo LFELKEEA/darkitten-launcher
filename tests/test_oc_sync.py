@@ -62,6 +62,8 @@ class SharedStyleTests(OCSyncBase):
         joined = "\n".join(style["voice"] + style["rules"])
         self.assertIn("喵", joined)
         self.assertIn("客服腔", joined)
+        # 好感度判别规则跟着共享规则一起同步给三端。
+        self.assertIn("[[affinity:", joined)
 
     def test_exported_style_is_used_and_cat_rule_added(self) -> None:
         self.write_pet(
@@ -148,21 +150,21 @@ class OCEventIngestTests(OCSyncBase):
                     "role": "assistant",
                     "text": "在游戏里的回答喵",
                     "at": "2026-12-15T10:00:01",
+                    "affinity_delta": 2,
                 },
             ]
         )
         self.assertEqual(oc.ingest_game_events(), 2)
         memory = oc.load_memory()
         self.assertEqual(memory["chats"], 1)
-        self.assertEqual(
-            memory["affinity"], oc.DEFAULT_AFFINITY + oc.AFFINITY_PER_CHAT
-        )
+        # 好感度只认事件里 AI 判别的 affinity_delta。
+        self.assertEqual(memory["affinity"], oc.DEFAULT_AFFINITY + 2)
         self.assertEqual(memory["messages"][-1]["content"], "在游戏里的回答喵")
         # 游标推进后不应重复摄入。
         self.assertEqual(oc.ingest_game_events(), 0)
         self.assertEqual(len(oc.load_memory()["messages"]), 2)
 
-    def test_game_event_still_adds_affinity(self) -> None:
+    def test_game_event_without_delta_keeps_affinity(self) -> None:
         self.write_events(
             [
                 {
@@ -175,10 +177,22 @@ class OCEventIngestTests(OCSyncBase):
         self.assertEqual(oc.ingest_game_events(), 1)
         memory = oc.load_memory()
         self.assertEqual(len(memory["events"]), 1)
-        self.assertEqual(
-            memory["affinity"],
-            oc.DEFAULT_AFFINITY + oc.AFFINITY_PER_GAME_EVENT,
+        # 没带 AI 判别值就不动好感度，不再按互动次数固定累加。
+        self.assertEqual(memory["affinity"], oc.DEFAULT_AFFINITY)
+
+    def test_game_event_with_delta_applies_it(self) -> None:
+        self.write_events(
+            [
+                {
+                    "type": "game_interaction",
+                    "action": "feed",
+                    "at": "2026-12-15T11:05:00",
+                    "affinity_delta": 3,
+                }
+            ]
         )
+        self.assertEqual(oc.ingest_game_events(), 1)
+        self.assertEqual(oc.load_memory()["affinity"], oc.DEFAULT_AFFINITY + 3)
 
 
 if __name__ == "__main__":

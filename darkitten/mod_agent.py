@@ -13,7 +13,7 @@ from typing import Callable
 from urllib.parse import urljoin
 
 from .config import APP_DIR, DEFAULT_UPDATE_URL
-from .downloader import DownloadCancelled, download_to_file
+from .downloader import DownloadCancelled, download_with_mirrors
 from .pet import is_newer
 from .updater import fetch_manifest, sha256_file
 from .zip_extract import ExtractJob, extract_zip_entries
@@ -242,15 +242,21 @@ def download_mod_agent(
         else:
             _emit(progress_cb, 50, f"已下载 {done / 1024 / 1024:.1f} MB")
 
+    def verify(path: Path) -> bool:
+        return (
+            sha256_file(path, cancel_event).lower() == release.sha256.lower()
+        )
+
     _emit(progress_cb, 1, f"正在下载模组工坊 {release.version}…")
     try:
-        download_to_file(
+        download_with_mirrors(
             release.download_url,
             dest,
             size=release.size,
             cancel_event=cancel_event,
             progress_cb=on_bytes,
             connections=max(2, min(6, int(threads))),
+            verify=verify,
         )
     except DownloadCancelled:
         raise

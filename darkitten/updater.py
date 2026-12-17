@@ -16,9 +16,11 @@ from pathlib import Path
 from typing import Callable
 
 from .config import APP_VERSION, DEFAULT_UPDATE_URL
+from . import mirrors
 from .downloader import (
     DownloadCancelled,
     download_to_file,
+    download_with_mirrors,
     http_open,
 )
 
@@ -242,11 +244,24 @@ def fetch_manifest(url: str, timeout: int = 25) -> dict:
     scheme = urllib.parse.urlparse(url).scheme.lower()
     if scheme not in ("http", "https", "file"):
         raise UpdateError("更新源地址必须以 http://、https:// 或 file:// 开头")
-    try:
-        with http_open(url, timeout=timeout) as resp:
-            raw = resp.read(4 * 1024 * 1024 + 1)
-    except Exception as exc:
-        raise UpdateError(f"无法连接更新源：{exc}") from exc
+    # 清单保持原地址优先（避免 CDN 缓存让用户晚几天看到更新），
+    # 原地址连不上时再依次尝试镜像线路。
+    targets = [url]
+    if scheme in ("http", "https"):
+        targets = mirrors.candidates(url)
+    raw = b""
+    errors: list[str] = []
+    for target in targets:
+        try:
+            with http_open(target, timeout=timeout) as resp:
+                raw = resp.read(4 * 1024 * 1024 + 1)
+            break
+        except Exception as exc:
+            errors.append(str(exc))
+    else:
+        raise UpdateError(
+            f"无法连接更新源：{errors[-1] if errors else '未知错误'}"
+        )
     if len(raw) > 4 * 1024 * 1024:
         raise UpdateError("更新清单过大")
     try:
@@ -331,14 +346,20 @@ def download_update(
         else:
             progress(50, f"已下载 {done / 1024 / 1024:.1f} MB")
 
+    def verify(path: Path) -> bool:
+        return (
+            sha256_file(path, cancel_event).lower() == release.sha256.lower()
+        )
+
     try:
-        download_to_file(
+        download_with_mirrors(
             release.download_url,
             dest,
             size=release.size,
             cancel_event=cancel_event,
             progress_cb=on_bytes,
             connections=max(2, min(6, int(threads))),
+            verify=verify,
         )
         digest = sha256_file(dest, cancel_event)
     except DownloadCancelled:

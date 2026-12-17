@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QVBoxLayout,
@@ -72,7 +73,7 @@ class ChatWorker(QThread):
 
 
 class ResultServer(QObject):
-    """只监听 127.0.0.1，只接受 /result，并且必须带对 token。"""
+    """只监听 127.0.0.1：GET / 返回审判战页面，/result 必须带对 token 才收回战果。"""
 
     result = Signal(dict)
 
@@ -83,6 +84,11 @@ class ResultServer(QObject):
         self._token = secrets.token_urlsafe(24)
         self._buffers: dict[QTcpSocket, bytearray] = {}
         self._done = False
+        self._html = b""
+        try:
+            self._html = judgement.HTML_PATH.read_bytes()
+        except OSError:
+            pass
 
     @property
     def token(self) -> str:
@@ -146,8 +152,15 @@ class ResultServer(QObject):
         if len(parts) < 2:
             self._respond(socket, 400, "Bad Request")
             return
+        method = parts[0].upper()
         target = parts[1]
         parsed = urllib.parse.urlsplit(target)
+        if parsed.path in ("/", "/index.html", "/judgement"):
+            if method != "GET" or not self._html:
+                self._respond(socket, 404, "Not Found")
+                return
+            self._respond_html(socket)
+            return
         if parsed.path != "/result":
             self._respond(socket, 404, "Not Found")
             return
@@ -174,6 +187,22 @@ class ResultServer(QObject):
         ).encode("latin-1")
         try:
             socket.write(head)
+            socket.flush()
+            socket.disconnectFromHost()
+        except RuntimeError:
+            pass
+
+    def _respond_html(self, socket: QTcpSocket) -> None:
+        head = (
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/html; charset=utf-8\r\n"
+            f"Content-Length: {len(self._html)}\r\n"
+            "Cache-Control: no-store\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("latin-1")
+        try:
+            socket.write(head)
+            socket.write(self._html)
             socket.flush()
             socket.disconnectFromHost()
         except RuntimeError:
@@ -430,6 +459,29 @@ class OCChatDialog(StyledDialog):
         tools.addWidget(self.clear_btn)
         self.body.addLayout(tools)
 
+        # 好感度条：两种人格都显示，别让人翻半天才发现好感度藏在灰字里。
+        affinity_row = QHBoxLayout()
+        affinity_row.setSpacing(8)
+        affinity_label = QLabel("好感度")
+        affinity_label.setObjectName("Tiny")
+        affinity_row.addWidget(affinity_label)
+        self.affinity_bar = QProgressBar()
+        self.affinity_bar.setRange(0, oc.MAX_AFFINITY)
+        self.affinity_bar.setValue(0)
+        self.affinity_bar.setFixedHeight(14)
+        self.affinity_bar.setTextVisible(True)
+        self.affinity_bar.setFormat("%v / 100")
+        colors = theme.colors()
+        self.affinity_bar.setStyleSheet(
+            "QProgressBar {"
+            f" background: {colors['card2']}; border: 1px solid {colors['border_strong']};"
+            " border-radius: 7px; text-align: center; font-size: 10px;"
+            f" color: {colors['text']}; }}"
+            f"QProgressBar::chunk {{ background: {colors['accent']}; border-radius: 6px; }}"
+        )
+        affinity_row.addWidget(self.affinity_bar, 1)
+        self.body.addLayout(affinity_row)
+
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.NoFrame)
@@ -477,11 +529,12 @@ class OCChatDialog(StyledDialog):
         self._refresh_memory()
 
     def _refresh_memory(self) -> None:
+        memory = oc.load_memory()
+        affinity = max(0, min(oc.MAX_AFFINITY, int(memory.get("affinity") or 0)))
+        self.affinity_bar.setValue(affinity)
         if self.persona == judgement.REWARD_ATTACHMENT:
-            memory = oc.load_memory()
             count = len(memory.get("messages") or [])
             chats = int(memory.get("chats") or 0)
-            affinity = int(memory.get("affinity") or 0)
             text = (
                 f"记得 {count // 2} 轮对话 · 聊过 {chats} 次"
                 if count
@@ -489,7 +542,7 @@ class OCChatDialog(StyledDialog):
             )
             self.memory_label.setText(f"{text} · 好感度 {affinity}")
         else:
-            self.memory_label.setText("无感情 · 无记忆")
+            self.memory_label.setText(f"无感情 · 无记忆 · 好感度 {affinity}")
 
     def _greet(self) -> None:
         if self.persona == judgement.REWARD_ATTACHMENT:
@@ -615,17 +668,21 @@ class OCChatDialog(StyledDialog):
 
     def _on_reply(self, text: str) -> None:
         self._worker = None
+        # AI 在回复末尾带一行 [[affinity:+N]]，剥掉后再显示，正文不能露出来。
+        text, delta = oc.parse_affinity_reply(text)
         self._drop_pending()
-        self._add_bubble(text)
+        self._add_bubble(text or "……")
         if self.persona == judgement.REWARD_ATTACHMENT:
             try:
-                oc.remember(_player_name(self.main), self._pending_text, text)
+                oc.remember(_player_name(self.main), self._pending_text, text, delta)
             except OSError:
                 pass
             try:
                 oc.sync_bridge_if_possible()
             except Exception:
                 pass
+            if delta:
+                self._add_notice(f"好感度 {delta:+d}")
         self._refresh_memory()
         self._set_busy(False)
 
@@ -960,7 +1017,8 @@ class JudgementDialog(StyledDialog):
         self._server = server
 
         callback = f"http://127.0.0.1:{server.port}/result"
-        url = QUrl.fromLocalFile(str(judgement.HTML_PATH))
+        # 用本地 HTTP 提供页面，避免 file:// 在部分浏览器里落到开始页。
+        url = QUrl(f"http://127.0.0.1:{server.port}/")
         url.setQuery(
             urllib.parse.urlencode({"cb": callback, "token": server.token})
         )

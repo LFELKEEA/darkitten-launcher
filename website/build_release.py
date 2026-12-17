@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import urllib.request
 import zipfile
 from datetime import date, datetime
 from pathlib import Path
@@ -385,6 +386,59 @@ def load_mod_agent_release() -> dict | None:
     }
 
 
+def load_companion_release() -> dict | None:
+    """伴侣模组清单：public/companion_release.json 与同站 jar 必须对得上。"""
+    path = PUBLIC / "companion_release.json"
+    if not path.is_file():
+        print("companion: 没有找到发布清单，跳过", flush=True)
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"companion_release.json 读取失败：{exc}") from exc
+    if not isinstance(data, dict):
+        raise SystemExit("companion_release.json 必须是一个 JSON 对象")
+    version = str(data.get("version") or "").strip()
+    url = str(data.get("download_url") or "").strip()
+    digest = str(data.get("sha256") or "").strip().lower()
+    try:
+        size = int(data.get("size") or 0)
+    except Exception:
+        size = 0
+    if not version:
+        raise SystemExit("companion_release.json 缺少 version")
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise SystemExit("companion_release.json 的 sha256 不是有效的 64 位十六进制")
+    if size <= 0:
+        raise SystemExit("companion_release.json 的 size 无效")
+    if not url:
+        raise SystemExit("companion_release.json 缺少 download_url")
+    if not url.startswith(("http://", "https://")):
+        package = (PUBLIC / url).resolve()
+        if PUBLIC.resolve() not in package.parents:
+            raise SystemExit("companion_release.json 的 download_url 越出网站目录")
+        if not package.is_file():
+            raise SystemExit(f"找不到伴侣模组发布包：{url}")
+        actual_sha = sha256(package)
+        actual_size = package.stat().st_size
+        if actual_sha != digest:
+            raise SystemExit(
+                f"伴侣模组发布包 SHA-256 不匹配：清单 {digest}，实际 {actual_sha}"
+            )
+        if actual_size != size:
+            raise SystemExit(
+                f"伴侣模组发布包大小不匹配：清单 {size}，实际 {actual_size}"
+            )
+    return {
+        "version": version,
+        "size": size,
+        "sha256": digest,
+        "download_url": url,
+        "mc_version": str(data.get("mc_version") or ""),
+        "loader": str(data.get("loader") or ""),
+    }
+
+
 def sync_site_version(version: str) -> None:
     index = PUBLIC / "index.html"
     text = index.read_text(encoding="utf-8")
@@ -598,6 +652,19 @@ def upload_tree(
         )
 
 
+def purge_jsdelivr(full: str, files: list[str]) -> None:
+    """通知 jsDelivr 刷新 gh-pages 缓存；失败不影响发布。"""
+    owner, name = full.split("/", 1)
+    base = f"https://purge.jsdelivr.net/gh/{owner}/{name}@gh-pages/"
+    for relative in files:
+        try:
+            with urllib.request.urlopen(base + relative, timeout=6) as resp:
+                resp.read(256)
+            print(f"jsdelivr purge: {relative}", flush=True)
+        except Exception as exc:
+            print(f"jsdelivr purge 失败（忽略）：{relative} {exc}", flush=True)
+
+
 def deploy_github(version: str, repo: str, source: Path) -> str:
     gh = find_gh()
     auth = run_gh(gh, "auth", "status", check=False)
@@ -636,6 +703,18 @@ def deploy_github(version: str, repo: str, source: Path) -> str:
     upload_tree(
         gh, full, "gh-pages", public_files,
         f"deploy: Darkitten Launcher {version}", base_tree=True,
+    )
+    # 清单与页面走 jsDelivr 加速时会缓存最多七天，部署后主动催一次刷新。
+    purge_jsdelivr(
+        full,
+        [
+            "update.json",
+            "companion_release.json",
+            "mod_agent_release.json",
+            "app.js",
+            "index.html",
+            "style.css",
+        ],
     )
 
     source_repo_files = [
@@ -729,6 +808,7 @@ def build(source: Path, version: str, deploy: bool, repo: str) -> int:
     if pet_meta:
         manifest["pet"] = pet_meta
     mod_agent_meta = load_mod_agent_release()
+    companion_meta = load_companion_release()
     (PUBLIC / "update.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
@@ -766,6 +846,14 @@ def build(source: Path, version: str, deploy: bool, repo: str) -> int:
             mod_agent_meta["size"],
             "bytes",
             mod_agent_meta["download_url"],
+        )
+    if companion_meta:
+        print(
+            "companion:",
+            companion_meta["version"],
+            companion_meta["size"],
+            "bytes",
+            companion_meta["download_url"],
         )
 
     if deploy:
