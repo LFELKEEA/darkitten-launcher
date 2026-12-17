@@ -170,6 +170,21 @@ class TargetAndScanTests(CompanionTestCase):
             self.game_dir / "versions" / "MyFabric" / "mods",
         )
 
+    def test_list_targets_includes_bound_vanilla_instance(self) -> None:
+        """原版实例绑定加载器后，版本 JSON 里没有加载器，也要算目标。"""
+        config = self._config()
+        config.bind_loader("1.21.11", "fabric-loader-0.16.9-1.21.11")
+        targets = companion.list_targets(config)
+        self.assertEqual(
+            [item.id for item in targets],
+            ["1.21.11", "MyFabric", "fabric-loader-0.16.9-1.21.11"],
+        )
+        self.assertEqual(targets[0].base_id, "1.21.11")
+        self.assertEqual(
+            targets[0].mods_dir,
+            self.game_dir / "versions" / "1.21.11" / "mods",
+        )
+
     def test_scan_mods_reads_fabric_metadata(self) -> None:
         mods = self.game_dir / "versions" / "MyFabric" / "mods"
         _write_jar(mods / "core-companion-2.6.0.jar", "core_companion", "2.6.0")
@@ -278,7 +293,7 @@ class BuildPlanTests(CompanionTestCase):
         self.assertFalse(addon.actionable)
 
     def test_dependency_mod_ids_use_jar_ids(self) -> None:
-        """fabric-api / 3d-skin-layers 的 Modrinth slug 与实际模组 id 不同。"""
+        """Modrinth slug 与实际模组 id 不同时要按真实 id 识别。"""
 
         def fetch(project_id, loader="", game_version="", content_type="mod"):
             if project_id == companion.COMPANION_PROJECT:
@@ -294,13 +309,14 @@ class BuildPlanTests(CompanionTestCase):
             if project_id == FABRIC_ID:
                 return [_version("0.141.7+1.21.11", "fabric-api-0.141.7.jar")]
             if project_id == SKIN_ID:
-                return [_version("1.7.0", "3d-skin-layers-1.7.0.jar")]
+                return [_version("1.12.0", "skinlayers3d-1.12.0.jar")]
             return []
 
         projects = {
             GECKOLIB_ID: {"title": "Geckolib", "slug": "geckolib"},
             FABRIC_ID: {"title": "Fabric API", "slug": "fabric-api"},
-            SKIN_ID: {"title": "3D Skin Layers", "slug": "3d-skin-layers"},
+            # Modrinth 上 3D Skin Layers 的真实 slug 就是没有连字符的写法。
+            SKIN_ID: {"title": "3D Skin Layers", "slug": "3dskinlayers"},
         }
         target = companion.list_targets(self._config())[0]
         with mock.patch.multiple(
@@ -317,7 +333,7 @@ class BuildPlanTests(CompanionTestCase):
         # fabric-api 和 skinlayers3d 才是 jar 里 fabric.mod.json 的真实 id。
         mods = self.game_dir / "versions" / "MyFabric" / "mods"
         _write_jar(mods / "fabric-api.jar", "fabric-api", "0.141.7+1.21.11")
-        _write_jar(mods / "3d-skin-layers.jar", "skinlayers3d", "1.7.0")
+        _write_jar(mods / "3d-skin-layers.jar", "skinlayers3d", "1.12.0")
         with mock.patch.multiple(
             companion.modrinth,
             fetch_mod_versions=mock.Mock(side_effect=fetch),
@@ -327,6 +343,19 @@ class BuildPlanTests(CompanionTestCase):
         states = {item.title: item.state for item in plan.items}
         self.assertEqual(states["Fabric API"], companion.STATE_OK)
         self.assertEqual(states["3D Skin Layers"], companion.STATE_OK)
+
+    def test_dependency_slug_with_hyphens_still_matches(self) -> None:
+        """别名表按归一化 slug 查，带连字符的写法也要命中。"""
+        self.assertEqual(
+            companion.DEPENDENCY_MOD_IDS.get(
+                companion._norm_id("3d-skin-layers")
+            ),
+            ("skinlayers3d", "3dskinlayers"),
+        )
+        self.assertEqual(
+            companion.DEPENDENCY_MOD_IDS.get(companion._norm_id("3dskinlayers")),
+            ("skinlayers3d", "3dskinlayers"),
+        )
 
     def test_dependency_accepts_legacy_jar_ids(self) -> None:
         """旧版 jar 的 fabric.mod.json id 也要认，避免升级后误报缺失。"""

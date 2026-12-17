@@ -19,6 +19,7 @@ from . import modrinth, versions
 from .config import DEFAULT_UPDATE_URL
 from .downloader import DownloadCancelled, download_with_mirrors
 from .fsops import recycle_path
+from .game_context import resolve_context
 from .pet import is_newer
 from .updater import fetch_manifest, sha256_file
 
@@ -33,13 +34,15 @@ ADDON_MOD_ID = "lfelkeea_core_addon"
 ADDON_NAME = "LFELKEEA Core Addon"
 ADDON_MANIFEST_NAME = "companion_release.json"
 # Modrinth 项目 slug 与 fabric.mod.json 里的 mod id 不完全一致时在这里对齐。
-# 同一个模组不同版本的 id 可能新旧并存，所以一个 slug 对应多个候选 id，
-# 只要有一个在 mods 里就按已安装处理。
+# 键是 _norm_id(slug)（抹掉连字符、统一小写），因为 Modrinth 的 slug 本身
+# 就有 "3dskinlayers" 这种无连字符写法，按原样匹配会漏。同一个模组不同
+# 版本的 id 可能新旧并存，所以一个 slug 对应多个候选 id，只要有一个在
+# mods 里就按已安装处理。
 DEPENDENCY_MOD_IDS: dict[str, tuple[str, ...]] = {
-    "fabric-api": ("fabric-api", "fabric"),
+    "fabricapi": ("fabric-api", "fabric"),
     # 新版 3D Skin Layers 把 fabric.mod.json 的 id 从 3dskinlayers
     # 改成了 skinlayers3d，两个名字都要认，否则装好了也显示缺失。
-    "3d-skin-layers": ("skinlayers3d", "3dskinlayers"),
+    "3dskinlayers": ("skinlayers3d", "3dskinlayers"),
 }
 # 好感度达到这个值（或打开开发者模式）才允许下载伴侣模组。
 MIN_AFFINITY = 80
@@ -168,9 +171,15 @@ def _norm_id(value: str) -> str:
 def list_targets(config) -> list[TargetVersion]:
     """列出已安装的 1.21.11 Fabric 实例。
 
-    加载器本体版本（fabric-loader-x-1.21.11）同样是可启动、可放 mods
-    的实例，不能因为它是“模板”就跳过——很多玩家装完 Fabric 就直接
-    用它启动，跳过会导致伴侣模组窗口显示“没有实例”。
+    两种形态都算目标：
+
+    * 实例自己的清单里带了加载器（整合包、全合并实例、fabric-loader-* 本体）；
+    * 原版实例通过“绑定加载器”实际用 Fabric 启动——首页会显示
+      「已绑定」，但版本 JSON 本身仍是原版，只看 ``summary.loader``
+      会把它漏掉。
+
+    加载器本体版本同样是可启动、可放 mods 的实例，不能跳过——很多
+    玩家装完 Fabric 就直接用它启动，跳过会导致窗口显示“没有实例”。
     """
     try:
         scanned = versions.scan_versions(config.game_path)
@@ -178,10 +187,14 @@ def list_targets(config) -> list[TargetVersion]:
         return []
     targets: list[TargetVersion] = []
     for summary in scanned:
-        base = str(summary.base_id or summary.id)
+        try:
+            context = resolve_context(summary.id, scanned, config)
+        except Exception:
+            continue
+        base = str(context.mc_version or summary.base_id or summary.id)
         if base != TARGET_MC:
             continue
-        if str(summary.loader or "").strip().lower() != TARGET_LOADER.lower():
+        if str(context.loader or "").strip().lower() != TARGET_LOADER.lower():
             continue
         targets.append(
             TargetVersion(
@@ -412,9 +425,12 @@ def build_plan(
             companion_version, progress
         ):
             # Modrinth 项目的 slug 和 jar 里的 fabric.mod.json id 不一定一致
-            # （例如 3d-skin-layers 实际是 skinlayers3d），按别名逐个尝试；
-            # 没有登记别名的直接用 slug，连字符会在 _norm_id 里被抹平。
-            mod_ids = DEPENDENCY_MOD_IDS.get(slug.lower()) or (str(slug or title),)
+            # （例如 slug 是 3dskinlayers，jar 里是 skinlayers3d），按归一化
+            # 后的 slug 查别名表；没登记别名的直接用 slug，连字符会在
+            # _norm_id 里被抹平。
+            mod_ids = DEPENDENCY_MOD_IDS.get(_norm_id(slug)) or (
+                str(slug or title),
+            )
             mod_id = mod_ids[0]
             min_version = (
                 GECKOLIB_MIN_VERSION if _norm_id(mod_id) == _norm_id(GECKOLIB_MOD_ID) else ""
