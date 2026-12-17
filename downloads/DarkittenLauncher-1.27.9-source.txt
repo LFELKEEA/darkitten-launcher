@@ -1,6 +1,6 @@
 ﻿Darkitten Launcher 1.27.9 完整源代码
-生成时间：2026-12-17 14:16:53
-文本文件：244
+生成时间：2026-12-17 14:27:25
+文本文件：245
 ================================================================================
 目录
 ================================================================================
@@ -191,6 +191,7 @@
   tests/test_optimize_installer.py
   tests/test_pack_java_reuse.py
   tests/test_personalization.py
+  tests/test_release_package.py
   tests/test_sakura_tunnel_pick.py
   tests/test_self_heal.py
   tests/test_server_addon_import.py
@@ -118090,6 +118091,81 @@ if __name__ == "__main__":
 
 
 ################################################################################
+# FILE: tests/test_release_package.py
+################################################################################
+"""发布包安全约束：不能内置游戏版本、加载器、运行数据或存档。"""
+
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SITE = ROOT / "website"
+if str(SITE) not in sys.path:
+    sys.path.insert(0, str(SITE))
+
+import build_release  # noqa: E402
+
+
+class PackageScopeTests(unittest.TestCase):
+    def test_game_content_is_excluded(self) -> None:
+        for relative in (
+            "minecraft/versions/1.21.11/1.21.11.json",
+            "minecraft/libraries/net/fabricmc/fabric-loader/0.20.1/fabric-loader.jar",
+            "minecraft/assets/indexes/21.json",
+            "minecraft/mods/example.jar",
+            "servers/MyServer/server.properties",
+            "runtime/java/bin/java.exe",
+            "updates/DKL-1.27.9-update.zip",
+            "cache/downloads/pack.zip",
+        ):
+            with self.subTest(relative=relative):
+                self.assertFalse(build_release.source_include(Path(relative)))
+
+    def test_launcher_code_is_included(self) -> None:
+        for relative in (
+            "app.py",
+            "darkitten/companion.py",
+            "assets/icon.ico",
+            "tools/enchcracker/enchcracker-1.6.jar",
+        ):
+            with self.subTest(relative=relative):
+                self.assertTrue(build_release.source_include(Path(relative)))
+
+    def test_private_runtime_data_is_excluded(self) -> None:
+        for name in (
+            "config.json",
+            "social.json",
+            "oc_ai.json",
+            "oc_memory.json",
+            "judgement.json",
+        ):
+            with self.subTest(name=name):
+                self.assertFalse(build_release.source_include(Path(name)))
+
+    def test_repository_package_has_no_game_dirs(self) -> None:
+        blocked = {
+            "minecraft",
+            "servers",
+            "runtime",
+            "updates",
+            "cache",
+            "logs",
+            "skins",
+            "pyruntime",
+        }
+        for relative in build_release.package_files(ROOT):
+            with self.subTest(path=relative.as_posix()):
+                self.assertFalse(blocked & set(relative.parts))
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+################################################################################
 # FILE: tests/test_sakura_tunnel_pick.py
 ################################################################################
 """樱花穿透隧道复用逻辑的单元测试。"""
@@ -134950,26 +135026,23 @@ body.lightbox-open { overflow: hidden; }
 # FILE: website/public/update.json
 ################################################################################
 {
-  "version": "1.27.8",
+  "version": "1.27.9",
   "released": "2026-12-17",
   "notes": [
-    "修复伴侣模组前置误报缺失：Fabric API 与 3D Skin Layers 的新旧 mod id 同时识别（fabric-api / skinlayers3d / 3dskinlayers），已安装时不再提示缺失或重复下载。",
-    "个别模组的 fabric.mod.json 带裸控制字符时不再整份解析失败，避免明明装了却被判成缺失。",
-    "好感度低于 80 且未开开发者模式时，OC 菜单里直接不显示「下载伴侣模组」入口，而不是显示后再提示。",
-    "导入 Forge / NeoForge 整合包不再强制先去设置里选 Java：已装同版本加载器直接复用，没指定 Java 就自动挑选，找不到才下载启动器运行时（例如 Hubumon 1.21.1 + NeoForge 21.1.257）。",
-    "整合包自带的 config、资源包等文件改为第一步解压，下载 Mod 之前本地内容就已就位；上次导入中断留下的版本骨架再次导入时自动续传。",
-    "新增 Java 自动选择、加载器复用、导入续传与依赖别名回归测试；全量 681 项测试通过。版本号更新到 1.27.8。"
+    "伴侣模组安装目标会识别「原版实例 + 绑定 Fabric 加载器」：首页显示「已绑定」的 1.21.11 现在会出现在安装目标下拉框里，并且排在加载器模板前面。",
+    "修复 3D Skin Layers 已安装仍显示缺失：Modrinth 的真实 slug 是 3dskinlayers（无连字符），旧别名按 3d-skin-layers 匹配永远不命中，现已按归一化 slug 对齐并兼容 1.12.0 的新 mod id skinlayers3d。",
+    "补充绑定实例识别与 slug 归一化回归测试；全量 683 项测试通过。版本号更新到 1.27.9。"
   ],
-  "download_url": "downloads/DKL-1.27.8-update.zip",
+  "download_url": "downloads/DKL-1.27.9-update.zip",
   "page_url": "https://lfelkeea.github.io/darkitten-launcher/",
-  "source_url": "downloads/DarkittenLauncher-1.27.8-source.zip",
-  "source_txt_url": "downloads/DarkittenLauncher-1.27.8-source.txt",
-  "sha256": "0174367ee34e6714db11018199c489a3f4591e3706a72d35c84058b76d8f2592",
-  "size": 2786714,
-  "source_sha256": "3175aea0c7536e42e95534404c32f2bc59dae8dbbc91f3e8c8965a75a1db4c60",
-  "source_size": 8451646,
-  "source_txt_sha256": "c5ae5a5c2186b21044d0fd50b87525eb96ce7c7e43db9631f17e700fb7ab1644",
-  "source_txt_size": 5577367,
+  "source_url": "downloads/DarkittenLauncher-1.27.9-source.zip",
+  "source_txt_url": "downloads/DarkittenLauncher-1.27.9-source.txt",
+  "sha256": "eb4a20587dae50b5de26dafb7c47264ad80260f0716d46e95d98e276d7de6cf4",
+  "size": 2787009,
+  "source_sha256": "5876cc14fc8bb5a5a0e27bc51629544148d9b1f5887bc895680e1ab3cb64108e",
+  "source_size": 8451725,
+  "source_txt_sha256": "e76bfb6279fb22e5b4286e434dcea3601267d4ae439d2351f6ab8a43cd8c4247",
+  "source_txt_size": 5578965,
   "pet": {
     "name": "LFELKEEA 桌宠",
     "version": "1.4.7",
@@ -135005,7 +135078,7 @@ body.lightbox-open { overflow: hidden; }
   ],
   "1.27.7": [
     "修复整合包导入长时间卡在一个进度不动的问题：每个下载地址连续 20–45 秒没有新数据就自动换线路；全局进度每 10 秒无数据会提示「网络较慢，正在自动重试…」，不再像卡死。",
-    "导入 Modrinth 整合包时先找本地文件：按清单里的文件名和大小扫描共享 mods、各版本 mods / 资源包 / 光影，SHA1 校验一致就直接复制，不再重复下载。实测 PHS-v3.2 已解压的实例可复用 176/178 个文件。",
+    "导入 Modrinth 整合包时先找本地文件：按清单里的文件名和大小扫描共享 mods、各版本 mods / 资源包 / 光影，SHA1 校验一致就直接复制，不再重复下载。实测一个 178 个文件的整合包实例可复用 176 个文件。",
     "整合包识别移到后台线程：选择大 ZIP 或 HMCL 导出包（内层套 mrpack）时窗口不再假死，识别期间显示进行中动画。",
     "修复 1.21.11 + Fabric 没有伴侣安装目标的问题：加载器本体实例（fabric-loader-x-1.21.11）也能作为目标，玩家自己的实例仍排在前面。",
     "修复伴侣模组前置识别：Fabric API（真实 id fabric-api）和 3D Skin Layers（新版 id skinlayers3d、旧版 3dskinlayers）已安装时不再提示缺失或重复下载；带裸控制字符的 fabric.mod.json 也能正常读取。",
