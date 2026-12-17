@@ -1,6 +1,6 @@
 ﻿Darkitten Launcher 1.27.7 完整源代码
-生成时间：2026-12-17 13:29:32
-文本文件：243
+生成时间：2026-12-17 13:55:14
+文本文件：244
 ================================================================================
 目录
 ================================================================================
@@ -189,6 +189,7 @@
   tests/test_oc_sync.py
   tests/test_oc_ui.py
   tests/test_optimize_installer.py
+  tests/test_pack_java_reuse.py
   tests/test_personalization.py
   tests/test_sakura_tunnel_pick.py
   tests/test_self_heal.py
@@ -11528,9 +11529,13 @@ ADDON_MOD_ID = "lfelkeea_core_addon"
 ADDON_NAME = "LFELKEEA Core Addon"
 ADDON_MANIFEST_NAME = "companion_release.json"
 # Modrinth 项目 slug 与 fabric.mod.json 里的 mod id 不完全一致时在这里对齐。
-DEPENDENCY_MOD_IDS = {
-    "fabric-api": "fabric",
-    "3d-skin-layers": "3dskinlayers",
+# 同一个模组不同版本的 id 可能新旧并存，所以一个 slug 对应多个候选 id，
+# 只要有一个在 mods 里就按已安装处理。
+DEPENDENCY_MOD_IDS: dict[str, tuple[str, ...]] = {
+    "fabric-api": ("fabric-api", "fabric"),
+    # 新版 3D Skin Layers 把 fabric.mod.json 的 id 从 3dskinlayers
+    # 改成了 skinlayers3d，两个名字都要认，否则装好了也显示缺失。
+    "3d-skin-layers": ("skinlayers3d", "3dskinlayers"),
 }
 # 好感度达到这个值（或打开开发者模式）才允许下载伴侣模组。
 MIN_AFFINITY = 80
@@ -11701,7 +11706,11 @@ def read_mod_meta(jar: Path) -> dict[str, Any] | None:
                 return None
             if info.file_size > MOD_META_MAX_BYTES:
                 return None
-            data = json.loads(archive.read(info).decode("utf-8-sig"))
+            # 有些模组的 fabric.mod.json 字符串里带裸控制字符，
+            # 严格模式会整份解析失败，导致明明装了却显示缺失。
+            data = json.loads(
+                archive.read(info).decode("utf-8-sig"), strict=False
+            )
     except Exception:
         return None
     return data if isinstance(data, dict) else None
@@ -11737,6 +11746,17 @@ def _mod_state(
     if min_version and version and is_newer(min_version, version):
         return STATE_OUTDATED, version
     return STATE_OK, version
+
+
+def _mod_state_any(
+    installed: InstalledMods, mod_ids: tuple[str, ...], min_version: str = ""
+) -> tuple[str, str]:
+    """同一个模组的多个候选 id 只要有一个装着就按已安装处理。"""
+    for mod_id in mod_ids:
+        state, version = _mod_state(installed, mod_id, min_version)
+        if state != STATE_MISSING:
+            return state, version
+    return STATE_MISSING, ""
 
 
 # ----------------------------------------------------------------------
@@ -11887,13 +11907,15 @@ def build_plan(
         for project_id, title, slug, candidate in _dependency_projects(
             companion_version, progress
         ):
-            # Modrinth 版本的 project slug 与 fabric.mod.json 的 id 基本一致
-            # （geckolib / modmenu / fabric-api / 3dskinlayers），取不到时退回标题。
-            mod_id = DEPENDENCY_MOD_IDS.get(slug.lower(), slug or title)
+            # Modrinth 项目的 slug 和 jar 里的 fabric.mod.json id 不一定一致
+            # （例如 3d-skin-layers 实际是 skinlayers3d），按别名逐个尝试；
+            # 没有登记别名的直接用 slug，连字符会在 _norm_id 里被抹平。
+            mod_ids = DEPENDENCY_MOD_IDS.get(slug.lower()) or (str(slug or title),)
+            mod_id = mod_ids[0]
             min_version = (
                 GECKOLIB_MIN_VERSION if _norm_id(mod_id) == _norm_id(GECKOLIB_MOD_ID) else ""
             )
-            dep_state, dep_current = _mod_state(installed, mod_id, min_version)
+            dep_state, dep_current = _mod_state_any(installed, mod_ids, min_version)
             dep_note = ""
             if dep_state == STATE_OUTDATED:
                 dep_note = f"已装 {dep_current}，需要 ≥{min_version}"
@@ -12170,6 +12192,11 @@ def verify(mods_dir: Path, release: CompanionRelease | None) -> list[str]:
 
 
 def unlocked(affinity: int, developer: bool = False) -> bool:
+    """好感度达到 MIN_AFFINITY，或开了开发者模式，才允许下载伴侣模组。
+
+    未解锁时 OC 菜单里不会出现下载入口；对话框里再按同样的条件
+    校验一次按钮，避免通过其它调用路径绕过。
+    """
     if developer:
         return True
     try:
@@ -14505,7 +14532,8 @@ def import_curseforge_pack(
 
     def loader_progress(percent: int, message: str) -> None:
         check_cancel()
-        progress(loader_stage_percent(percent), message)
+        # 自带文件解压占 3%–11%，加载器阶段接在后面到 46%。
+        progress(11 + int(loader_stage_percent(percent) * 0.78), message)
 
     mc_version = info.minecraft_version
     loader_kind = info.loader_key
@@ -14522,13 +14550,107 @@ def import_curseforge_pack(
     progress(2, "检查整合包与加载器…")
     check_cancel()
 
+    run_dir = version_game_dir(game_dir, version_id, isolated)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    mods_dir = run_dir / "mods"
+
+    imported = 0
+    skipped = 0
+    imported_bytes = 0
+    downloaded = 0
+    total_files = max(1, len(info.files))
+
+    # 先把整合包自带的 config / 地图 / 资源包直接解压到本地目标目录，
+    # 这一步不联网。即使后面的 Mod 下载中断或取消，本地内容也已经就位。
+    progress(3, "解压整合包自带文件…")
+    override_total = sum(max(0, item.size) for item in info.overrides) or 1
+    jobs: list[ExtractJob] = []
+    groups: dict[str, list[int]] = {}
+    try:
+        with zipfile.ZipFile(info.path) as zf:
+            indexes: dict[str, int] = {}
+            for item in info.overrides:
+                check_cancel()
+                destination = _inside(run_dir, run_dir / item.relative)
+                reserved = item.relative.split("/", 1)[0].lower()
+                if reserved in _RESERVED_OVERRIDE_DIRS:
+                    raise CurseForgePackError(
+                        f"整合包覆盖文件写入了保留目录：{item.relative}"
+                    )
+                if item.relative.lower() == f"{version_id}.json".lower():
+                    raise CurseForgePackError(
+                        "整合包覆盖文件试图替换版本 JSON，已拒绝导入"
+                    )
+                try:
+                    entry = zf.getinfo(item.member)
+                except KeyError as exc:
+                    raise CurseForgePackError(
+                        f"整合包里找不到覆盖文件：{item.relative}"
+                    ) from exc
+                job = ExtractJob(entry, destination, item.relative)
+                key = item.relative.lower()
+                if key in indexes:
+                    jobs[indexes[key]] = job
+                    groups[key][0] += 1
+                    groups[key][1] += max(0, item.size)
+                else:
+                    indexes[key] = len(jobs)
+                    groups[key] = [
+                        1,
+                        max(0, item.size),
+                        1 if destination.exists() else 0,
+                    ]
+                    jobs.append(job)
+    except CurseForgePackError:
+        raise
+    except zipfile.BadZipFile as exc:
+        raise CurseForgePackError("整合包在导入过程中损坏") from exc
+    except OSError as exc:
+        raise CurseForgePackError(f"读取整合包文件失败：{exc}") from exc
+
+    check_cancel()
+
+    def override_progress(done_bytes: int, _files: int, label: str) -> None:
+        if label:
+            progress(
+                min(11, 3 + int(8 * done_bytes / override_total)),
+                f"放入 {label}",
+            )
+
+    extract_threads = max(
+        1, min(DEFAULT_EXTRACT_THREADS, int(threads or DEFAULT_EXTRACT_THREADS))
+    )
+    try:
+        stats = extract_zip_entries(
+            info.path,
+            jobs,
+            threads=extract_threads,
+            overwrite=overwrite,
+            cancel_event=cancel,
+            progress_cb=override_progress,
+        )
+    except ZipExtractCancelled as exc:
+        raise CurseForgePackError("导入已取消") from exc
+    except ZipExtractError as exc:
+        raise CurseForgePackError(f"解压覆盖文件失败：{exc}") from exc
+    imported += stats.added
+    skipped += stats.skipped
+    imported_bytes += stats.bytes_written
+    for count, size, existed in groups.values():
+        if count <= 1:
+            continue
+        if existed and not overwrite:
+            skipped += count - 1
+        else:
+            imported += count - 1
+            imported_bytes += size
+    if stats.added:
+        log(f"整合包自带文件已解压：{stats.added} 个")
+    check_cancel()
+
     inherits_from = ""
     if loader_kind:
-        if loader_kind in ("forge", "neoforge") and not java_path:
-            raise CurseForgePackError(
-                f"安装 {info.loader} 需要 Java，请先在设置里选择 Java。"
-            )
-        progress(3, f"安装 Minecraft {mc_version} + {info.loader}…")
+        progress(11, f"安装 Minecraft {mc_version} + {info.loader}…")
         inherits_from = loader_installer(
             game_dir,
             mc_version,
@@ -14542,7 +14664,7 @@ def import_curseforge_pack(
         )
         check_cancel()
     else:
-        progress(3, f"安装 Minecraft {mc_version}…")
+        progress(11, f"安装 Minecraft {mc_version}…")
         target_installer = installer or Installer(
             game_dir,
             source=source,
@@ -14560,16 +14682,6 @@ def import_curseforge_pack(
     progress(46, "写入版本骨架…")
     _write_version_wrapper(game_dir, version_id, inherits_from)
     log(f"已创建版本 {version_id}，继承 {inherits_from}")
-
-    run_dir = version_game_dir(game_dir, version_id, isolated)
-    run_dir.mkdir(parents=True, exist_ok=True)
-    mods_dir = run_dir / "mods"
-
-    imported = 0
-    skipped = 0
-    imported_bytes = 0
-    downloaded = 0
-    total_files = max(1, len(info.files))
 
     def resolve(item: CurseForgeFile) -> tuple[CurseForgeFile, dict[str, Any]]:
         check_cancel()
@@ -14666,88 +14778,6 @@ def import_curseforge_pack(
             )
     else:
         downloaded = 0
-
-    override_total = sum(max(0, item.size) for item in info.overrides) or 1
-    jobs: list[ExtractJob] = []
-    groups: dict[str, list[int]] = {}
-    try:
-        with zipfile.ZipFile(info.path) as zf:
-            indexes: dict[str, int] = {}
-            for item in info.overrides:
-                check_cancel()
-                destination = _inside(run_dir, run_dir / item.relative)
-                reserved = item.relative.split("/", 1)[0].lower()
-                if reserved in _RESERVED_OVERRIDE_DIRS:
-                    raise CurseForgePackError(
-                        f"整合包覆盖文件写入了保留目录：{item.relative}"
-                    )
-                if item.relative.lower() == f"{version_id}.json".lower():
-                    raise CurseForgePackError(
-                        "整合包覆盖文件试图替换版本 JSON，已拒绝导入"
-                    )
-                try:
-                    entry = zf.getinfo(item.member)
-                except KeyError as exc:
-                    raise CurseForgePackError(
-                        f"整合包里找不到覆盖文件：{item.relative}"
-                    ) from exc
-                job = ExtractJob(entry, destination, item.relative)
-                key = item.relative.lower()
-                if key in indexes:
-                    jobs[indexes[key]] = job
-                    groups[key][0] += 1
-                    groups[key][1] += max(0, item.size)
-                else:
-                    indexes[key] = len(jobs)
-                    groups[key] = [
-                        1,
-                        max(0, item.size),
-                        1 if destination.exists() else 0,
-                    ]
-                    jobs.append(job)
-    except CurseForgePackError:
-        raise
-    except zipfile.BadZipFile as exc:
-        raise CurseForgePackError("整合包在导入过程中损坏") from exc
-    except OSError as exc:
-        raise CurseForgePackError(f"读取整合包文件失败：{exc}") from exc
-
-    check_cancel()
-
-    def override_progress(done_bytes: int, _files: int, label: str) -> None:
-        if label:
-            progress(
-                min(99, 92 + int(7 * done_bytes / override_total)),
-                f"放入 {label}",
-            )
-
-    extract_threads = max(
-        1, min(DEFAULT_EXTRACT_THREADS, int(threads or DEFAULT_EXTRACT_THREADS))
-    )
-    try:
-        stats = extract_zip_entries(
-            info.path,
-            jobs,
-            threads=extract_threads,
-            overwrite=overwrite,
-            cancel_event=cancel,
-            progress_cb=override_progress,
-        )
-    except ZipExtractCancelled as exc:
-        raise CurseForgePackError("导入已取消") from exc
-    except ZipExtractError as exc:
-        raise CurseForgePackError(f"解压覆盖文件失败：{exc}") from exc
-    imported += stats.added
-    skipped += stats.skipped
-    imported_bytes += stats.bytes_written
-    for count, size, existed in groups.values():
-        if count <= 1:
-            continue
-        if existed and not overwrite:
-            skipped += count - 1
-        else:
-            imported += count - 1
-            imported_bytes += size
 
     check_cancel()
     progress(100, "猫猫已经把 CurseForge 整合包搬进猫窝")
@@ -25144,8 +25174,10 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 CREATE_NO_WINDOW = 0x08000000
 
@@ -25325,7 +25357,75 @@ def pick_java(
     suitable = [i for i in installs if i.major >= required]
     if not suitable:
         return installs[0] if installs else None
-    return min(suitable, key=lambda i: i.major)
+    return min(suitable, key=lambda i: i.major)
+
+
+def required_java_major(mc_version: str) -> int:
+    """按 Minecraft 版本推算最低 Java 主版本。"""
+    pieces = [int(x) for x in re.findall(r"\d+", str(mc_version))[:3]]
+    if len(pieces) < 2:
+        return 21
+    major, minor = pieces[0], pieces[1]
+    patch = pieces[2] if len(pieces) > 2 else 0
+    # 2026 年起 Mojang 改用年份版本号（26.x），最低要求 Java 25。
+    if major >= 26:
+        return 25
+    if major > 1 or (major == 1 and minor >= 21):
+        return 21
+    if (major, minor, patch) >= (1, 20, 5):
+        return 21
+    if (major, minor) >= (1, 18):
+        return 17
+    if (major, minor) == (1, 17):
+        return 16
+    return 8
+
+
+def ensure_java(
+    required_major: int,
+    preferred: str = "",
+    *,
+    installs: list[JavaInfo] | None = None,
+    allow_download: bool = True,
+    status_cb: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> JavaInfo | None:
+    """挑一个满足要求的 Java；本机没有合适的就下载启动器运行时。
+
+    调用方没有手动指定 Java 时（例如导入 Forge / NeoForge 整合包），
+    不应该逼用户先去设置页选择，这里直接复用本机已有的 Java。
+    返回 None 表示确实没有可用 Java。
+    """
+    required = max(8, int(required_major or 8))
+    pool = list(installs or [])
+    if not pool:
+        pool = detect_java_installs(preferred)
+    chosen = pick_java(pool, required, preferred) if pool else None
+    if chosen is not None and (not chosen.major or chosen.major >= required):
+        return chosen
+
+    # 指定的 Java 版本过低时，再从全部已安装的 Java 里挑一个够新的。
+    suitable = [info for info in pool if info.major >= required]
+    if suitable:
+        return min(suitable, key=lambda info: info.major)
+    if not allow_download:
+        return None
+
+    try:
+        from .java_runtime import ensure_java_runtime
+    except Exception:
+        return None
+    if status_cb is not None:
+        try:
+            status_cb(f"没有找到满足要求的 Java，准备 Java {required} 运行环境…")
+        except Exception:
+            pass
+    try:
+        return ensure_java_runtime(
+            required, status_cb=status_cb, cancel_event=cancel_event
+        )
+    except Exception:
+        return None
 
 
 ################################################################################
@@ -26961,6 +27061,7 @@ from .installer import (
     _http_open,
     mirror_urls,
 )
+from .java import ensure_java, required_java_major
 from .versions import scan_versions, version_json_path
 
 ProgressCallback = Callable[[int, str], None]
@@ -27682,6 +27783,56 @@ def _run_installer(
         raise LoaderError(f"安装器退出代码 {code}，请查看上方日志")
 
 
+def _expected_loader_versions(
+    mc_version: str, kind: str, loader_version: str
+) -> list[str]:
+    """加载器安装器可能生成的版本目录名，用于复用已装好的加载器。"""
+    short_version = loader_version
+    if short_version.startswith(f"{mc_version}-"):
+        short_version = short_version[len(mc_version) + 1 :]
+    expected: list[str] = []
+    if kind == "forge":
+        expected.extend(
+            [
+                f"{mc_version}-forge-{loader_version}",
+                f"{mc_version}-forge-{short_version}",
+            ]
+        )
+    elif kind == "neoforge":
+        expected.extend(
+            [
+                f"neoforge-{loader_version}",
+                f"{mc_version}-neoforge-{loader_version}",
+                f"{mc_version}-forge-{short_version}",
+                f"{mc_version}-neoforge-{short_version}",
+            ]
+        )
+    return list(dict.fromkeys(expected))
+
+
+def _loader_version_ready(game_dir: Path, version_id: str) -> bool:
+    path = version_json_path(game_dir, version_id)
+    try:
+        if path.stat().st_size > 8 * 1024 * 1024:
+            return False
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return False
+    if not isinstance(data, dict):
+        return False
+    return bool(data.get("libraries") or data.get("mainClass"))
+
+
+def _installed_loader_version(
+    game_dir: Path, mc_version: str, kind: str, loader_version: str
+) -> str:
+    """已经装好的同版本加载器直接复用，不再下载安装器，也不再要求 Java。"""
+    for version_id in _expected_loader_versions(mc_version, kind, loader_version):
+        if _loader_version_ready(game_dir, version_id):
+            return version_id
+    return ""
+
+
 def _find_loader_version(
     game_dir: Path,
     mc_version: str,
@@ -27708,22 +27859,7 @@ def _find_loader_version(
     # 安装器生成的版本 ID 不一定带完整的加载器版本（例如 NeoForge 1.20.1
     # 会生成 1.20.1-forge-47.1.106），重装时该目录也已在 before 集合里，
     # 因此这里用兼容的短版本号做一次确定性查找。
-    short_version = loader_version
-    if short_version.startswith(f"{mc_version}-"):
-        short_version = short_version[len(mc_version) + 1 :]
-    expected: list[str] = []
-    if kind == "forge":
-        expected.append(f"{mc_version}-forge-{short_version}")
-    else:
-        expected.extend(
-            [
-                f"neoforge-{loader_version}",
-                f"{mc_version}-neoforge-{loader_version}",
-                f"{mc_version}-forge-{short_version}",
-                f"{mc_version}-neoforge-{short_version}",
-            ]
-        )
-    for version_id in dict.fromkeys(expected):
+    for version_id in _expected_loader_versions(mc_version, kind, loader_version):
         if version_json_path(game_dir, version_id).exists():
             return version_id
     raise LoaderError("安装器已结束，但没有找到生成的版本，请查看日志")
@@ -27869,8 +28005,32 @@ def install_loader(
 
     if kind not in LOADER_NAMES:
         raise LoaderError("未知的加载器类型")
-    if kind != "fabric" and not java_path:
-        raise LoaderError(f"安装 {LOADER_NAMES[kind]} 需要 Java，请先在设置中选择 Java")
+
+    if kind in ("forge", "neoforge"):
+        installed = _installed_loader_version(
+            game_dir, mc_version, kind, loader_version
+        )
+        if installed:
+            # 整合包反复导入时不应该重新下载安装器，更不应该因为没指定
+            # Java 就被挡在门外：同版本加载器已经在本机了，直接复用。
+            log(f"{LOADER_NAMES[kind]} {loader_version} 已安装，复用 {installed}")
+            progress(50, f"复用已安装的 {LOADER_NAMES[kind]}")
+            return installed
+        if not java_path:
+            required = required_java_major(mc_version)
+            chosen = ensure_java(
+                required,
+                status_cb=lambda text: log(text),
+                cancel_event=cancel_event,
+            )
+            if chosen is None:
+                raise LoaderError(
+                    f"安装 {LOADER_NAMES[kind]} 需要 Java {required}，"
+                    "本机没有找到可用版本，自动下载也没有成功。"
+                    "请到设置中选择 java.exe，或手动安装 Java。"
+                )
+            java_path = chosen.path
+            log(f"未指定 Java，自动选用 Java {chosen.major or '?'}：{chosen.path}")
 
     progress(1, f"准备安装 {LOADER_NAMES[kind]}…")
     if kind == "fabric":
@@ -35213,7 +35373,8 @@ def import_modrinth_pack(
 
     def loader_progress(percent: int, message: str) -> None:
         check_cancel()
-        progress(loader_stage_percent(percent), message)
+        # 自带文件解压占 3%–11%，加载器阶段接在后面到 46%。
+        progress(11 + int(loader_stage_percent(percent) * 0.78), message)
 
     mc_version = info.minecraft_version
     loader_kind = info.loader_kind
@@ -35225,13 +35386,107 @@ def import_modrinth_pack(
     progress(2, "检查整合包与加载器…")
     check_cancel()
 
+    run_dir = version_game_dir(game_dir, version_id, isolated)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    imported = 0
+    skipped = 0
+    imported_bytes = 0
+    downloaded = 0
+    reused = 0
+    total_files = max(1, len(info.files))
+
+    # 先把整合包自带的 config / 地图 / 资源包直接解压到本地目标目录，
+    # 这一步不联网。即使后面的 Mod 下载中断或取消，本地内容也已经就位。
+    progress(3, "解压整合包自带文件…")
+    override_total = sum(max(0, item.size) for item in info.overrides) or 1
+    jobs: list[ExtractJob] = []
+    groups: dict[str, list[int]] = {}
+    try:
+        with zipfile.ZipFile(info.path) as zf:
+            ordered = sorted(info.overrides, key=lambda item: item.client_only)
+            indexes: dict[str, int] = {}
+            for item in ordered:
+                check_cancel()
+                destination = _inside(run_dir, run_dir / item.relative)
+                reserved = item.relative.split("/", 1)[0].lower()
+                if reserved in _RESERVED_OVERRIDE_DIRS:
+                    raise ModrinthPackError(
+                        f"整合包覆盖文件写入了保留目录：{item.relative}"
+                    )
+                if item.relative.lower() == f"{version_id}.json".lower():
+                    raise ModrinthPackError(
+                        "整合包覆盖文件试图替换版本 JSON，已拒绝导入"
+                    )
+                try:
+                    entry = zf.getinfo(item.member)
+                except KeyError as exc:
+                    raise ModrinthPackError(
+                        f"整合包里找不到覆盖文件：{item.relative}"
+                    ) from exc
+                job = ExtractJob(entry, destination, item.relative)
+                key = item.relative.lower()
+                if key in indexes:
+                    jobs[indexes[key]] = job
+                    groups[key][0] += 1
+                    groups[key][1] += max(0, item.size)
+                else:
+                    indexes[key] = len(jobs)
+                    groups[key] = [
+                        1,
+                        max(0, item.size),
+                        1 if destination.exists() else 0,
+                    ]
+                    jobs.append(job)
+    except ModrinthPackError:
+        raise
+    except zipfile.BadZipFile as exc:
+        raise ModrinthPackError("整合包在导入过程中损坏") from exc
+    except OSError as exc:
+        raise ModrinthPackError(f"读取整合包文件失败：{exc}") from exc
+
+    check_cancel()
+
+    def override_progress(done_bytes: int, _files: int, label: str) -> None:
+        if label:
+            progress(
+                min(11, 3 + int(8 * done_bytes / override_total)),
+                f"放入 {label}",
+            )
+
+    extract_threads = max(
+        1, min(DEFAULT_EXTRACT_THREADS, int(threads or DEFAULT_EXTRACT_THREADS))
+    )
+    try:
+        stats = extract_zip_entries(
+            info.path,
+            jobs,
+            threads=extract_threads,
+            overwrite=overwrite,
+            cancel_event=cancel,
+            progress_cb=override_progress,
+        )
+    except ZipExtractCancelled as exc:
+        raise ModrinthPackError("导入已取消") from exc
+    except ZipExtractError as exc:
+        raise ModrinthPackError(f"解压覆盖文件失败：{exc}") from exc
+    imported += stats.added
+    skipped += stats.skipped
+    imported_bytes += stats.bytes_written
+    for count, size, existed in groups.values():
+        if count <= 1:
+            continue
+        if existed and not overwrite:
+            skipped += count - 1
+        else:
+            imported += count - 1
+            imported_bytes += size
+    if stats.added:
+        log(f"整合包自带文件已解压：{stats.added} 个")
+    check_cancel()
+
     inherits_from = ""
     if loader_kind:
-        if loader_kind in ("forge", "neoforge") and not java_path:
-            raise ModrinthPackError(
-                f"安装 {info.loader} 需要 Java，请先在设置里选择 Java。"
-            )
-        progress(3, f"安装 Minecraft {mc_version} + {info.loader}…")
+        progress(11, f"安装 Minecraft {mc_version} + {info.loader}…")
         inherits_from = loader_installer(
             game_dir,
             mc_version,
@@ -35245,7 +35500,7 @@ def import_modrinth_pack(
         )
         check_cancel()
     else:
-        progress(3, f"安装 Minecraft {mc_version}…")
+        progress(11, f"安装 Minecraft {mc_version}…")
         target_installer = installer or Installer(
             game_dir,
             source=source,
@@ -35263,15 +35518,6 @@ def import_modrinth_pack(
     progress(46, "写入版本骨架…")
     _write_version_wrapper(game_dir, version_id, inherits_from)
     log(f"已创建版本 {version_id}，继承 {inherits_from}")
-
-    run_dir = version_game_dir(game_dir, version_id, isolated)
-    run_dir.mkdir(parents=True, exist_ok=True)
-    imported = 0
-    skipped = 0
-    imported_bytes = 0
-    downloaded = 0
-    reused = 0
-    total_files = max(1, len(info.files))
 
     # 本地已有同哈希文件时直接复制，避免整包重新下载。
     wanted: dict[str, set[int]] = {}
@@ -35376,89 +35622,6 @@ def import_modrinth_pack(
             )
     else:
         downloaded = 0
-
-    override_total = sum(max(0, item.size) for item in info.overrides) or 1
-    jobs: list[ExtractJob] = []
-    groups: dict[str, list[int]] = {}
-    try:
-        with zipfile.ZipFile(info.path) as zf:
-            ordered = sorted(info.overrides, key=lambda item: item.client_only)
-            indexes: dict[str, int] = {}
-            for item in ordered:
-                check_cancel()
-                destination = _inside(run_dir, run_dir / item.relative)
-                reserved = item.relative.split("/", 1)[0].lower()
-                if reserved in _RESERVED_OVERRIDE_DIRS:
-                    raise ModrinthPackError(
-                        f"整合包覆盖文件写入了保留目录：{item.relative}"
-                    )
-                if item.relative.lower() == f"{version_id}.json".lower():
-                    raise ModrinthPackError(
-                        "整合包覆盖文件试图替换版本 JSON，已拒绝导入"
-                    )
-                try:
-                    entry = zf.getinfo(item.member)
-                except KeyError as exc:
-                    raise ModrinthPackError(
-                        f"整合包里找不到覆盖文件：{item.relative}"
-                    ) from exc
-                job = ExtractJob(entry, destination, item.relative)
-                key = item.relative.lower()
-                if key in indexes:
-                    jobs[indexes[key]] = job
-                    groups[key][0] += 1
-                    groups[key][1] += max(0, item.size)
-                else:
-                    indexes[key] = len(jobs)
-                    groups[key] = [
-                        1,
-                        max(0, item.size),
-                        1 if destination.exists() else 0,
-                    ]
-                    jobs.append(job)
-    except ModrinthPackError:
-        raise
-    except zipfile.BadZipFile as exc:
-        raise ModrinthPackError("整合包在导入过程中损坏") from exc
-    except OSError as exc:
-        raise ModrinthPackError(f"读取整合包文件失败：{exc}") from exc
-
-    check_cancel()
-
-    def override_progress(done_bytes: int, _files: int, label: str) -> None:
-        if label:
-            progress(
-                min(99, 92 + int(7 * done_bytes / override_total)),
-                f"放入 {label}",
-            )
-
-    extract_threads = max(
-        1, min(DEFAULT_EXTRACT_THREADS, int(threads or DEFAULT_EXTRACT_THREADS))
-    )
-    try:
-        stats = extract_zip_entries(
-            info.path,
-            jobs,
-            threads=extract_threads,
-            overwrite=overwrite,
-            cancel_event=cancel,
-            progress_cb=override_progress,
-        )
-    except ZipExtractCancelled as exc:
-        raise ModrinthPackError("导入已取消") from exc
-    except ZipExtractError as exc:
-        raise ModrinthPackError(f"解压覆盖文件失败：{exc}") from exc
-    imported += stats.added
-    skipped += stats.skipped
-    imported_bytes += stats.bytes_written
-    for count, size, existed in groups.values():
-        if count <= 1:
-            continue
-        if existed and not overwrite:
-            skipped += count - 1
-        else:
-            imported += count - 1
-            imported_bytes += size
 
     check_cancel()
     progress(100, "猫猫已经把 Modrinth 整合包搬进猫窝")
@@ -46422,23 +46585,9 @@ def check_port(port: int, host: str = "") -> bool:
 
 
 def required_java_major(mc_version: str) -> int:
-    pieces = [int(x) for x in re.findall(r"\d+", str(mc_version))[:3]]
-    if len(pieces) < 2:
-        return 21
-    major, minor = pieces[0], pieces[1]
-    patch = pieces[2] if len(pieces) > 2 else 0
-    # 2026 年起 Mojang 改用年份版本号（26.x），Paper 与官方服务端最低要求 Java 25。
-    if major >= 26:
-        return 25
-    if major > 1 or (major == 1 and minor >= 21):
-        return 21
-    if (major, minor, patch) >= (1, 20, 5):
-        return 21
-    if (major, minor) >= (1, 18):
-        return 17
-    if (major, minor) == (1, 17):
-        return 16
-    return 8
+    from .java import required_java_major as _required_java_major
+
+    return _required_java_major(mc_version)
 
 
 def send_to_recycle_bin(path: Path) -> tuple[bool, str]:
@@ -53880,6 +54029,7 @@ class CompanionDialog(StyledDialog):
         self.main.download_center.task_progress.connect(self._on_task_progress)
         self.main.download_center.task_finished.connect(self._on_task_finished)
         self._load_targets()
+        self._refresh_gate()
         self._restore_task()
         self._start_manifest()
         self.adjustSize()
@@ -54099,6 +54249,7 @@ class CompanionDialog(StyledDialog):
             self.action_btn.setText(f"安装缺失项（{len(pending)}）")
         else:
             self.action_btn.setText("安装缺失项")
+        self._refresh_gate()
         self.action_btn.setEnabled(bool(pending) and self._gate_open())
         self.refresh_btn.setEnabled(True)
         if pending:
@@ -62355,15 +62506,13 @@ class MainWindow(QWidget):
         if not judgement.has_any(state):
             chat.setToolTip("先在困难模式的审判战里带回一件信物")
         menu.addSeparator()
-        companion = menu.addAction("下载伴侣模组")
+        # 好感度没到 MIN_AFFINITY 且没开开发者模式时，菜单里不出现下载
+        # 入口；开发者模式下保留，方便调试。
         if companion_mod.unlocked(affinity, bool(self.config.developer_unlocked)):
+            companion = menu.addAction("下载伴侣模组")
             companion.setToolTip("把 LFELKEEA 装进 1.21.11 的 Fabric 版本")
-        else:
-            companion.setToolTip(
-                f"好感度达到 {companion_mod.MIN_AFFINITY} 后解锁"
-            )
-        companion.triggered.connect(self.open_companion_dialog)
-        menu.addSeparator()
+            companion.triggered.connect(self.open_companion_dialog)
+            menu.addSeparator()
         config = menu.addAction("AI 接口设置")
         config.triggered.connect(self.open_oc_config)
         menu.exec(global_pos if global_pos is not None else QCursor.pos())
@@ -70505,6 +70654,7 @@ class OptimizeDialog(StyledDialog):
 ################################################################################
 from __future__ import annotations
 
+import json
 import threading
 from pathlib import Path
 
@@ -70556,6 +70706,22 @@ from . import icons
 from .dialogs import ConfirmDialog, StyledDialog
 from .download_center import TASK_CANCELLED, DownloadTask, TASK_SUCCESS
 from .widgets import badge, colors
+
+
+def _pack_wrapper_resumable(version_dir: Path, version_id: str) -> bool:
+    """上一次导入中断留下的版本骨架（只有 inheritsFrom）可以继续导入。"""
+    path = version_dir / f"{version_id}.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return False
+    if not isinstance(data, dict) or str(data.get("id") or "") != version_id:
+        return False
+    return bool(
+        data.get("inheritsFrom")
+        and not data.get("libraries")
+        and not data.get("mainClass")
+    )
 
 
 def _count_files(root: Path) -> int:
@@ -71266,9 +71432,16 @@ class PackImportDialog(StyledDialog):
             return
         version_dir = self.main.config.game_path / "versions" / target
         resume = bool(
-            self._attempted_version_id
-            and self._attempted_version_id == target
-            and version_dir.exists()
+            version_dir.exists()
+            and (
+                (
+                    self._attempted_version_id
+                    and self._attempted_version_id == target
+                )
+                # 上次导入中途失败（例如缺少 Java）会留下版本骨架，
+                # 再次导入同名整合包时直接续传，不要逼用户先删目录。
+                or _pack_wrapper_resumable(version_dir, target)
+            )
         )
         if version_dir.exists() and not resume:
             suggestion = unique_version_id(self.main.config.game_path, target)
@@ -111104,9 +111277,24 @@ class TargetAndScanTests(CompanionTestCase):
         self.assertTrue(installed.has("other_mod"))
         self.assertFalse(installed.has("missing"))
 
+    def test_scan_tolerates_control_chars_in_metadata(self) -> None:
+        """部分模组的 fabric.mod.json 带裸控制字符，不能因此漏识别。"""
+        mods = self.game_dir / "versions" / "MyFabric" / "mods"
+        mods.mkdir(parents=True, exist_ok=True)
+        payload = (
+            b'{"id": "ctrl_mod", "version": "1.0", '
+            b'"description": "bad\x01char"}'
+        )
+        with zipfile.ZipFile(mods / "ctrl.jar", "w") as archive:
+            archive.writestr("fabric.mod.json", payload)
+        installed = companion.scan_mods(mods)
+        self.assertTrue(installed.has("ctrl_mod"))
+        self.assertEqual(installed.version("ctrl_mod"), "1.0")
+
     def test_unlocked_threshold(self) -> None:
         self.assertFalse(companion.unlocked(79, False))
         self.assertTrue(companion.unlocked(80, False))
+        # 开发者模式保留调试入口；未解锁时 OC 菜单不会显示下载项。
         self.assertTrue(companion.unlocked(0, True))
 
 
@@ -111153,7 +111341,7 @@ class BuildPlanTests(CompanionTestCase):
         mods = self.game_dir / "versions" / "MyFabric" / "mods"
         _write_jar(mods / "core-companion-2.5.0.jar", "core_companion", "2.5.0")
         _write_jar(mods / "geckolib-5.4.5.jar", "geckolib", "5.4.5")
-        _write_jar(mods / "fabric-api.jar", "fabric", "0.141.7+1.21.11")
+        _write_jar(mods / "fabric-api.jar", "fabric-api", "0.141.7+1.21.11")
         target = companion.list_targets(self._config())[0]
         with self._patch_network():
             plan = companion.build_plan(target, self._release("0.1.0"))
@@ -111168,7 +111356,7 @@ class BuildPlanTests(CompanionTestCase):
         mods = self.game_dir / "versions" / "MyFabric" / "mods"
         _write_jar(mods / "core-companion-2.6.0.jar", "core_companion", "2.6.0")
         _write_jar(mods / "geckolib-5.4.6.jar", "geckolib", "5.4.6")
-        _write_jar(mods / "fabric-api.jar", "fabric", "0.141.7+1.21.11")
+        _write_jar(mods / "fabric-api.jar", "fabric-api", "0.141.7+1.21.11")
         _write_jar(mods / "addon.jar", "lfelkeea_core_addon", "0.1.0")
         target = companion.list_targets(self._config())[0]
         with self._patch_network():
@@ -111218,13 +111406,50 @@ class BuildPlanTests(CompanionTestCase):
         ):
             plan = companion.build_plan(target, self._release())
         ids = {item.title: item.mod_id for item in plan.items}
-        self.assertEqual(ids["Fabric API"], "fabric")
-        self.assertEqual(ids["3D Skin Layers"], "3dskinlayers")
+        self.assertEqual(ids["Fabric API"], "fabric-api")
+        self.assertEqual(ids["3D Skin Layers"], "skinlayers3d")
 
         # 已经装了这两个模组时应识别为就绪，而不是重复下载。
+        # fabric-api 和 skinlayers3d 才是 jar 里 fabric.mod.json 的真实 id。
+        mods = self.game_dir / "versions" / "MyFabric" / "mods"
+        _write_jar(mods / "fabric-api.jar", "fabric-api", "0.141.7+1.21.11")
+        _write_jar(mods / "3d-skin-layers.jar", "skinlayers3d", "1.7.0")
+        with mock.patch.multiple(
+            companion.modrinth,
+            fetch_mod_versions=mock.Mock(side_effect=fetch),
+            fetch_projects=mock.Mock(return_value=projects),
+        ):
+            plan = companion.build_plan(target, self._release())
+        states = {item.title: item.state for item in plan.items}
+        self.assertEqual(states["Fabric API"], companion.STATE_OK)
+        self.assertEqual(states["3D Skin Layers"], companion.STATE_OK)
+
+    def test_dependency_accepts_legacy_jar_ids(self) -> None:
+        """旧版 jar 的 fabric.mod.json id 也要认，避免升级后误报缺失。"""
+
+        def fetch(project_id, loader="", game_version="", content_type="mod"):
+            if project_id == companion.COMPANION_PROJECT:
+                return [
+                    _version(
+                        "2.6.0",
+                        "core-companion-2.6.0.jar",
+                        [FABRIC_ID, SKIN_ID],
+                    )
+                ]
+            if project_id == FABRIC_ID:
+                return [_version("0.141.7+1.21.11", "fabric-api-0.141.7.jar")]
+            if project_id == SKIN_ID:
+                return [_version("1.7.0", "3d-skin-layers-1.7.0.jar")]
+            return []
+
+        projects = {
+            FABRIC_ID: {"title": "Fabric API", "slug": "fabric-api"},
+            SKIN_ID: {"title": "3D Skin Layers", "slug": "3d-skin-layers"},
+        }
         mods = self.game_dir / "versions" / "MyFabric" / "mods"
         _write_jar(mods / "fabric-api.jar", "fabric", "0.141.7+1.21.11")
         _write_jar(mods / "3d-skin-layers.jar", "3dskinlayers", "1.7.0")
+        target = companion.list_targets(self._config())[0]
         with mock.patch.multiple(
             companion.modrinth,
             fetch_mod_versions=mock.Mock(side_effect=fetch),
@@ -114043,7 +114268,10 @@ from darkitten.downloader import (  # noqa: E402
     DownloadCancelled,
     download_batch,
 )
-from darkitten.modrinth_pack import import_modrinth_pack  # noqa: E402
+from darkitten.modrinth_pack import (  # noqa: E402
+    ModrinthPackError,
+    import_modrinth_pack,
+)
 
 
 def _reset_net(level: str = "normal") -> None:
@@ -114052,7 +114280,9 @@ def _reset_net(level: str = "normal") -> None:
     net_tune._disk_loaded = True
 
 
-def _build_pack(path: Path, files: list[dict]) -> None:
+def _build_pack(
+    path: Path, files: list[dict], overrides: dict[str, bytes] | None = None
+) -> None:
     manifest = {
         "formatVersion": 1,
         "game": "minecraft",
@@ -114063,6 +114293,8 @@ def _build_pack(path: Path, files: list[dict]) -> None:
     }
     with zipfile.ZipFile(path, "w") as archive:
         archive.writestr("modrinth.index.json", json.dumps(manifest))
+        for name, payload in (overrides or {}).items():
+            archive.writestr(f"overrides/{name}", payload)
 
 
 def _file_entry(path: str, payload: bytes) -> dict:
@@ -114091,7 +114323,7 @@ class ImportReuseTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._temp.cleanup()
 
-    def _import(self, download_func):
+    def _import(self, download_func, pack=None, target="PHS-Test", **kwargs):
         calls: list[str] = []
 
         def fake_download(url, dest, **kwargs):
@@ -114099,11 +114331,14 @@ class ImportReuseTests(unittest.TestCase):
             return download_func(url, dest, **kwargs)
 
         result = import_modrinth_pack(
-            self.pack,
+            pack or self.pack,
             self.game_dir,
-            "PHS-Test",
-            loader_installer=lambda *args, **kwargs: "fabric-loader-test-1.21.11",
+            target,
+            loader_installer=lambda *args, **cb_kwargs: (
+                "fabric-loader-test-1.21.11"
+            ),
             download_func=fake_download,
+            **kwargs,
         )
         return result, calls
 
@@ -114143,6 +114378,93 @@ class ImportReuseTests(unittest.TestCase):
             self.game_dir / "versions" / "PHS-Test" / "mods" / "sample.jar"
         )
         self.assertEqual(destination.read_bytes(), self.payload)
+
+    def test_overrides_extracted_before_download_finishes(self) -> None:
+        """自带的 config 等文件必须先落盘，下载挂了也不影响本地内容。"""
+        pack = self.root / "with-overrides.mrpack"
+        _build_pack(
+            pack,
+            [_file_entry("mods/sample.jar", self.payload)],
+            overrides={
+                "config/test.toml": b"enabled = true\n",
+                "mods/.keep": b"",
+            },
+        )
+
+        def always_fail(url, dest, **kwargs):
+            raise RuntimeError("模拟 400MB 模组下载失败")
+
+        with self.assertRaises(ModrinthPackError):
+            self._import(always_fail, pack=pack)
+
+        version_root = self.game_dir / "versions" / "PHS-Test"
+        self.assertEqual(
+            (version_root / "config" / "test.toml").read_bytes(),
+            b"enabled = true\n",
+        )
+        # 版本骨架已经写入，下次导入可以直接续传。
+        wrapper = version_root / "PHS-Test.json"
+        self.assertTrue(wrapper.exists())
+        data = json.loads(wrapper.read_text(encoding="utf-8"))
+        self.assertEqual(data.get("id"), "PHS-Test")
+        self.assertTrue(data.get("inheritsFrom"))
+
+
+class WrapperResumeTests(unittest.TestCase):
+    """上次导入中断留下的版本骨架应该可以继续导入。"""
+
+    def setUp(self) -> None:
+        self._temp = tempfile.TemporaryDirectory()
+        self.root = Path(self._temp.name)
+
+    def tearDown(self) -> None:
+        self._temp.cleanup()
+
+    def _wrapper(self, version_id: str, data: dict) -> Path:
+        folder = self.root / "versions" / version_id
+        folder.mkdir(parents=True)
+        path = folder / f"{version_id}.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return path
+
+    def test_thin_wrapper_is_resumable(self) -> None:
+        from darkitten.ui.pack_dialog import _pack_wrapper_resumable
+
+        self._wrapper(
+            "Hubumon",
+            {
+                "id": "Hubumon",
+                "inheritsFrom": "neoforge-21.1.257",
+                "type": "release",
+                "name": "Hubumon",
+            },
+        )
+        self.assertTrue(
+            _pack_wrapper_resumable(self.root / "versions" / "Hubumon", "Hubumon")
+        )
+
+    def test_complete_version_is_not_resumable(self) -> None:
+        from darkitten.ui.pack_dialog import _pack_wrapper_resumable
+
+        self._wrapper(
+            "Hubumon",
+            {
+                "id": "Hubumon",
+                "inheritsFrom": "neoforge-21.1.257",
+                "libraries": [{"name": "x"}],
+                "mainClass": "x.Y",
+            },
+        )
+        self.assertFalse(
+            _pack_wrapper_resumable(self.root / "versions" / "Hubumon", "Hubumon")
+        )
+
+    def test_missing_wrapper_is_not_resumable(self) -> None:
+        from darkitten.ui.pack_dialog import _pack_wrapper_resumable
+
+        self.assertFalse(
+            _pack_wrapper_resumable(self.root / "versions" / "Nope", "Nope")
+        )
 
 
 class BatchStallTests(unittest.TestCase):
@@ -117177,6 +117499,192 @@ class OptimizeInstallerTests(unittest.TestCase):
         self.assertTrue(
             any("没有适配" in item and "ModernFix" in item for item in installer.errors)
         )
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+################################################################################
+# FILE: tests/test_pack_java_reuse.py
+################################################################################
+"""整合包导入时自动选 Java、复用已装加载器的离线测试。"""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from darkitten.java import (  # noqa: E402
+    JavaInfo,
+    ensure_java,
+    required_java_major,
+)
+from darkitten.loaders import (  # noqa: E402
+    _expected_loader_versions,
+    _loader_version_ready,
+    install_loader,
+)
+
+
+class RequiredJavaMajorTests(unittest.TestCase):
+    def test_modern_versions(self) -> None:
+        self.assertEqual(required_java_major("1.21.1"), 21)
+        self.assertEqual(required_java_major("1.21.11"), 21)
+        self.assertEqual(required_java_major("1.20.5"), 21)
+        self.assertEqual(required_java_major("1.20.6"), 21)
+        self.assertEqual(required_java_major("26.1"), 25)
+
+    def test_legacy_versions(self) -> None:
+        self.assertEqual(required_java_major("1.20.1"), 17)
+        self.assertEqual(required_java_major("1.19.4"), 17)
+        self.assertEqual(required_java_major("1.17.1"), 16)
+        self.assertEqual(required_java_major("1.12.2"), 8)
+        self.assertEqual(required_java_major("1.7.10"), 8)
+
+    def test_unknown_version_defaults_to_21(self) -> None:
+        self.assertEqual(required_java_major(""), 21)
+
+
+class EnsureJavaTests(unittest.TestCase):
+    def test_picks_installed_java(self) -> None:
+        installs = [
+            JavaInfo(path="C:/Java/jdk8/bin/java.exe", major=8),
+            JavaInfo(path="C:/Java/jdk21/bin/java.exe", major=21),
+        ]
+        chosen = ensure_java(21, installs=installs, allow_download=False)
+        self.assertIsNotNone(chosen)
+        self.assertEqual(chosen.major, 21)
+
+    def test_skips_too_old_preferred(self) -> None:
+        installs = [
+            JavaInfo(path="C:/Java/jdk8/bin/java.exe", major=8),
+            JavaInfo(path="C:/Java/jdk21/bin/java.exe", major=21),
+        ]
+        chosen = ensure_java(
+            21,
+            preferred="C:/Java/jdk8/bin/java.exe",
+            installs=installs,
+            allow_download=False,
+        )
+        self.assertIsNotNone(chosen)
+        self.assertTrue(chosen.path.endswith("jdk21/bin/java.exe"))
+
+    def test_returns_none_without_suitable_java(self) -> None:
+        installs = [JavaInfo(path="C:/Java/jdk8/bin/java.exe", major=8)]
+        self.assertIsNone(
+            ensure_java(21, installs=installs, allow_download=False)
+        )
+
+    def test_download_failure_returns_none(self) -> None:
+        installs = [JavaInfo(path="C:/Java/jdk8/bin/java.exe", major=8)]
+        with mock.patch(
+            "darkitten.java_runtime.ensure_java_runtime",
+            side_effect=RuntimeError("no network"),
+        ):
+            self.assertIsNone(ensure_java(21, installs=installs))
+
+
+class LoaderVersionNameTests(unittest.TestCase):
+    def test_neoforge_names(self) -> None:
+        names = _expected_loader_versions("1.21.1", "neoforge", "21.1.257")
+        self.assertIn("neoforge-21.1.257", names)
+        self.assertIn("1.21.1-neoforge-21.1.257", names)
+        self.assertIn("1.21.1-forge-21.1.257", names)
+        self.assertEqual(len(names), len(set(names)))
+
+    def test_forge_names(self) -> None:
+        names = _expected_loader_versions("1.20.1", "forge", "47.2.0")
+        self.assertEqual(names, ["1.20.1-forge-47.2.0"])
+        prefixed = _expected_loader_versions("1.20.1", "forge", "1.20.1-47.2.0")
+        self.assertIn("1.20.1-forge-47.2.0", prefixed)
+
+
+class LoaderReuseTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._temp = tempfile.TemporaryDirectory()
+        self.root = Path(self._temp.name)
+        self.game_dir = self.root / "minecraft"
+        self.game_dir.mkdir()
+
+    def tearDown(self) -> None:
+        self._temp.cleanup()
+
+    def _write_version(self, version_id: str, data: dict) -> Path:
+        folder = self.game_dir / "versions" / version_id
+        folder.mkdir(parents=True)
+        path = folder / f"{version_id}.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return path
+
+    def test_ready_detection(self) -> None:
+        self._write_version("neoforge-21.1.257", {"libraries": [{"name": "x"}]})
+        self.assertTrue(
+            _loader_version_ready(self.game_dir, "neoforge-21.1.257")
+        )
+        self._write_version("thin-wrapper", {"id": "thin-wrapper"})
+        self.assertFalse(_loader_version_ready(self.game_dir, "thin-wrapper"))
+        self.assertFalse(_loader_version_ready(self.game_dir, "missing"))
+
+    def test_install_loader_reuses_installed_neoforge(self) -> None:
+        self._write_version(
+            "neoforge-21.1.257",
+            {
+                "id": "neoforge-21.1.257",
+                "mainClass": "cpw.mods.bootstraplauncher.BootstrapLauncher",
+                "libraries": [{"name": "net.neoforged:test:1"}],
+            },
+        )
+        with mock.patch(
+            "darkitten.loaders._install_forge_family",
+            side_effect=AssertionError("已安装的加载器不应重新安装"),
+        ):
+            version_id = install_loader(
+                self.game_dir, "1.21.1", "neoforge", "21.1.257"
+            )
+        self.assertEqual(version_id, "neoforge-21.1.257")
+
+    def test_install_loader_auto_picks_java(self) -> None:
+        captured: dict[str, str] = {}
+
+        def fake_install(game_dir, mc_version, loader_version, kind, **kwargs):
+            captured["java_path"] = kwargs.get("java_path", "")
+            return "neoforge-21.1.257"
+
+        chosen = JavaInfo(path="C:/Java/jdk21/bin/java.exe", major=21)
+        with mock.patch(
+            "darkitten.loaders._install_forge_family", side_effect=fake_install
+        ), mock.patch(
+            "darkitten.loaders.ensure_java", return_value=chosen
+        ) as ensure:
+            version_id = install_loader(
+                self.game_dir, "1.21.1", "neoforge", "21.1.257"
+            )
+        self.assertEqual(version_id, "neoforge-21.1.257")
+        self.assertEqual(captured["java_path"], chosen.path)
+        self.assertEqual(ensure.call_args.args[0], 21)
+
+    def test_install_loader_reports_missing_java(self) -> None:
+        from darkitten.loaders import LoaderError
+
+        with mock.patch(
+            "darkitten.loaders.ensure_java", return_value=None
+        ), mock.patch(
+            "darkitten.loaders._install_forge_family",
+            side_effect=AssertionError("没有 Java 时不应启动安装器"),
+        ):
+            with self.assertRaises(LoaderError):
+                install_loader(
+                    self.game_dir, "1.21.1", "neoforge", "21.1.257"
+                )
 
 
 if __name__ == "__main__":
@@ -134397,29 +134905,27 @@ body.lightbox-open { overflow: hidden; }
 # FILE: website/public/update.json
 ################################################################################
 {
-  "version": "1.27.6",
+  "version": "1.27.7",
   "released": "2026-12-17",
   "notes": [
-    "OC 对话窗顶部新增好感度进度条，眷恋之心、破碎之躯两种人格都会显示；主界面右键 OC 菜单也能直接看到当前好感度。",
-    "好感度默认值改为 0，改由 AI 在聊天中判断增减：更亲近就加、被冒犯或冷落就减、没感觉不变，不再固定每轮 +2；当前好感度会写入对话上下文，影响说话温度。",
-    "OC 菜单新增「下载伴侣模组」：好感度达到 80 或打开开发者模式后可下载 LFELKEEA Core Addon，并自动检查 Core Companion 2.6.0、Geckolib 5.4.5 等前置，缺什么补什么，装进所选的 1.21.11 Fabric 实例。",
-    "下载链路优化：GitHub Releases 自动走镜像前缀测速，站点资源走 jsDelivr 加速；弱网或离线时优先使用本地缓存，下载中心合并高频进度刷新，减少卡顿与失败。",
-    "导入整合包和版本包改为本地直解压优先：符合规范的 ZIP/文件夹直接复制进 versions，包内文件完整时不再联网补齐；缺依赖库或资源文件才联网补。",
-    "支持一个文件夹或 ZIP 里放多个版本：自动识别并逐个导入，重名版本自动加序号，并同步改写子版本的 inheritsFrom 和 jar，继承链不会断。",
-    "审判战改由本地 HTTP 服务提供页面，修复浏览器停在开始页的问题；战果回传必须带正确 token。",
-    "联动桥同时向安装目录和上级目录写 bridge.json，配合模组工坊 3.9.4 解决工坊连不上启动器的问题。",
-    "新增下载、导入、好感度与审判战回归测试，全量 658 项测试通过。版本号更新到 1.27.6。"
+    "修复整合包导入长时间卡在一个进度不动的问题：每个下载地址连续 20–45 秒没有新数据就自动换线路；全局进度每 10 秒无数据会提示「网络较慢，正在自动重试…」，不再像卡死。",
+    "导入 Modrinth 整合包时先找本地文件：按清单里的文件名和大小扫描共享 mods、各版本 mods / 资源包 / 光影，SHA1 校验一致就直接复制，不再重复下载。实测 PHS-v3.2 已解压的实例可复用 176/178 个文件。",
+    "整合包识别移到后台线程：选择大 ZIP 或 HMCL 导出包（内层套 mrpack）时窗口不再假死，识别期间显示进行中动画。",
+    "修复 1.21.11 + Fabric 没有伴侣安装目标的问题：加载器本体实例（fabric-loader-x-1.21.11）也能作为目标，玩家自己的实例仍排在前面。",
+    "修复伴侣模组前置识别：Fabric API（slug fabric-api / mod id fabric）和 3D Skin Layers（slug 3d-skin-layers / mod id 3dskinlayers）已安装时不再提示缺失或重复下载。",
+    "伴侣模组安装任务交给下载中心托管：顶栏可见进度、随时可取消；关闭窗口会询问是否停止，重新打开窗口能恢复进行中的任务。",
+    "新增导入复用、下载卡死换线、伴侣目标与依赖别名回归测试；全量 662 项测试通过。版本号更新到 1.27.7。"
   ],
-  "download_url": "downloads/DKL-1.27.6-update.zip",
+  "download_url": "downloads/DKL-1.27.7-update.zip",
   "page_url": "https://lfelkeea.github.io/darkitten-launcher/",
-  "source_url": "downloads/DarkittenLauncher-1.27.6-source.zip",
-  "source_txt_url": "downloads/DarkittenLauncher-1.27.6-source.txt",
-  "sha256": "ff4d5d00ad13e9b0969223cf779fea50b21da8f4074be79eaf19f4a676e069bb",
-  "size": 2777909,
-  "source_sha256": "31565974a6e8caa2ef10d34d2f151bd88090455e15f6e6e536214d542f45a51f",
-  "source_size": 8435712,
-  "source_txt_sha256": "415302c94d643148465979069eb62ce78d261c42b2e1baa15ee018f1b2a4b04f",
-  "source_txt_size": 5519511,
+  "source_url": "downloads/DarkittenLauncher-1.27.7-source.zip",
+  "source_txt_url": "downloads/DarkittenLauncher-1.27.7-source.txt",
+  "sha256": "b444d2be10d3599b4ae9dc6d066fdfc1198797bd4be2af38d4bc8afdfd170cc9",
+  "size": 2784162,
+  "source_sha256": "8b9fc3b3b79a7b7324844f09ba4fe4f10b967ed23619bdc14ff9d02fedbdc872",
+  "source_size": 8445302,
+  "source_txt_sha256": "71f7c4d7595daecfc3e81f4d9e3eb8ddbbf1ec07b444856bc9684d17f68dc5e7",
+  "source_txt_size": 5554466,
   "pet": {
     "name": "LFELKEEA 桌宠",
     "version": "1.4.7",
@@ -134445,9 +134951,12 @@ body.lightbox-open { overflow: hidden; }
     "导入 Modrinth 整合包时先找本地文件：按清单里的文件名和大小扫描共享 mods、各版本 mods / 资源包 / 光影，SHA1 校验一致就直接复制，不再重复下载。实测 PHS-v3.2 已解压的实例可复用 176/178 个文件。",
     "整合包识别移到后台线程：选择大 ZIP 或 HMCL 导出包（内层套 mrpack）时窗口不再假死，识别期间显示进行中动画。",
     "修复 1.21.11 + Fabric 没有伴侣安装目标的问题：加载器本体实例（fabric-loader-x-1.21.11）也能作为目标，玩家自己的实例仍排在前面。",
-    "修复伴侣模组前置识别：Fabric API（slug fabric-api / mod id fabric）和 3D Skin Layers（slug 3d-skin-layers / mod id 3dskinlayers）已安装时不再提示缺失或重复下载。",
+    "修复伴侣模组前置识别：Fabric API（真实 id fabric-api）和 3D Skin Layers（新版 id skinlayers3d、旧版 3dskinlayers）已安装时不再提示缺失或重复下载；带裸控制字符的 fabric.mod.json 也能正常读取。",
     "伴侣模组安装任务交给下载中心托管：顶栏可见进度、随时可取消；关闭窗口会询问是否停止，重新打开窗口能恢复进行中的任务。",
-    "新增导入复用、下载卡死换线、伴侣目标与依赖别名回归测试；全量 662 项测试通过。版本号更新到 1.27.7。"
+    "导入 Forge / NeoForge 整合包时不再强制要求先去设置里选 Java：已装同版本加载器直接复用，没指定 Java 就自动从本机挑选，找不到才下载启动器运行时（例如 Hubumon 1.21.1 + NeoForge 21.1.257）。",
+    "整合包自带的 config、资源包等文件改为第一步解压，下载 Mod 之前本地内容就已就位；上次导入中断留下的版本骨架再次导入时自动续传，不用先删目录。",
+    "好感度低于 80 且未开开发者模式时，OC 菜单不再显示「下载伴侣模组」入口。",
+    "新增导入复用、下载卡死换线、伴侣目标与依赖别名、Java 自动选择与加载器复用回归测试；全量 681 项测试通过。版本号更新到 1.27.7。"
   ],
   "1.27.6": [
     "OC 对话窗顶部新增好感度进度条，眷恋之心、破碎之躯两种人格都会显示；主界面右键 OC 菜单也能直接看到当前好感度。",
