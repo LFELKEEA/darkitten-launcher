@@ -1,14 +1,14 @@
 {
   "name": "Darkitten Mod Agent",
-  "version": "3.9.3",
-  "released": "2026-12-11",
+  "version": "3.9.4",
+  "released": "2026-12-17",
   "kind": "online",
   "policy": "online-first",
-  "download_url": "https://github.com/LFELKEEA/darkitten-launcher/releases/download/dma-v3.9.3/DarkittenModAgent-3.9.3.zip",
+  "download_url": "https://github.com/LFELKEEA/darkitten-launcher/releases/download/dma-v3.9.4/DarkittenModAgent-3.9.4.zip",
   "page_url": "https://lfelkeea.github.io/darkitten-launcher/",
   "bootstrap_url": "https://lfelkeea.github.io/darkitten-launcher/mod_agent_bootstrap.json",
-  "sha256": "475f9c1721294f9ad5af1d5c4e453cf4678fc31e20b711f228d9298eeb333f18",
-  "size": 64251176,
+  "sha256": "d642ae40c230acae4d5ad3a17491177488b15310db9261098cf16a87c37af91e",
+  "size": 64252037,
   "bundled": [],
   "online_resources": [
     {
@@ -61,10 +61,8 @@
     }
   ],
   "notes": [
-    "设计阶段改为草案制：自动生成的规格可以删改跑题节点，但必须给出独特承诺、可玩循环、内容必要性、节奏平衡、美术一致性和可交付核心切片。",
-    "基础规则重写：编译与运行证据只证明工程可用，不得当作设计质量通过；新增物品/方块必须说明玩家为何需要、如何获得、如何使用、如何改变决策。",
-    "验收拆分为工程验收与玩法/表现验收：先跑 audit / build / gametest / server / client / package，再对照设计支柱与核心循环逐条核对行为证据，找不到真实行为判为功能缺失。",
-    "生物、结构、进度等不强制配方，改用对应的生成或解锁方式；未运行的门禁一律标记“未验证”。",
-    "验证：dma 与 tests 编译通过；全量 694 项测试通过（0 失败、0 错误、0 跳过）。本次只改舞台提示词。"
+    "修复模组工坊连不上启动器：候选目录新增安装版固定目录 DarkittenLauncher、DarkittenLauncher-*，并向下扫一层带 bridge.json 或 config.json 的子目录，用户自定义安装目录名也能找到。",
+    "反编译完成后可以直接打开源码目录：完成提示框新增「打开目录」按钮，工坊状态栏提示「点打开源码目录查看」，并记住最近一次反编译的目录。",
+    "验证：新增 6 项启动器发现测试；center 18 项、knowledge 39 项回归通过；全量测试通过。"
   ]
 }
