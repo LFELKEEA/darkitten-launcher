@@ -1224,6 +1224,7 @@ def download_batch(
     log_cb: LogCallback | None = None,
     label: str = "下载",
     download_func: Callable[..., int] | None = None,
+    stall_idle: float | None = None,
 ) -> tuple[int, list[str]]:
     """并发下载多个文件，返回 (成功数量, 失败信息)。
 
@@ -1237,6 +1238,12 @@ def download_batch(
     net_tune.ensure_profile()
     connections = net_tune.connections(connections)
     max_workers = net_tune.workers(max_workers)
+    # 单个地址连续这么久没有任何新数据就换下一个，不要在一个卡死的
+    # 线路上把重试次数耗光，否则界面会长时间停在同一个进度。
+    if stall_idle is None:
+        stall_idle = max(
+            20.0, min(45.0, net_tune.stall_timeout() + 5.0)
+        )
 
     start_pct, end_pct = percent_range
     total_bytes = sum(max(0, int(task.size or 0)) for task in task_list)
@@ -1247,7 +1254,9 @@ def download_batch(
         "bytes": 0,
         "tasks": 0,
         "last_report": 0.0,
+        "last_activity": time.time(),
         "max_percent": start_pct,
+        "slow_note": "",
     }
     failures: list[str] = []
 
@@ -1270,6 +1279,7 @@ def download_batch(
             state["last_report"] = now
             done_bytes = state["bytes"]
             done_tasks = state["tasks"]
+            note = state["slow_note"]
         if progress_cb is None:
             return
         message = f"{label} {done_tasks}/{total_tasks}"
@@ -1278,7 +1288,7 @@ def download_batch(
                 f" · {done_bytes / 1024 / 1024:.1f}"
                 f"/{total_bytes / 1024 / 1024:.1f} MB"
             )
-        progress_cb(percent, message)
+        progress_cb(percent, message + note)
 
     def report_file(index: int, done: int) -> None:
         with lock:
@@ -1286,6 +1296,8 @@ def download_batch(
             delta = done - previous if done >= previous else done
             per_task_done[index] = done
             state["bytes"] += max(0, delta)
+            if delta > 0:
+                state["last_activity"] = time.time()
         emit()
 
     def reset_file(index: int) -> None:
@@ -1295,18 +1307,45 @@ def download_batch(
             state["bytes"] -= previous
 
     def attempt(url: str, task: BatchDownload, index: int) -> bool:
+        local_cancel = threading.Event()
+        stop_watch = threading.Event()
+        last_data = [time.monotonic()]
+
         def on_bytes(done: int, _total: int) -> None:
+            last_data[0] = time.monotonic()
             report_file(index, max(0, int(done)))
 
-        (download_func or download_to_file)(
-            url,
-            task.dest,
-            sha1=task.sha1,
-            size=task.size,
-            cancel_event=cancel_event,
-            progress_cb=on_bytes,
-            connections=connections,
+        def watch() -> None:
+            while not stop_watch.wait(0.5):
+                if cancel_event.is_set():
+                    local_cancel.set()
+                    return
+                if time.monotonic() - last_data[0] >= float(stall_idle):
+                    local_cancel.set()
+                    return
+
+        watcher = threading.Thread(
+            target=watch, name="dkl-batch-stall", daemon=True
         )
+        watcher.start()
+        try:
+            (download_func or download_to_file)(
+                url,
+                task.dest,
+                sha1=task.sha1,
+                size=task.size,
+                cancel_event=local_cancel,
+                progress_cb=on_bytes,
+                connections=connections,
+            )
+        except DownloadCancelled:
+            if cancel_event.is_set():
+                raise
+            raise TransferError(
+                f"连续 {float(stall_idle):.0f} 秒没有新数据，已切换线路"
+            )
+        finally:
+            stop_watch.set()
         return True
 
     def run_task(index: int, task: BatchDownload) -> bool:
@@ -1386,19 +1425,64 @@ def download_batch(
 
     successes = 0
     workers = max(1, min(int(max_workers), len(task_list)))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [
-            pool.submit(run_task, index, task)
-            for index, task in enumerate(task_list)
-        ]
-        try:
-            for future in as_completed(futures):
-                if future.result():
-                    successes += 1
-        except DownloadCancelled:
-            for future in futures:
-                future.cancel()
-            raise
+
+    # 进度心跳：所有连接都卡住时进度条本来不会有任何变化，看起来就像
+    # 「卡死」。这里定期更新提示文字，告诉用户仍在自动重试。
+    monitor_stop = threading.Event()
+
+    def heartbeat() -> None:
+        last_note = 0.0
+        last_log = 0.0
+        while not monitor_stop.wait(3.0):
+            now = time.time()
+            with lock:
+                idle = now - state["last_activity"]
+                if idle < 10.0:
+                    if not state["slow_note"]:
+                        continue
+                    state["slow_note"] = ""
+                    force = True
+                else:
+                    if now - last_note < 15.0:
+                        continue
+                    last_note = now
+                    state["slow_note"] = " · 网络较慢，正在自动重试…"
+                    force = True
+                    should_log = log_cb is not None and now - last_log >= 30.0
+                    if should_log:
+                        last_log = now
+                        done_bytes = state["bytes"]
+                        done_tasks = state["tasks"]
+            emit(force=force)
+            if idle >= 10.0 and should_log:
+                log_cb(
+                    f"{label}：已 {int(idle)} 秒没有新数据，"
+                    f"已完成 {done_tasks}/{total_tasks} 个文件，"
+                    f"{done_bytes / 1024 / 1024:.1f} MB，正在自动重试"
+                )
+
+    monitor = threading.Thread(
+        target=heartbeat, name="dkl-batch-heartbeat", daemon=True
+    )
+    monitor.start()
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [
+                pool.submit(run_task, index, task)
+                for index, task in enumerate(task_list)
+            ]
+            try:
+                for future in as_completed(futures):
+                    if future.result():
+                        successes += 1
+            except DownloadCancelled:
+                for future in futures:
+                    future.cancel()
+                raise
+    finally:
+        monitor_stop.set()
+        with lock:
+            state["slow_note"] = ""
 
     return successes, failures
 

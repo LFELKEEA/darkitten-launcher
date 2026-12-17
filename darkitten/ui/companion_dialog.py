@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+import time
+
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QComboBox,
@@ -23,6 +25,7 @@ from ..workers import (
 )
 from . import icons, theme
 from .dialogs import ConfirmDialog, StyledDialog
+from .download_center import TASK_CANCELLED, TASK_SUCCESS, DownloadTask
 from .widgets import badge, repolish
 
 STATE_LABELS = {
@@ -31,6 +34,8 @@ STATE_LABELS = {
     companion.STATE_OUTDATED: ("可更新", "orange"),
     companion.STATE_UNKNOWN: ("未知", "gray"),
 }
+
+COMPANION_TASK_TYPE = "companion"
 
 
 def _set_badge(label: QLabel, text: str, kind: str) -> None:
@@ -49,9 +54,19 @@ class CompanionDialog(StyledDialog):
         self._manifest_error = ""
         self._manifest_worker: CompanionManifestWorker | None = None
         self._plan_worker: CompanionPlanWorker | None = None
-        self._install_worker: CompanionInstallWorker | None = None
+        self._task_id: int | None = None
+        self._last_message = ""
+        self._last_progress_at = 0.0
+        self._pending_result_message = ""
+        self._tick_timer = QTimer(self)
+        self._tick_timer.setInterval(2000)
+        self._tick_timer.timeout.connect(self._tick)
         self._build()
+        self.main.download_center.task_progress.connect(self._on_task_progress)
+        self.main.download_center.task_finished.connect(self._on_task_finished)
         self._load_targets()
+        self._refresh_gate()
+        self._restore_task()
         self._start_manifest()
         self.adjustSize()
 
@@ -197,6 +212,22 @@ class CompanionDialog(StyledDialog):
         return None
 
     # ------------------------------------------------------------------
+    def _restore_task(self) -> None:
+        for task in self.main.download_center.active_tasks():
+            if str(task.content_type) != COMPANION_TASK_TYPE:
+                continue
+            self._task_id = task.id
+            self._last_message = task.message
+            self._last_progress_at = time.monotonic()
+            self.progress.show()
+            self.progress.setValue(task.progress)
+            self.status_label.setText(task.message)
+            self.action_btn.setText("取消安装")
+            self.action_btn.setEnabled(True)
+            self.refresh_btn.setEnabled(False)
+            self._tick_timer.start()
+            return
+
     def _start_manifest(self) -> None:
         url = str(self.main.config.update_url or DEFAULT_UPDATE_URL)
         self._manifest_worker = CompanionManifestWorker(url, self)
@@ -218,7 +249,7 @@ class CompanionDialog(StyledDialog):
         self._start_plan()
 
     def _start_plan(self) -> None:
-        if self._install_worker is not None:
+        if self._task_id is not None:
             return
         target = self._current_target()
         if target is None:
@@ -254,6 +285,7 @@ class CompanionDialog(StyledDialog):
             self.action_btn.setText(f"安装缺失项（{len(pending)}）")
         else:
             self.action_btn.setText("安装缺失项")
+        self._refresh_gate()
         self.action_btn.setEnabled(bool(pending) and self._gate_open())
         self.refresh_btn.setEnabled(True)
         if pending:
@@ -293,11 +325,10 @@ class CompanionDialog(StyledDialog):
 
     # ------------------------------------------------------------------
     def _primary(self) -> None:
-        if self._install_worker is not None:
+        if self._task_id is not None:
             self.action_btn.setEnabled(False)
             self.action_btn.setText("正在取消…")
-            worker = self._install_worker
-            worker.cancel()
+            self.main.download_center.cancel(self._task_id)
             return
         self._start_install()
 
@@ -307,42 +338,81 @@ class CompanionDialog(StyledDialog):
         if not self._gate_open():
             self._refresh_gate()
             return
-        self._install_worker = CompanionInstallWorker(
+        worker = CompanionInstallWorker(
             self._plan,
             threads=int(getattr(self.main.config, "download_threads", 8) or 8),
-            parent=self,
         )
-        self._install_worker.progress.connect(self._on_progress)
-        self._install_worker.finished.connect(self._on_finished)
-        self._install_worker.start()
+
+        def adapter(ok, message, detail) -> tuple[bool, str, str]:
+            text = str(message or "")
+            if detail:
+                text = (text + "\n还需要处理：" + str(detail)).strip()
+            # 下载中心成功时会统一把 message 覆盖成“下载完成”，
+            # 这里把 worker 的原始结果留住，结束时优先显示。
+            self._pending_result_message = text
+            return bool(ok), text, ""
+
+        task = self.main.download_center.start_worker(
+            worker,
+            title="伴侣模组",
+            content_type=COMPANION_TASK_TYPE,
+            target=self._plan.target.mods_dir,
+            source="companion",
+            finished_adapter=adapter,
+            forward_log=False,
+        )
+        self._task_id = task.id
+        self._last_message = "正在下载…"
+        self._last_progress_at = time.monotonic()
         self.progress.setValue(1)
         self.progress.show()
         self.status_label.setText("正在下载…")
         self.action_btn.setText("取消安装")
         self.action_btn.setEnabled(True)
         self.refresh_btn.setEnabled(False)
+        self._tick_timer.start()
 
-    def _on_progress(self, percent: int, message: str) -> None:
+    def _tick(self) -> None:
+        if self._task_id is None:
+            self._tick_timer.stop()
+            return
+        idle = time.monotonic() - self._last_progress_at
+        if idle >= 8:
+            self.status_label.setText(
+                f"{self._last_message}（已等待 {int(idle)} 秒，网络较慢时"
+                "会自动换线路）"
+            )
+
+    def _on_task_progress(self, task_id: int, percent: int, message: str) -> None:
+        if self._task_id is None or int(task_id) != self._task_id:
+            return
+        self._last_progress_at = time.monotonic()
+        self._last_message = str(message or "")
         self.progress.show()
         self.progress.setValue(max(0, min(100, int(percent))))
-        self.status_label.setText(message)
+        self.status_label.setText(self._last_message)
 
-    def _on_finished(self, ok: bool, message: str, detail: str) -> None:
-        self._install_worker = None
+    def _on_task_finished(self, task: DownloadTask) -> None:
+        if self._task_id is None or task.id != self._task_id:
+            return
+        self._task_id = None
+        self._tick_timer.stop()
         self.progress.hide()
         self.refresh_btn.setEnabled(True)
-        if not ok:
-            self.status_label.setText(message or "安装失败")
-            self.action_btn.setText("重试安装")
-            self.action_btn.setEnabled(self._plan is not None)
-            self.main.toast(message or "伴侣模组安装失败", "error")
+        if task.status == TASK_SUCCESS:
+            text = self._pending_result_message or task.message or "伴侣模组已装好"
+            self._pending_result_message = ""
+            self.status_label.setText(text)
+            self.main.toast("伴侣模组已装好", "success")
+            self._start_plan()
             return
-        if detail:
-            self.status_label.setText(f"{message}\n还需要处理：{detail}")
+        self.status_label.setText(task.message or "安装失败")
+        self.action_btn.setText("重试安装")
+        self.action_btn.setEnabled(self._plan is not None)
+        if task.status == TASK_CANCELLED:
+            self.main.toast("伴侣模组下载已取消", "info")
         else:
-            self.status_label.setText(message)
-        self.main.toast("伴侣模组已装好", "success")
-        self._start_plan()
+            self.main.toast(task.message or "伴侣模组安装失败", "error")
 
     # ------------------------------------------------------------------
     def _open_mods(self) -> None:
@@ -355,19 +425,21 @@ class CompanionDialog(StyledDialog):
         self.main.open_path(target.mods_dir)
 
     def reject(self) -> None:
-        if self._install_worker is not None:
+        if self._task_id is not None:
             confirm = ConfirmDialog(
                 self,
                 "停止安装",
-                "伴侣模组还在下载，关闭窗口会取消本次安装。确定停止吗？",
+                "伴侣模组还在下载，关闭窗口会停止本次下载。确定停止吗？",
                 "停止并关闭",
                 "继续安装",
                 "warning",
             )
             if not confirm.exec():
                 return
-            self._install_worker.cancel()
-            self._install_worker = None
+            self.main.download_center.cancel(self._task_id)
+            self.main.toast("伴侣模组下载已取消", "info")
+            self._task_id = None
+            self._tick_timer.stop()
         for worker in (self._manifest_worker, self._plan_worker):
             if worker is not None:
                 try:

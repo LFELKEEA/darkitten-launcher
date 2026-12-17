@@ -442,7 +442,8 @@ def import_curseforge_pack(
 
     def loader_progress(percent: int, message: str) -> None:
         check_cancel()
-        progress(loader_stage_percent(percent), message)
+        # 自带文件解压占 3%–11%，加载器阶段接在后面到 46%。
+        progress(11 + int(loader_stage_percent(percent) * 0.78), message)
 
     mc_version = info.minecraft_version
     loader_kind = info.loader_key
@@ -459,13 +460,107 @@ def import_curseforge_pack(
     progress(2, "检查整合包与加载器…")
     check_cancel()
 
+    run_dir = version_game_dir(game_dir, version_id, isolated)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    mods_dir = run_dir / "mods"
+
+    imported = 0
+    skipped = 0
+    imported_bytes = 0
+    downloaded = 0
+    total_files = max(1, len(info.files))
+
+    # 先把整合包自带的 config / 地图 / 资源包直接解压到本地目标目录，
+    # 这一步不联网。即使后面的 Mod 下载中断或取消，本地内容也已经就位。
+    progress(3, "解压整合包自带文件…")
+    override_total = sum(max(0, item.size) for item in info.overrides) or 1
+    jobs: list[ExtractJob] = []
+    groups: dict[str, list[int]] = {}
+    try:
+        with zipfile.ZipFile(info.path) as zf:
+            indexes: dict[str, int] = {}
+            for item in info.overrides:
+                check_cancel()
+                destination = _inside(run_dir, run_dir / item.relative)
+                reserved = item.relative.split("/", 1)[0].lower()
+                if reserved in _RESERVED_OVERRIDE_DIRS:
+                    raise CurseForgePackError(
+                        f"整合包覆盖文件写入了保留目录：{item.relative}"
+                    )
+                if item.relative.lower() == f"{version_id}.json".lower():
+                    raise CurseForgePackError(
+                        "整合包覆盖文件试图替换版本 JSON，已拒绝导入"
+                    )
+                try:
+                    entry = zf.getinfo(item.member)
+                except KeyError as exc:
+                    raise CurseForgePackError(
+                        f"整合包里找不到覆盖文件：{item.relative}"
+                    ) from exc
+                job = ExtractJob(entry, destination, item.relative)
+                key = item.relative.lower()
+                if key in indexes:
+                    jobs[indexes[key]] = job
+                    groups[key][0] += 1
+                    groups[key][1] += max(0, item.size)
+                else:
+                    indexes[key] = len(jobs)
+                    groups[key] = [
+                        1,
+                        max(0, item.size),
+                        1 if destination.exists() else 0,
+                    ]
+                    jobs.append(job)
+    except CurseForgePackError:
+        raise
+    except zipfile.BadZipFile as exc:
+        raise CurseForgePackError("整合包在导入过程中损坏") from exc
+    except OSError as exc:
+        raise CurseForgePackError(f"读取整合包文件失败：{exc}") from exc
+
+    check_cancel()
+
+    def override_progress(done_bytes: int, _files: int, label: str) -> None:
+        if label:
+            progress(
+                min(11, 3 + int(8 * done_bytes / override_total)),
+                f"放入 {label}",
+            )
+
+    extract_threads = max(
+        1, min(DEFAULT_EXTRACT_THREADS, int(threads or DEFAULT_EXTRACT_THREADS))
+    )
+    try:
+        stats = extract_zip_entries(
+            info.path,
+            jobs,
+            threads=extract_threads,
+            overwrite=overwrite,
+            cancel_event=cancel,
+            progress_cb=override_progress,
+        )
+    except ZipExtractCancelled as exc:
+        raise CurseForgePackError("导入已取消") from exc
+    except ZipExtractError as exc:
+        raise CurseForgePackError(f"解压覆盖文件失败：{exc}") from exc
+    imported += stats.added
+    skipped += stats.skipped
+    imported_bytes += stats.bytes_written
+    for count, size, existed in groups.values():
+        if count <= 1:
+            continue
+        if existed and not overwrite:
+            skipped += count - 1
+        else:
+            imported += count - 1
+            imported_bytes += size
+    if stats.added:
+        log(f"整合包自带文件已解压：{stats.added} 个")
+    check_cancel()
+
     inherits_from = ""
     if loader_kind:
-        if loader_kind in ("forge", "neoforge") and not java_path:
-            raise CurseForgePackError(
-                f"安装 {info.loader} 需要 Java，请先在设置里选择 Java。"
-            )
-        progress(3, f"安装 Minecraft {mc_version} + {info.loader}…")
+        progress(11, f"安装 Minecraft {mc_version} + {info.loader}…")
         inherits_from = loader_installer(
             game_dir,
             mc_version,
@@ -479,7 +574,7 @@ def import_curseforge_pack(
         )
         check_cancel()
     else:
-        progress(3, f"安装 Minecraft {mc_version}…")
+        progress(11, f"安装 Minecraft {mc_version}…")
         target_installer = installer or Installer(
             game_dir,
             source=source,
@@ -497,16 +592,6 @@ def import_curseforge_pack(
     progress(46, "写入版本骨架…")
     _write_version_wrapper(game_dir, version_id, inherits_from)
     log(f"已创建版本 {version_id}，继承 {inherits_from}")
-
-    run_dir = version_game_dir(game_dir, version_id, isolated)
-    run_dir.mkdir(parents=True, exist_ok=True)
-    mods_dir = run_dir / "mods"
-
-    imported = 0
-    skipped = 0
-    imported_bytes = 0
-    downloaded = 0
-    total_files = max(1, len(info.files))
 
     def resolve(item: CurseForgeFile) -> tuple[CurseForgeFile, dict[str, Any]]:
         check_cancel()
@@ -603,88 +688,6 @@ def import_curseforge_pack(
             )
     else:
         downloaded = 0
-
-    override_total = sum(max(0, item.size) for item in info.overrides) or 1
-    jobs: list[ExtractJob] = []
-    groups: dict[str, list[int]] = {}
-    try:
-        with zipfile.ZipFile(info.path) as zf:
-            indexes: dict[str, int] = {}
-            for item in info.overrides:
-                check_cancel()
-                destination = _inside(run_dir, run_dir / item.relative)
-                reserved = item.relative.split("/", 1)[0].lower()
-                if reserved in _RESERVED_OVERRIDE_DIRS:
-                    raise CurseForgePackError(
-                        f"整合包覆盖文件写入了保留目录：{item.relative}"
-                    )
-                if item.relative.lower() == f"{version_id}.json".lower():
-                    raise CurseForgePackError(
-                        "整合包覆盖文件试图替换版本 JSON，已拒绝导入"
-                    )
-                try:
-                    entry = zf.getinfo(item.member)
-                except KeyError as exc:
-                    raise CurseForgePackError(
-                        f"整合包里找不到覆盖文件：{item.relative}"
-                    ) from exc
-                job = ExtractJob(entry, destination, item.relative)
-                key = item.relative.lower()
-                if key in indexes:
-                    jobs[indexes[key]] = job
-                    groups[key][0] += 1
-                    groups[key][1] += max(0, item.size)
-                else:
-                    indexes[key] = len(jobs)
-                    groups[key] = [
-                        1,
-                        max(0, item.size),
-                        1 if destination.exists() else 0,
-                    ]
-                    jobs.append(job)
-    except CurseForgePackError:
-        raise
-    except zipfile.BadZipFile as exc:
-        raise CurseForgePackError("整合包在导入过程中损坏") from exc
-    except OSError as exc:
-        raise CurseForgePackError(f"读取整合包文件失败：{exc}") from exc
-
-    check_cancel()
-
-    def override_progress(done_bytes: int, _files: int, label: str) -> None:
-        if label:
-            progress(
-                min(99, 92 + int(7 * done_bytes / override_total)),
-                f"放入 {label}",
-            )
-
-    extract_threads = max(
-        1, min(DEFAULT_EXTRACT_THREADS, int(threads or DEFAULT_EXTRACT_THREADS))
-    )
-    try:
-        stats = extract_zip_entries(
-            info.path,
-            jobs,
-            threads=extract_threads,
-            overwrite=overwrite,
-            cancel_event=cancel,
-            progress_cb=override_progress,
-        )
-    except ZipExtractCancelled as exc:
-        raise CurseForgePackError("导入已取消") from exc
-    except ZipExtractError as exc:
-        raise CurseForgePackError(f"解压覆盖文件失败：{exc}") from exc
-    imported += stats.added
-    skipped += stats.skipped
-    imported_bytes += stats.bytes_written
-    for count, size, existed in groups.values():
-        if count <= 1:
-            continue
-        if existed and not overwrite:
-            skipped += count - 1
-        else:
-            imported += count - 1
-            imported_bytes += size
 
     check_cancel()
     progress(100, "猫猫已经把 CurseForge 整合包搬进猫窝")

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import shutil
 import threading
 import zipfile
 from dataclasses import dataclass
@@ -155,6 +157,7 @@ class ModrinthImportResult:
     skipped_files: int
     imported_bytes: int
     downloaded_files: int
+    reused_files: int = 0
 
 
 def looks_like_modrinth_pack(path: Path | str) -> bool:
@@ -408,6 +411,127 @@ def _file_matches(path: Path, sha1: str, size: int) -> bool:
         return False
 
 
+# 本地复用扫描时跳过的目录：这些都是缓存、日志或与整合包内容无关的大目录。
+_LOCAL_SCAN_SKIP_DIRS = {
+    ".git",
+    "__pycache__",
+    "logs",
+    "crash-reports",
+    "cache",
+    ".cache",
+    "natives",
+    ".fabric",
+    ".mixin.out",
+    "screenshots",
+    "backups",
+    "libraries",
+    "assets",
+    "runtime",
+    "installer",
+}
+_LOCAL_SCAN_MAX_DEPTH = 3
+_LOCAL_SCAN_MAX_FILES = 40000
+
+
+def _local_scan_roots(game_dir: Path, pack_path: Path) -> list[Path]:
+    """整合包导入时可能藏着可复用文件的位置。"""
+    roots: list[Path] = []
+    seen: set[str] = set()
+
+    def add(path: Path) -> None:
+        try:
+            if not path.is_dir():
+                return
+            key = str(path.resolve()).lower()
+        except OSError:
+            return
+        if key in seen:
+            return
+        seen.add(key)
+        roots.append(path)
+
+    for name in ("mods", "resourcepacks", "shaderpacks"):
+        add(game_dir / name)
+    try:
+        for child in (game_dir / "versions").iterdir():
+            if child.is_dir():
+                for name in ("mods", "resourcepacks", "shaderpacks"):
+                    add(child / name)
+    except OSError:
+        pass
+    # 整合包旁边经常就是之前解压出来的实例文件夹，一并找一找。
+    add(pack_path.parent)
+    return roots
+
+
+def _index_local_candidates(
+    roots: list[Path],
+    wanted: dict[str, set[int]],
+    max_depth: int = _LOCAL_SCAN_MAX_DEPTH,
+    max_files: int = _LOCAL_SCAN_MAX_FILES,
+) -> dict[str, list[Path]]:
+    """按文件名与大小粗筛本地文件，返回 文件名小写 -> 候选路径列表。"""
+    found: dict[str, list[Path]] = {}
+    visited: set[str] = set()
+    scanned = 0
+    for root in roots:
+        base_parts = len(root.parts)
+        for dirpath, dirnames, filenames in os.walk(root):
+            depth = len(Path(dirpath).parts) - base_parts
+            if depth >= max_depth:
+                dirnames[:] = []
+            else:
+                dirnames[:] = sorted(
+                    name
+                    for name in dirnames
+                    if name.lower() not in _LOCAL_SCAN_SKIP_DIRS
+                )
+            for name in filenames:
+                key = name.lower()
+                sizes = wanted.get(key)
+                if sizes is None:
+                    continue
+                if scanned >= max_files:
+                    return found
+                scanned += 1
+                path = Path(dirpath) / name
+                try:
+                    stat = path.stat()
+                except OSError:
+                    continue
+                if 0 not in sizes and stat.st_size not in sizes:
+                    continue
+                marker = str(path).lower()
+                if marker in visited:
+                    continue
+                visited.add(marker)
+                found.setdefault(key, []).append(path)
+    return found
+
+
+def _reuse_candidate(
+    item: ModrinthFile,
+    candidates: dict[str, list[Path]],
+    verified: dict[str, str],
+) -> Path | None:
+    """在本地候选里找一个 SHA1 完全一致的文件。"""
+    key = PurePosixPath(item.path).name.lower()
+    for path in candidates.get(key, []):
+        marker = str(path).lower()
+        digest = verified.get(marker)
+        if digest is None:
+            try:
+                if item.size and path.stat().st_size != item.size:
+                    continue
+                digest = _sha1_file(path)
+            except OSError:
+                continue
+            verified[marker] = digest
+        if digest == item.sha1:
+            return path
+    return None
+
+
 def _modrinth_fallback_urls(sha1: str) -> list[str]:
     """用 SHA1 向 Modrinth 查询同一个文件的 CDN 地址。"""
     try:
@@ -510,7 +634,8 @@ def import_modrinth_pack(
 
     def loader_progress(percent: int, message: str) -> None:
         check_cancel()
-        progress(loader_stage_percent(percent), message)
+        # 自带文件解压占 3%–11%，加载器阶段接在后面到 46%。
+        progress(11 + int(loader_stage_percent(percent) * 0.78), message)
 
     mc_version = info.minecraft_version
     loader_kind = info.loader_kind
@@ -522,124 +647,18 @@ def import_modrinth_pack(
     progress(2, "检查整合包与加载器…")
     check_cancel()
 
-    inherits_from = ""
-    if loader_kind:
-        if loader_kind in ("forge", "neoforge") and not java_path:
-            raise ModrinthPackError(
-                f"安装 {info.loader} 需要 Java，请先在设置里选择 Java。"
-            )
-        progress(3, f"安装 Minecraft {mc_version} + {info.loader}…")
-        inherits_from = loader_installer(
-            game_dir,
-            mc_version,
-            loader_kind,
-            info.loader_version,
-            java_path=java_path,
-            source=source,
-            progress_cb=loader_progress,
-            log_cb=log,
-            cancel_event=cancel,
-        )
-        check_cancel()
-    else:
-        progress(3, f"安装 Minecraft {mc_version}…")
-        target_installer = installer or Installer(
-            game_dir,
-            source=source,
-            progress_cb=loader_progress,
-            log_cb=log,
-            cancel_event=cancel,
-            threads=threads,
-        )
-        target_installer.install(mc_version)
-        check_cancel()
-        inherits_from = mc_version
-
-    if inherits_from == version_id:
-        raise ModrinthPackError("导入名称不能和加载器版本名称相同，请换一个名称")
-    progress(46, "写入版本骨架…")
-    _write_version_wrapper(game_dir, version_id, inherits_from)
-    log(f"已创建版本 {version_id}，继承 {inherits_from}")
-
     run_dir = version_game_dir(game_dir, version_id, isolated)
     run_dir.mkdir(parents=True, exist_ok=True)
     imported = 0
     skipped = 0
     imported_bytes = 0
     downloaded = 0
+    reused = 0
     total_files = max(1, len(info.files))
 
-    pending: list[BatchDownload] = []
-    seen_paths: set[str] = set()
-    for item in info.files:
-        check_cancel()
-        destination = _inside(run_dir, run_dir / item.path)
-        key = str(destination).lower()
-        if key in seen_paths:
-            skipped += 1
-            continue
-        seen_paths.add(key)
-        if _file_matches(destination, item.sha1, item.size):
-            skipped += 1
-            continue
-
-        item_urls = list(item.urls or [])
-
-        def candidates(
-            item: ModrinthFile = item, item_urls: list[str] = item_urls
-        ) -> list[str]:
-            if url_resolver is not None:
-                urls = list(url_resolver(item) or item_urls)
-            else:
-                urls = _preferred_urls(item)
-            return list(dict.fromkeys(urls + item_urls))
-
-        def fallback(
-            item: ModrinthFile = item, item_urls: list[str] = item_urls
-        ) -> list[str]:
-            if url_resolver is not None:
-                return []
-            if any(
-                (urlparse(url).hostname or "").lower() == "cdn.modrinth.com"
-                for url in item_urls
-            ):
-                return []
-            return _modrinth_fallback_urls(item.sha1)
-
-        pending.append(
-            BatchDownload(
-                dest=destination,
-                urls=candidates,
-                sha1=item.sha1,
-                size=item.size,
-                label=item.path,
-                fallback=fallback,
-            )
-        )
-
-    if pending:
-        start_percent = 48 + int(44 * skipped / total_files)
-        downloaded, failures = download_batch(
-            pending,
-            cancel_event=cancel,
-            connections=connections,
-            max_workers=min(16, max(2, int(threads))),
-            progress_cb=progress,
-            percent_range=(start_percent, 92),
-            log_cb=log,
-            label="下载整合包文件",
-            download_func=download_func,
-        )
-        imported += downloaded
-        imported_bytes += sum(max(0, int(task.size)) for task in pending)
-        if failures:
-            detail = failures[0]
-            raise ModrinthPackError(
-                f"{len(failures)} 个文件下载失败：{detail}"
-            )
-    else:
-        downloaded = 0
-
+    # 先把整合包自带的 config / 地图 / 资源包直接解压到本地目标目录，
+    # 这一步不联网。即使后面的 Mod 下载中断或取消，本地内容也已经就位。
+    progress(3, "解压整合包自带文件…")
     override_total = sum(max(0, item.size) for item in info.overrides) or 1
     jobs: list[ExtractJob] = []
     groups: dict[str, list[int]] = {}
@@ -691,7 +710,7 @@ def import_modrinth_pack(
     def override_progress(done_bytes: int, _files: int, label: str) -> None:
         if label:
             progress(
-                min(99, 92 + int(7 * done_bytes / override_total)),
+                min(11, 3 + int(8 * done_bytes / override_total)),
                 f"放入 {label}",
             )
 
@@ -722,12 +741,155 @@ def import_modrinth_pack(
         else:
             imported += count - 1
             imported_bytes += size
+    if stats.added:
+        log(f"整合包自带文件已解压：{stats.added} 个")
+    check_cancel()
+
+    inherits_from = ""
+    if loader_kind:
+        progress(11, f"安装 Minecraft {mc_version} + {info.loader}…")
+        inherits_from = loader_installer(
+            game_dir,
+            mc_version,
+            loader_kind,
+            info.loader_version,
+            java_path=java_path,
+            source=source,
+            progress_cb=loader_progress,
+            log_cb=log,
+            cancel_event=cancel,
+        )
+        check_cancel()
+    else:
+        progress(11, f"安装 Minecraft {mc_version}…")
+        target_installer = installer or Installer(
+            game_dir,
+            source=source,
+            progress_cb=loader_progress,
+            log_cb=log,
+            cancel_event=cancel,
+            threads=threads,
+        )
+        target_installer.install(mc_version)
+        check_cancel()
+        inherits_from = mc_version
+
+    if inherits_from == version_id:
+        raise ModrinthPackError("导入名称不能和加载器版本名称相同，请换一个名称")
+    progress(46, "写入版本骨架…")
+    _write_version_wrapper(game_dir, version_id, inherits_from)
+    log(f"已创建版本 {version_id}，继承 {inherits_from}")
+
+    # 本地已有同哈希文件时直接复制，避免整包重新下载。
+    wanted: dict[str, set[int]] = {}
+    for item in info.files:
+        wanted.setdefault(PurePosixPath(item.path).name.lower(), set()).add(
+            max(0, int(item.size))
+        )
+    local_candidates = (
+        _index_local_candidates(_local_scan_roots(game_dir, info.path), wanted)
+        if wanted
+        else {}
+    )
+    verified_sources: dict[str, str] = {}
+    if local_candidates:
+        log(
+            "本地找到同名候选文件 "
+            f"{sum(len(paths) for paths in local_candidates.values())} 个，先按哈希核对"
+        )
+
+    pending: list[BatchDownload] = []
+    seen_paths: set[str] = set()
+    for item in info.files:
+        check_cancel()
+        destination = _inside(run_dir, run_dir / item.path)
+        key = str(destination).lower()
+        if key in seen_paths:
+            skipped += 1
+            continue
+        seen_paths.add(key)
+        if _file_matches(destination, item.sha1, item.size):
+            skipped += 1
+            continue
+
+        source = _reuse_candidate(item, local_candidates, verified_sources)
+        if source is not None:
+            try:
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, destination)
+            except OSError as exc:
+                log(f"复用本地文件失败，改为下载：{item.path}（{exc}）")
+            else:
+                reused += 1
+                imported += 1
+                imported_bytes += max(0, int(item.size))
+                progress(47, f"复用本地文件：{Path(item.path).name}")
+                log(f"复用本地文件：{source} → {item.path}")
+                continue
+
+        item_urls = list(item.urls or [])
+
+        def candidates(
+            item: ModrinthFile = item, item_urls: list[str] = item_urls
+        ) -> list[str]:
+            if url_resolver is not None:
+                urls = list(url_resolver(item) or item_urls)
+            else:
+                urls = _preferred_urls(item)
+            return list(dict.fromkeys(urls + item_urls))
+
+        def fallback(
+            item: ModrinthFile = item, item_urls: list[str] = item_urls
+        ) -> list[str]:
+            if url_resolver is not None:
+                return []
+            if any(
+                (urlparse(url).hostname or "").lower() == "cdn.modrinth.com"
+                for url in item_urls
+            ):
+                return []
+            return _modrinth_fallback_urls(item.sha1)
+
+        pending.append(
+            BatchDownload(
+                dest=destination,
+                urls=candidates,
+                sha1=item.sha1,
+                size=item.size,
+                label=item.path,
+                fallback=fallback,
+            )
+        )
+
+    if pending:
+        start_percent = 48 + int(44 * (skipped + reused) / total_files)
+        downloaded, failures = download_batch(
+            pending,
+            cancel_event=cancel,
+            connections=connections,
+            max_workers=min(16, max(2, int(threads))),
+            progress_cb=progress,
+            percent_range=(start_percent, 92),
+            log_cb=log,
+            label="下载整合包文件",
+            download_func=download_func,
+        )
+        imported += downloaded
+        imported_bytes += sum(max(0, int(task.size)) for task in pending)
+        if failures:
+            detail = failures[0]
+            raise ModrinthPackError(
+                f"{len(failures)} 个文件下载失败：{detail}"
+            )
+    else:
+        downloaded = 0
 
     check_cancel()
     progress(100, "猫猫已经把 Modrinth 整合包搬进猫窝")
     log(
         f"导入完成：{version_id} · 下载 {downloaded} 个文件 · "
         f"新增 {imported} 个文件"
+        + (f" · 复用本地 {reused} 个文件" if reused else "")
         + (f" · 跳过 {skipped} 个已存在文件" if skipped else "")
     )
     return ModrinthImportResult(
@@ -736,4 +898,5 @@ def import_modrinth_pack(
         skipped_files=skipped,
         imported_bytes=imported_bytes,
         downloaded_files=downloaded,
+        reused_files=reused,
     )

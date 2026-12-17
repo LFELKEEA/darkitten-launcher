@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import json
+import threading
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QFileDialog,
@@ -52,6 +54,22 @@ from .download_center import TASK_CANCELLED, DownloadTask, TASK_SUCCESS
 from .widgets import badge, colors
 
 
+def _pack_wrapper_resumable(version_dir: Path, version_id: str) -> bool:
+    """上一次导入中断留下的版本骨架（只有 inheritsFrom）可以继续导入。"""
+    path = version_dir / f"{version_id}.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return False
+    if not isinstance(data, dict) or str(data.get("id") or "") != version_id:
+        return False
+    return bool(
+        data.get("inheritsFrom")
+        and not data.get("libraries")
+        and not data.get("mainClass")
+    )
+
+
 def _count_files(root: Path) -> int:
     if not root.is_dir():
         return 0
@@ -63,6 +81,66 @@ def _count_files(root: Path) -> int:
     except OSError:
         pass
     return count
+
+
+def _inspect_pack_file(path: Path) -> tuple[str, object | None, str]:
+    """识别整合包类型并读取清单；返回 (kind, info, error)。
+
+    这个函数会打开 ZIP、必要时把 HMCL 内层 mrpack 流式解到缓存，
+    大文件时耗时明显，必须放在后台线程里跑。
+    """
+    dkl_error: Exception | None = None
+    try:
+        info = inspect_pack(path)
+    except Exception as exc:
+        dkl_error = exc
+    else:
+        return "dkl", info, ""
+
+    if looks_like_modrinth_pack(path):
+        try:
+            return "modrinth", inspect_modrinth_pack(path), ""
+        except Exception as exc:
+            return "", None, f"Modrinth 整合包无法导入：{exc}"
+    if looks_like_curseforge_pack(path):
+        try:
+            return "curseforge", inspect_curseforge_pack(path), ""
+        except Exception as exc:
+            return "", None, f"CurseForge 整合包无法导入：{exc}"
+
+    # HMCL 导出包：内层还套着一个 mrpack，先解到缓存再按 Modrinth
+    # 包导入，外层 exe 与配置忽略。
+    from ..local_import import nested_modrinth_pack
+
+    nested = nested_modrinth_pack(path)
+    if nested is not None:
+        try:
+            return "modrinth", inspect_modrinth_pack(nested), ""
+        except Exception as exc:
+            return "", None, f"HMCL 整合包无法导入：{exc}"
+    return "", None, str(dkl_error or "无法识别这个整合包")
+
+
+class _PackInspectWorker(QObject):
+    """后台识别整合包，避免大 ZIP / HMCL 包把窗口卡住。"""
+
+    ready = Signal(str, object, str)
+
+    def __init__(self, path: Path, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.path = Path(path)
+
+    def start(self) -> None:
+        threading.Thread(
+            target=self._run, name="dkl-pack-inspect", daemon=True
+        ).start()
+
+    def _run(self) -> None:
+        try:
+            kind, info, error = _inspect_pack_file(self.path)
+        except Exception as exc:  # 兜底，绝不让后台线程静默死掉
+            kind, info, error = "", None, str(exc)
+        self.ready.emit(kind, info, error)
 
 
 class PackExportDialog(StyledDialog):
@@ -338,6 +416,7 @@ class PackImportDialog(StyledDialog):
         self._download_bound = False
         self._mode = "idle"
         self._attempted_version_id = ""
+        self._inspect_worker: _PackInspectWorker | None = None
         self.imported_version = ""
 
         intro = QLabel(
@@ -485,49 +564,41 @@ class PackImportDialog(StyledDialog):
             self._load_pack(Path(path))
 
     def _load_pack(self, path: Path) -> None:
+        if self._inspect_worker is not None or self._mode != "idle":
+            return
         self._info = None
         self._kind = ""
-        dkl_error: Exception | None = None
-        info: PackInfo | ModrinthPackInfo | CurseForgePackInfo
-        try:
-            info = inspect_pack(path)
-        except Exception as exc:
-            dkl_error = exc
-        else:
-            self._kind = "dkl"
+        self.path_edit.setText(str(path))
+        self.preview.setVisible(False)
+        self.import_options.setVisible(False)
+        self.import_btn.setEnabled(False)
+        self._hide_error()
+        self.choose_btn.setEnabled(False)
+        self.download_btn.setEnabled(False)
+        self.progress.setRange(0, 0)
+        self.progress_box.setVisible(True)
+        self.progress_text.setText("正在识别整合包…大压缩包需要一点时间")
+        self._inspect_worker = _PackInspectWorker(path, self)
+        self._inspect_worker.ready.connect(self._on_inspected)
+        self._inspect_worker.start()
 
-        if not self._kind:
-            if looks_like_modrinth_pack(path):
-                try:
-                    info = inspect_modrinth_pack(path)
-                except Exception as exc:
-                    self._show_error(f"Modrinth 整合包无法导入：{exc}")
-                    self.preview.setVisible(False)
-                    self.import_options.setVisible(False)
-                    self.import_btn.setEnabled(False)
-                    return
-                self._kind = "modrinth"
-            elif looks_like_curseforge_pack(path):
-                try:
-                    info = inspect_curseforge_pack(path)
-                except Exception as exc:
-                    self._show_error(f"CurseForge 整合包无法导入：{exc}")
-                    self.preview.setVisible(False)
-                    self.import_options.setVisible(False)
-                    self.import_btn.setEnabled(False)
-                    return
-                self._kind = "curseforge"
-            else:
-                self._show_error(str(dkl_error or "无法识别这个整合包"))
-                self.preview.setVisible(False)
-                self.import_options.setVisible(False)
-                self.import_btn.setEnabled(False)
-                return
+    def _on_inspected(self, kind: str, info, error: str) -> None:
+        self._inspect_worker = None
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.progress_box.setVisible(False)
+        self.choose_btn.setEnabled(True)
+        self.download_btn.setEnabled(True)
+        if error or not kind or info is None:
+            self._show_error(str(error or "无法识别这个整合包"))
+            self.preview.setVisible(False)
+            self.import_options.setVisible(False)
+            self.import_btn.setEnabled(False)
+            return
 
+        self._kind = kind
         self._info = info
         self._attempted_version_id = ""
-        self.path_edit.setText(str(path))
-        self.progress_box.setVisible(False)
         self._hide_error()
         self.preview.setVisible(True)
         self.import_options.setVisible(True)
@@ -707,9 +778,16 @@ class PackImportDialog(StyledDialog):
             return
         version_dir = self.main.config.game_path / "versions" / target
         resume = bool(
-            self._attempted_version_id
-            and self._attempted_version_id == target
-            and version_dir.exists()
+            version_dir.exists()
+            and (
+                (
+                    self._attempted_version_id
+                    and self._attempted_version_id == target
+                )
+                # 上次导入中途失败（例如缺少 Java）会留下版本骨架，
+                # 再次导入同名整合包时直接续传，不要逼用户先删目录。
+                or _pack_wrapper_resumable(version_dir, target)
+            )
         )
         if version_dir.exists() and not resume:
             suggestion = unique_version_id(self.main.config.game_path, target)

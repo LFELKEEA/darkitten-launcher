@@ -1,0 +1,273 @@
+"""整合包导入复用本地文件、批量下载卡死看门狗的离线测试。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+import tempfile
+import time
+import unittest
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from darkitten import net_tune  # noqa: E402
+from darkitten.downloader import (  # noqa: E402
+    BatchDownload,
+    DownloadCancelled,
+    download_batch,
+)
+from darkitten.modrinth_pack import (  # noqa: E402
+    ModrinthPackError,
+    import_modrinth_pack,
+)
+
+
+def _reset_net(level: str = "normal") -> None:
+    net_tune._profile = net_tune.NetProfile(level=level, updated=time.time())
+    net_tune._profiled_at = time.time()
+    net_tune._disk_loaded = True
+
+
+def _build_pack(
+    path: Path, files: list[dict], overrides: dict[str, bytes] | None = None
+) -> None:
+    manifest = {
+        "formatVersion": 1,
+        "game": "minecraft",
+        "versionId": "1.0.0",
+        "name": "PHS 测试包",
+        "files": files,
+        "dependencies": {"minecraft": "1.21.11", "fabric-loader": "0.16.9"},
+    }
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("modrinth.index.json", json.dumps(manifest))
+        for name, payload in (overrides or {}).items():
+            archive.writestr(f"overrides/{name}", payload)
+
+
+def _file_entry(path: str, payload: bytes) -> dict:
+    return {
+        "path": path,
+        "hashes": {"sha1": hashlib.sha1(payload).hexdigest()},
+        "fileSize": len(payload),
+        # 用 Modrinth CDN 地址，测试时不会触发回退查询。
+        "downloads": [
+            f"https://cdn.modrinth.com/data/test/versions/1/{Path(path).name}"
+        ],
+    }
+
+
+class ImportReuseTests(unittest.TestCase):
+    def setUp(self) -> None:
+        _reset_net()
+        self._temp = tempfile.TemporaryDirectory()
+        self.root = Path(self._temp.name)
+        self.game_dir = self.root / "minecraft"
+        self.game_dir.mkdir()
+        self.payload = b"mod-bytes-for-reuse-test"
+        self.pack = self.root / "pack.mrpack"
+        _build_pack(self.pack, [_file_entry("mods/sample.jar", self.payload)])
+
+    def tearDown(self) -> None:
+        self._temp.cleanup()
+
+    def _import(self, download_func, pack=None, target="PHS-Test", **kwargs):
+        calls: list[str] = []
+
+        def fake_download(url, dest, **kwargs):
+            calls.append(url)
+            return download_func(url, dest, **kwargs)
+
+        result = import_modrinth_pack(
+            pack or self.pack,
+            self.game_dir,
+            target,
+            loader_installer=lambda *args, **cb_kwargs: (
+                "fabric-loader-test-1.21.11"
+            ),
+            download_func=fake_download,
+            **kwargs,
+        )
+        return result, calls
+
+    def test_existing_matching_file_is_reused(self) -> None:
+        source = self.game_dir / "mods" / "sample.jar"
+        source.parent.mkdir(parents=True)
+        source.write_bytes(self.payload)
+
+        result, calls = self._import(
+            lambda *args, **kwargs: self.fail("不应联网下载已存在的文件")
+        )
+        self.assertEqual(result.reused_files, 1)
+        self.assertEqual(result.downloaded_files, 0)
+        self.assertEqual(calls, [])
+        destination = (
+            self.game_dir / "versions" / "PHS-Test" / "mods" / "sample.jar"
+        )
+        self.assertEqual(destination.read_bytes(), self.payload)
+
+    def test_same_name_different_hash_still_downloads(self) -> None:
+        source = self.game_dir / "mods" / "sample.jar"
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"x" * len(self.payload))
+
+        def download(url, dest, **kwargs):
+            Path(dest).write_bytes(self.payload)
+            progress = kwargs.get("progress_cb")
+            if progress is not None:
+                progress(len(self.payload), len(self.payload))
+            return len(self.payload)
+
+        result, calls = self._import(download)
+        self.assertEqual(result.reused_files, 0)
+        self.assertEqual(result.downloaded_files, 1)
+        self.assertEqual(len(calls), 1)
+        destination = (
+            self.game_dir / "versions" / "PHS-Test" / "mods" / "sample.jar"
+        )
+        self.assertEqual(destination.read_bytes(), self.payload)
+
+    def test_overrides_extracted_before_download_finishes(self) -> None:
+        """自带的 config 等文件必须先落盘，下载挂了也不影响本地内容。"""
+        pack = self.root / "with-overrides.mrpack"
+        _build_pack(
+            pack,
+            [_file_entry("mods/sample.jar", self.payload)],
+            overrides={
+                "config/test.toml": b"enabled = true\n",
+                "mods/.keep": b"",
+            },
+        )
+
+        def always_fail(url, dest, **kwargs):
+            raise RuntimeError("模拟 400MB 模组下载失败")
+
+        with self.assertRaises(ModrinthPackError):
+            self._import(always_fail, pack=pack)
+
+        version_root = self.game_dir / "versions" / "PHS-Test"
+        self.assertEqual(
+            (version_root / "config" / "test.toml").read_bytes(),
+            b"enabled = true\n",
+        )
+        # 版本骨架已经写入，下次导入可以直接续传。
+        wrapper = version_root / "PHS-Test.json"
+        self.assertTrue(wrapper.exists())
+        data = json.loads(wrapper.read_text(encoding="utf-8"))
+        self.assertEqual(data.get("id"), "PHS-Test")
+        self.assertTrue(data.get("inheritsFrom"))
+
+
+class WrapperResumeTests(unittest.TestCase):
+    """上次导入中断留下的版本骨架应该可以继续导入。"""
+
+    def setUp(self) -> None:
+        self._temp = tempfile.TemporaryDirectory()
+        self.root = Path(self._temp.name)
+
+    def tearDown(self) -> None:
+        self._temp.cleanup()
+
+    def _wrapper(self, version_id: str, data: dict) -> Path:
+        folder = self.root / "versions" / version_id
+        folder.mkdir(parents=True)
+        path = folder / f"{version_id}.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return path
+
+    def test_thin_wrapper_is_resumable(self) -> None:
+        from darkitten.ui.pack_dialog import _pack_wrapper_resumable
+
+        self._wrapper(
+            "Hubumon",
+            {
+                "id": "Hubumon",
+                "inheritsFrom": "neoforge-21.1.257",
+                "type": "release",
+                "name": "Hubumon",
+            },
+        )
+        self.assertTrue(
+            _pack_wrapper_resumable(self.root / "versions" / "Hubumon", "Hubumon")
+        )
+
+    def test_complete_version_is_not_resumable(self) -> None:
+        from darkitten.ui.pack_dialog import _pack_wrapper_resumable
+
+        self._wrapper(
+            "Hubumon",
+            {
+                "id": "Hubumon",
+                "inheritsFrom": "neoforge-21.1.257",
+                "libraries": [{"name": "x"}],
+                "mainClass": "x.Y",
+            },
+        )
+        self.assertFalse(
+            _pack_wrapper_resumable(self.root / "versions" / "Hubumon", "Hubumon")
+        )
+
+    def test_missing_wrapper_is_not_resumable(self) -> None:
+        from darkitten.ui.pack_dialog import _pack_wrapper_resumable
+
+        self.assertFalse(
+            _pack_wrapper_resumable(self.root / "versions" / "Nope", "Nope")
+        )
+
+
+class BatchStallTests(unittest.TestCase):
+    def setUp(self) -> None:
+        _reset_net()
+        self._temp = tempfile.TemporaryDirectory()
+        self.root = Path(self._temp.name)
+
+    def tearDown(self) -> None:
+        self._temp.cleanup()
+
+    def test_stalled_url_switches_to_next(self) -> None:
+        calls: list[str] = []
+
+        def fake_download(url, dest, **kwargs):
+            calls.append(url)
+            event = kwargs.get("cancel_event")
+            if "slow" in url:
+                if event is not None and event.wait(5):
+                    raise DownloadCancelled()
+                raise RuntimeError("没有触发卡死看门狗")
+            Path(dest).write_bytes(b"ok")
+            return 2
+
+        task = BatchDownload(
+            dest=self.root / "a.bin",
+            urls=[
+                "https://slow.example/a.bin",
+                "https://fast.example/a.bin",
+            ],
+            sha1="",
+            size=2,
+            label="a.bin",
+        )
+        started = time.monotonic()
+        downloaded, failures = download_batch(
+            [task],
+            max_workers=1,
+            stall_idle=0.3,
+            download_func=fake_download,
+        )
+        elapsed = time.monotonic() - started
+        self.assertEqual(downloaded, 1)
+        self.assertEqual(failures, [])
+        self.assertEqual(
+            calls,
+            ["https://slow.example/a.bin", "https://fast.example/a.bin"],
+        )
+        self.assertLess(elapsed, 4.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

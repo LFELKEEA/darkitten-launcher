@@ -51,6 +51,7 @@ def _version(number: str, filename: str, dependencies: list[str] | None = None) 
 
 GECKOLIB_ID = "geckolib-project"
 FABRIC_ID = "fabric-api-project"
+SKIN_ID = "skin-layers-project"
 
 
 class CompanionTestCase(unittest.TestCase):
@@ -156,9 +157,13 @@ class ReleaseManifestTests(unittest.TestCase):
 
 
 class TargetAndScanTests(CompanionTestCase):
-    def test_list_targets_only_fabric_instances(self) -> None:
+    def test_list_targets_includes_fabric_instances(self) -> None:
         targets = companion.list_targets(self._config())
-        self.assertEqual([item.id for item in targets], ["MyFabric"])
+        # 加载器本体也是可用的目标，但玩家实例排在前面。
+        self.assertEqual(
+            [item.id for item in targets],
+            ["MyFabric", "fabric-loader-0.16.9-1.21.11"],
+        )
         self.assertEqual(targets[0].base_id, "1.21.11")
         self.assertEqual(
             targets[0].mods_dir,
@@ -176,9 +181,24 @@ class TargetAndScanTests(CompanionTestCase):
         self.assertTrue(installed.has("other_mod"))
         self.assertFalse(installed.has("missing"))
 
+    def test_scan_tolerates_control_chars_in_metadata(self) -> None:
+        """部分模组的 fabric.mod.json 带裸控制字符，不能因此漏识别。"""
+        mods = self.game_dir / "versions" / "MyFabric" / "mods"
+        mods.mkdir(parents=True, exist_ok=True)
+        payload = (
+            b'{"id": "ctrl_mod", "version": "1.0", '
+            b'"description": "bad\x01char"}'
+        )
+        with zipfile.ZipFile(mods / "ctrl.jar", "w") as archive:
+            archive.writestr("fabric.mod.json", payload)
+        installed = companion.scan_mods(mods)
+        self.assertTrue(installed.has("ctrl_mod"))
+        self.assertEqual(installed.version("ctrl_mod"), "1.0")
+
     def test_unlocked_threshold(self) -> None:
         self.assertFalse(companion.unlocked(79, False))
         self.assertTrue(companion.unlocked(80, False))
+        # 开发者模式保留调试入口；未解锁时 OC 菜单不会显示下载项。
         self.assertTrue(companion.unlocked(0, True))
 
 
@@ -256,6 +276,93 @@ class BuildPlanTests(CompanionTestCase):
         addon = [item for item in plan.items if item.key == companion.ADDON_MOD_ID][0]
         self.assertEqual(addon.state, companion.STATE_UNKNOWN)
         self.assertFalse(addon.actionable)
+
+    def test_dependency_mod_ids_use_jar_ids(self) -> None:
+        """fabric-api / 3d-skin-layers 的 Modrinth slug 与实际模组 id 不同。"""
+
+        def fetch(project_id, loader="", game_version="", content_type="mod"):
+            if project_id == companion.COMPANION_PROJECT:
+                return [
+                    _version(
+                        "2.6.0",
+                        "core-companion-2.6.0.jar",
+                        [GECKOLIB_ID, FABRIC_ID, SKIN_ID],
+                    )
+                ]
+            if project_id == GECKOLIB_ID:
+                return [_version("5.4.6", "geckolib-5.4.6.jar")]
+            if project_id == FABRIC_ID:
+                return [_version("0.141.7+1.21.11", "fabric-api-0.141.7.jar")]
+            if project_id == SKIN_ID:
+                return [_version("1.7.0", "3d-skin-layers-1.7.0.jar")]
+            return []
+
+        projects = {
+            GECKOLIB_ID: {"title": "Geckolib", "slug": "geckolib"},
+            FABRIC_ID: {"title": "Fabric API", "slug": "fabric-api"},
+            SKIN_ID: {"title": "3D Skin Layers", "slug": "3d-skin-layers"},
+        }
+        target = companion.list_targets(self._config())[0]
+        with mock.patch.multiple(
+            companion.modrinth,
+            fetch_mod_versions=mock.Mock(side_effect=fetch),
+            fetch_projects=mock.Mock(return_value=projects),
+        ):
+            plan = companion.build_plan(target, self._release())
+        ids = {item.title: item.mod_id for item in plan.items}
+        self.assertEqual(ids["Fabric API"], "fabric-api")
+        self.assertEqual(ids["3D Skin Layers"], "skinlayers3d")
+
+        # 已经装了这两个模组时应识别为就绪，而不是重复下载。
+        # fabric-api 和 skinlayers3d 才是 jar 里 fabric.mod.json 的真实 id。
+        mods = self.game_dir / "versions" / "MyFabric" / "mods"
+        _write_jar(mods / "fabric-api.jar", "fabric-api", "0.141.7+1.21.11")
+        _write_jar(mods / "3d-skin-layers.jar", "skinlayers3d", "1.7.0")
+        with mock.patch.multiple(
+            companion.modrinth,
+            fetch_mod_versions=mock.Mock(side_effect=fetch),
+            fetch_projects=mock.Mock(return_value=projects),
+        ):
+            plan = companion.build_plan(target, self._release())
+        states = {item.title: item.state for item in plan.items}
+        self.assertEqual(states["Fabric API"], companion.STATE_OK)
+        self.assertEqual(states["3D Skin Layers"], companion.STATE_OK)
+
+    def test_dependency_accepts_legacy_jar_ids(self) -> None:
+        """旧版 jar 的 fabric.mod.json id 也要认，避免升级后误报缺失。"""
+
+        def fetch(project_id, loader="", game_version="", content_type="mod"):
+            if project_id == companion.COMPANION_PROJECT:
+                return [
+                    _version(
+                        "2.6.0",
+                        "core-companion-2.6.0.jar",
+                        [FABRIC_ID, SKIN_ID],
+                    )
+                ]
+            if project_id == FABRIC_ID:
+                return [_version("0.141.7+1.21.11", "fabric-api-0.141.7.jar")]
+            if project_id == SKIN_ID:
+                return [_version("1.7.0", "3d-skin-layers-1.7.0.jar")]
+            return []
+
+        projects = {
+            FABRIC_ID: {"title": "Fabric API", "slug": "fabric-api"},
+            SKIN_ID: {"title": "3D Skin Layers", "slug": "3d-skin-layers"},
+        }
+        mods = self.game_dir / "versions" / "MyFabric" / "mods"
+        _write_jar(mods / "fabric-api.jar", "fabric", "0.141.7+1.21.11")
+        _write_jar(mods / "3d-skin-layers.jar", "3dskinlayers", "1.7.0")
+        target = companion.list_targets(self._config())[0]
+        with mock.patch.multiple(
+            companion.modrinth,
+            fetch_mod_versions=mock.Mock(side_effect=fetch),
+            fetch_projects=mock.Mock(return_value=projects),
+        ):
+            plan = companion.build_plan(target, self._release())
+        states = {item.title: item.state for item in plan.items}
+        self.assertEqual(states["Fabric API"], companion.STATE_OK)
+        self.assertEqual(states["3D Skin Layers"], companion.STATE_OK)
 
 
 class InstallTests(CompanionTestCase):

@@ -2340,15 +2340,13 @@ class MainWindow(QWidget):
         if not judgement.has_any(state):
             chat.setToolTip("先在困难模式的审判战里带回一件信物")
         menu.addSeparator()
-        companion = menu.addAction("下载伴侣模组")
+        # 好感度没到 MIN_AFFINITY 且没开开发者模式时，菜单里不出现下载
+        # 入口；开发者模式下保留，方便调试。
         if companion_mod.unlocked(affinity, bool(self.config.developer_unlocked)):
+            companion = menu.addAction("下载伴侣模组")
             companion.setToolTip("把 LFELKEEA 装进 1.21.11 的 Fabric 版本")
-        else:
-            companion.setToolTip(
-                f"好感度达到 {companion_mod.MIN_AFFINITY} 后解锁"
-            )
-        companion.triggered.connect(self.open_companion_dialog)
-        menu.addSeparator()
+            companion.triggered.connect(self.open_companion_dialog)
+            menu.addSeparator()
         config = menu.addAction("AI 接口设置")
         config.triggered.connect(self.open_oc_config)
         menu.exec(global_pos if global_pos is not None else QCursor.pos())
@@ -2903,6 +2901,11 @@ class MainWindow(QWidget):
                 except Exception as exc:
                     self.toast(f"这个 CurseForge 整合包不能导入：{exc}", "error")
                     return
+                self.open_pack_import(source)
+                return
+            from ..local_import import find_embedded_mrpack
+
+            if find_embedded_mrpack(source):
                 self.open_pack_import(source)
                 return
             try:

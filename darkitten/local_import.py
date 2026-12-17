@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -481,6 +482,81 @@ class LocalContentResult:
     skipped_files: int
     imported_bytes: int
     targets: dict[str, int]
+    errors: list[str] = field(default_factory=list)
+
+
+CONTENT_SCAN_SKIP_DIRS = {
+    "logs",
+    "crash-reports",
+    "cache",
+    ".cache",
+    "__pycache__",
+    ".git",
+    "natives",
+    ".fabric",
+    ".mixin.out",
+    "screenshots",
+    "shaderpacks_cache",
+}
+CONTENT_ZIP_DIRS = {"mods", "resourcepacks", "shaderpacks", "datapacks"}
+CONTENT_SCAN_MAX_DEPTH = 3
+CONTENT_SCAN_MAX_FILES = 2000
+
+
+def collect_content_files(folder: Path | str) -> list[Path]:
+    """递归收集文件夹里的 Mod / 材质 / 光影文件，供“导入整个文件夹”使用。"""
+    root = Path(folder)
+    found: list[Path] = []
+    if not root.is_dir():
+        return found
+    for current, dirs, names in os.walk(root, followlinks=False):
+        current_path = Path(current)
+        try:
+            depth = len(current_path.relative_to(root).parts)
+        except ValueError:
+            depth = 0
+        dirs[:] = [
+            name
+            for name in dirs
+            if name.lower() not in CONTENT_SCAN_SKIP_DIRS
+            and not name.startswith(".")
+        ]
+        if depth >= CONTENT_SCAN_MAX_DEPTH:
+            dirs[:] = []
+        for name in names:
+            lower = name.lower()
+            if lower in _JUNK_NAMES or lower.endswith(_JUNK_SUFFIXES):
+                continue
+            if name.lower().endswith(MOD_FILE_SUFFIXES):
+                found.append(current_path / name)
+            elif (
+                lower.endswith(".zip")
+                and current_path.name.lower() in CONTENT_ZIP_DIRS
+            ):
+                found.append(current_path / name)
+        if len(found) >= CONTENT_SCAN_MAX_FILES:
+            break
+    found.sort(key=lambda item: str(item).lower())
+    return found[:CONTENT_SCAN_MAX_FILES]
+
+
+def expand_content_sources(sources: list[Path | str]) -> list[Path]:
+    """把文件夹展开成内层的 Mod / 材质 / 光影文件；文件原样保留。"""
+    expanded: list[Path] = []
+    seen: set[str] = set()
+    for raw in sources:
+        path = Path(raw)
+        candidates = collect_content_files(path) if path.is_dir() else [path]
+        for item in candidates:
+            try:
+                key = str(item.resolve()).lower()
+            except OSError:
+                key = str(item).lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            expanded.append(item)
+    return expanded
 
 
 def install_local_contents(
@@ -501,8 +577,17 @@ def install_local_contents(
     log = log_cb or (lambda _m: None)
     cancel = cancel_event or threading.Event()
     run_dir = version_game_dir(game_dir, version_id, isolated)
-    plans = [inspect_content_path(item) for item in sources]
+    expanded = expand_content_sources(sources)
+    plans: list[ContentPlan] = []
+    errors: list[str] = []
+    for item in expanded:
+        try:
+            plans.append(inspect_content_path(item))
+        except LocalImportError as exc:
+            errors.append(f"{item.name}：{exc}")
     if not plans:
+        if errors:
+            raise LocalImportError(errors[0])
         raise LocalImportError("没有选择要导入的内容")
 
     total_bytes = max(1, sum(plan.total_bytes for plan in plans))
@@ -629,6 +714,7 @@ def install_local_contents(
         skipped_files=skipped,
         imported_bytes=imported_bytes,
         targets=targets,
+        errors=errors,
     )
 
 
@@ -702,6 +788,10 @@ def _read_version_json(path: Path) -> dict[str, Any] | None:
         return None
     if not isinstance(data.get("id"), str) or not data["id"].strip():
         return None
+    # PCL / HMCL 导出的实例版本 JSON 常常只有 id + inheritsFrom，
+    # Mojang 规范里这同样是合法的版本描述（继承父版本）。
+    if isinstance(data.get("inheritsFrom"), str) and data["inheritsFrom"].strip():
+        return data
     if len(_VERSION_MARKERS.intersection(data)) < 3:
         return None
     return data
@@ -1106,6 +1196,26 @@ def _zip_container_items(source: Path) -> list[ContainerItem]:
     return items
 
 
+def _version_zip_items(source: Path, info: Any) -> list[ContainerItem]:
+    """把同一个 ZIP 里的多个版本 JSON 展开成条目，导入时逐个解出。"""
+    items: list[ContainerItem] = []
+    for candidate in getattr(info, "candidates", []):
+        items.append(
+            ContainerItem(
+                path=source,
+                kind="version_zip",
+                title=candidate.version_id,
+                detail=(
+                    f"ZIP · {candidate.layout_label} · "
+                    f"{candidate.total_files} 个文件"
+                ),
+                version_id=candidate.version_id,
+                json_member=candidate.json_member,
+            )
+        )
+    return items
+
+
 def _version_folder_item(folder: Path, candidate: VersionFolderCandidate) -> ContainerItem:
     return ContainerItem(
         path=folder,
@@ -1256,6 +1366,81 @@ class LocalImportInfo:
     container_items: list[ContainerItem] = field(default_factory=list)
 
 
+_HMCL_MRPACK_MEMBERS = ("modpack.mrpack", ".hmcl/modpack/modpack.mrpack")
+
+
+def find_embedded_mrpack(path: Path | str) -> str:
+    """HMCL 导出包会把 mrpack 套在 ZIP 里；返回内部成员名，没有则空串。"""
+    source = Path(path)
+    if not source.is_file() or source.suffix.lower() != ".zip":
+        return ""
+    try:
+        with zipfile.ZipFile(source) as zf:
+            names = {
+                item.filename.replace("\\", "/").lower(): item.filename
+                for item in zf.infolist()
+                if not item.is_dir()
+            }
+    except Exception:
+        return ""
+    for candidate in _HMCL_MRPACK_MEMBERS:
+        if candidate in names:
+            return names[candidate]
+    for lower, original in names.items():
+        if lower.endswith(".mrpack"):
+            return original
+    return ""
+
+
+def extract_embedded_mrpack(path: Path | str, member: str = "") -> Path | None:
+    """把 HMCL 包装里的 mrpack 流式解到缓存目录，重复调用直接命中缓存。"""
+    source = Path(path)
+    try:
+        stat = source.stat()
+    except OSError:
+        return None
+    member = member or find_embedded_mrpack(source)
+    if not member:
+        return None
+    key = hashlib.sha1(
+        f"{source.resolve()}|{stat.st_size}|{stat.st_mtime_ns}|{member}".encode(
+            "utf-8"
+        )
+    ).hexdigest()[:16]
+    from .config import APP_DIR
+
+    target = APP_DIR / "cache" / "hmcl-packs" / f"{source.stem}-{key}.mrpack"
+    if target.is_file() and target.stat().st_size > 0:
+        return target
+    temp = target.with_name(target.name + ".part")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(source) as zf:
+            info = zf.getinfo(member)
+            with zf.open(info) as src, open(temp, "wb") as dst:
+                shutil.copyfileobj(src, dst, 4 * 1024 * 1024)
+        os.replace(temp, target)
+    except Exception:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+        return None
+    return target
+
+
+def nested_modrinth_pack(path: Path | str) -> Path | None:
+    """识别 HMCL 导出包并返回解出的 mrpack（可直接交给 Modrinth 导入）。"""
+    from .modrinth_pack import looks_like_modrinth_pack
+
+    extracted = extract_embedded_mrpack(path)
+    if extracted is None:
+        return None
+    if not looks_like_modrinth_pack(extracted):
+        return None
+    return extracted
+
+
 def _modpack_info(path: Path) -> LocalImportInfo | None:
     from .curseforge_pack import looks_like_curseforge_pack
     from .modrinth_pack import looks_like_modrinth_pack
@@ -1298,6 +1483,14 @@ def _modpack_info(path: Path) -> LocalImportInfo | None:
             label="CurseForge 整合包",
             title=path.stem,
             detail="交给 CurseForge 整合包导入流程。",
+        )
+    if find_embedded_mrpack(path):
+        return LocalImportInfo(
+            path=path,
+            kind="modpack",
+            label="HMCL 整合包",
+            title=path.stem,
+            detail="HMCL 导出包，内含 Modrinth 整合包；导入时按内部清单处理。",
         )
     return None
 
@@ -1389,6 +1582,18 @@ def detect_local_import(path: Path | str) -> LocalImportInfo:
             return _container_info(source, items)
         if zip_items:
             return _container_info(source, zip_items)
+        content_files = collect_content_files(source)
+        if content_files:
+            return LocalImportInfo(
+                path=source,
+                kind="content",
+                label="本地内容合集",
+                title=source.name,
+                detail=(
+                    f"找到 {len(content_files)} 个 Mod / 材质 / 光影文件，"
+                    "导入时逐个放进对应文件夹。"
+                ),
+            )
         raise folder_error or LocalImportError(
             "这个文件夹既不像服务端，也没有找到 Minecraft 版本 JSON"
         )
@@ -1430,6 +1635,8 @@ def detect_local_import(path: Path | str) -> LocalImportInfo:
     except Exception:
         info = None
     if info is not None:
+        if len(info.candidates) > 1:
+            return _container_info(source, _version_zip_items(source, info))
         candidate = info.primary
         return LocalImportInfo(
             path=source,

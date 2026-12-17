@@ -341,23 +341,9 @@ def check_port(port: int, host: str = "") -> bool:
 
 
 def required_java_major(mc_version: str) -> int:
-    pieces = [int(x) for x in re.findall(r"\d+", str(mc_version))[:3]]
-    if len(pieces) < 2:
-        return 21
-    major, minor = pieces[0], pieces[1]
-    patch = pieces[2] if len(pieces) > 2 else 0
-    # 2026 年起 Mojang 改用年份版本号（26.x），Paper 与官方服务端最低要求 Java 25。
-    if major >= 26:
-        return 25
-    if major > 1 or (major == 1 and minor >= 21):
-        return 21
-    if (major, minor, patch) >= (1, 20, 5):
-        return 21
-    if (major, minor) >= (1, 18):
-        return 17
-    if (major, minor) == (1, 17):
-        return 16
-    return 8
+    from .java import required_java_major as _required_java_major
+
+    return _required_java_major(mc_version)
 
 
 def send_to_recycle_bin(path: Path) -> tuple[bool, str]:
@@ -1973,35 +1959,89 @@ def is_addon_path(path: Path) -> bool:
     return Path(path).name.lower().endswith(ADDON_SUFFIXES)
 
 
+ADDON_SCAN_MAX_DEPTH = 3
+ADDON_SCAN_SKIP_DIRS = {
+    "logs",
+    "cache",
+    ".cache",
+    "world",
+    "world_nether",
+    "world_the_end",
+    "backups",
+    "__pycache__",
+    ".git",
+}
+
+
+def _expand_addon_folder(folder: Path, limit: int = 2000) -> list[Path]:
+    """把文件夹里的 jar / jar.disabled 递归收集出来（限制深度）。"""
+    result: list[Path] = []
+    if not folder.is_dir():
+        return result
+    for current, dirs, names in os.walk(folder, followlinks=False):
+        current_path = Path(current)
+        try:
+            depth = len(current_path.relative_to(folder).parts)
+        except ValueError:
+            depth = 0
+        dirs[:] = [
+            name
+            for name in dirs
+            if name.lower() not in ADDON_SCAN_SKIP_DIRS and not name.startswith(".")
+        ]
+        if depth >= ADDON_SCAN_MAX_DEPTH:
+            dirs[:] = []
+        for name in names:
+            lower = name.lower()
+            if lower.endswith((".jar", ".jar.disabled", ".litemod", ".litemod.disabled")):
+                result.append(current_path / name)
+        if len(result) >= limit:
+            break
+    return result
+
+
 def scan_addon_paths(paths: list[Path]) -> tuple[list[Path], list[Path]]:
     """从选中的路径里挑出可以直接导入的 jar 文件。
 
-    只接受文件，不会递归扫描文件夹；文件夹或非 jar 文件会放进
-    ignored，交给界面提示。
+    文件直接判定；文件夹会递归收集里面的 jar / jar.disabled
+    （最多三层），其余文件放进 ignored 交给界面提示。
     """
     found: list[Path] = []
     ignored: list[Path] = []
     seen: set[str] = set()
-    for raw in paths:
-        path = Path(raw)
-        try:
-            if not path.is_file():
-                ignored.append(path)
-                continue
-        except OSError:
-            ignored.append(path)
-            continue
+
+    def remember(path: Path) -> None:
         try:
             key = str(path.resolve()).lower()
         except OSError:
             key = str(path).lower()
         if key in seen:
-            continue
+            return
         seen.add(key)
         if is_addon_path(path):
             found.append(path)
         else:
             ignored.append(path)
+
+    for raw in paths:
+        path = Path(raw)
+        try:
+            is_dir = path.is_dir()
+            is_file = path.is_file()
+        except OSError:
+            ignored.append(path)
+            continue
+        if is_dir:
+            collected = _expand_addon_folder(path)
+            if not collected:
+                ignored.append(path)
+            for item in collected:
+                remember(item)
+            continue
+        if not is_file:
+            ignored.append(path)
+            continue
+        remember(path)
     found.sort(key=lambda p: str(p).lower())
     return found, ignored
 

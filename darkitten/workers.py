@@ -1056,6 +1056,11 @@ class ModrinthPackImportWorker(QObject):
                 f"已下载 {result.downloaded_files} 个文件，"
                 f"导入 {result.imported_files} 个文件"
                 + (
+                    f"，复用本地 {result.reused_files} 个文件"
+                    if result.reused_files
+                    else ""
+                )
+                + (
                     f"，跳过 {result.skipped_files} 个已存在文件"
                     if result.skipped_files
                     else ""

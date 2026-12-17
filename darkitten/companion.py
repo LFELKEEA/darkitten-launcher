@@ -32,6 +32,15 @@ GECKOLIB_MIN_VERSION = "5.4.5"
 ADDON_MOD_ID = "lfelkeea_core_addon"
 ADDON_NAME = "LFELKEEA Core Addon"
 ADDON_MANIFEST_NAME = "companion_release.json"
+# Modrinth 项目 slug 与 fabric.mod.json 里的 mod id 不完全一致时在这里对齐。
+# 同一个模组不同版本的 id 可能新旧并存，所以一个 slug 对应多个候选 id，
+# 只要有一个在 mods 里就按已安装处理。
+DEPENDENCY_MOD_IDS: dict[str, tuple[str, ...]] = {
+    "fabric-api": ("fabric-api", "fabric"),
+    # 新版 3D Skin Layers 把 fabric.mod.json 的 id 从 3dskinlayers
+    # 改成了 skinlayers3d，两个名字都要认，否则装好了也显示缺失。
+    "3d-skin-layers": ("skinlayers3d", "3dskinlayers"),
+}
 # 好感度达到这个值（或打开开发者模式）才允许下载伴侣模组。
 MIN_AFFINITY = 80
 
@@ -157,15 +166,18 @@ def _norm_id(value: str) -> str:
 
 
 def list_targets(config) -> list[TargetVersion]:
-    """列出已安装的 1.21.11 Fabric 实例。"""
+    """列出已安装的 1.21.11 Fabric 实例。
+
+    加载器本体版本（fabric-loader-x-1.21.11）同样是可启动、可放 mods
+    的实例，不能因为它是“模板”就跳过——很多玩家装完 Fabric 就直接
+    用它启动，跳过会导致伴侣模组窗口显示“没有实例”。
+    """
     try:
         scanned = versions.scan_versions(config.game_path)
     except Exception:
         return []
     targets: list[TargetVersion] = []
     for summary in scanned:
-        if summary.is_loader_profile:
-            continue
         base = str(summary.base_id or summary.id)
         if base != TARGET_MC:
             continue
@@ -178,7 +190,13 @@ def list_targets(config) -> list[TargetVersion]:
                 mods_dir=config.mods_path(summary.id),
             )
         )
-    targets.sort(key=lambda item: item.id.lower())
+    # 玩家实际创建的实例排在前面，加载器本体模板作为兜底选项放后面。
+    targets.sort(
+        key=lambda item: (
+            item.id.lower().startswith("fabric-loader-"),
+            item.id.lower(),
+        )
+    )
     return targets
 
 
@@ -192,7 +210,11 @@ def read_mod_meta(jar: Path) -> dict[str, Any] | None:
                 return None
             if info.file_size > MOD_META_MAX_BYTES:
                 return None
-            data = json.loads(archive.read(info).decode("utf-8-sig"))
+            # 有些模组的 fabric.mod.json 字符串里带裸控制字符，
+            # 严格模式会整份解析失败，导致明明装了却显示缺失。
+            data = json.loads(
+                archive.read(info).decode("utf-8-sig"), strict=False
+            )
     except Exception:
         return None
     return data if isinstance(data, dict) else None
@@ -228,6 +250,17 @@ def _mod_state(
     if min_version and version and is_newer(min_version, version):
         return STATE_OUTDATED, version
     return STATE_OK, version
+
+
+def _mod_state_any(
+    installed: InstalledMods, mod_ids: tuple[str, ...], min_version: str = ""
+) -> tuple[str, str]:
+    """同一个模组的多个候选 id 只要有一个装着就按已安装处理。"""
+    for mod_id in mod_ids:
+        state, version = _mod_state(installed, mod_id, min_version)
+        if state != STATE_MISSING:
+            return state, version
+    return STATE_MISSING, ""
 
 
 # ----------------------------------------------------------------------
@@ -378,13 +411,15 @@ def build_plan(
         for project_id, title, slug, candidate in _dependency_projects(
             companion_version, progress
         ):
-            # Modrinth 版本的 project slug 与 fabric.mod.json 的 id 基本一致
-            # （geckolib / modmenu / fabric-api / 3dskinlayers），取不到时退回标题。
-            mod_id = slug or title
+            # Modrinth 项目的 slug 和 jar 里的 fabric.mod.json id 不一定一致
+            # （例如 3d-skin-layers 实际是 skinlayers3d），按别名逐个尝试；
+            # 没有登记别名的直接用 slug，连字符会在 _norm_id 里被抹平。
+            mod_ids = DEPENDENCY_MOD_IDS.get(slug.lower()) or (str(slug or title),)
+            mod_id = mod_ids[0]
             min_version = (
                 GECKOLIB_MIN_VERSION if _norm_id(mod_id) == _norm_id(GECKOLIB_MOD_ID) else ""
             )
-            dep_state, dep_current = _mod_state(installed, mod_id, min_version)
+            dep_state, dep_current = _mod_state_any(installed, mod_ids, min_version)
             dep_note = ""
             if dep_state == STATE_OUTDATED:
                 dep_note = f"已装 {dep_current}，需要 ≥{min_version}"
@@ -661,6 +696,11 @@ def verify(mods_dir: Path, release: CompanionRelease | None) -> list[str]:
 
 
 def unlocked(affinity: int, developer: bool = False) -> bool:
+    """好感度达到 MIN_AFFINITY，或开了开发者模式，才允许下载伴侣模组。
+
+    未解锁时 OC 菜单里不会出现下载入口；对话框里再按同样的条件
+    校验一次按钮，避免通过其它调用路径绕过。
+    """
     if developer:
         return True
     try:

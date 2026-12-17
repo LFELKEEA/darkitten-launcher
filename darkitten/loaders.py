@@ -21,6 +21,7 @@ from .installer import (
     _http_open,
     mirror_urls,
 )
+from .java import ensure_java, required_java_major
 from .versions import scan_versions, version_json_path
 
 ProgressCallback = Callable[[int, str], None]
@@ -742,6 +743,56 @@ def _run_installer(
         raise LoaderError(f"安装器退出代码 {code}，请查看上方日志")
 
 
+def _expected_loader_versions(
+    mc_version: str, kind: str, loader_version: str
+) -> list[str]:
+    """加载器安装器可能生成的版本目录名，用于复用已装好的加载器。"""
+    short_version = loader_version
+    if short_version.startswith(f"{mc_version}-"):
+        short_version = short_version[len(mc_version) + 1 :]
+    expected: list[str] = []
+    if kind == "forge":
+        expected.extend(
+            [
+                f"{mc_version}-forge-{loader_version}",
+                f"{mc_version}-forge-{short_version}",
+            ]
+        )
+    elif kind == "neoforge":
+        expected.extend(
+            [
+                f"neoforge-{loader_version}",
+                f"{mc_version}-neoforge-{loader_version}",
+                f"{mc_version}-forge-{short_version}",
+                f"{mc_version}-neoforge-{short_version}",
+            ]
+        )
+    return list(dict.fromkeys(expected))
+
+
+def _loader_version_ready(game_dir: Path, version_id: str) -> bool:
+    path = version_json_path(game_dir, version_id)
+    try:
+        if path.stat().st_size > 8 * 1024 * 1024:
+            return False
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return False
+    if not isinstance(data, dict):
+        return False
+    return bool(data.get("libraries") or data.get("mainClass"))
+
+
+def _installed_loader_version(
+    game_dir: Path, mc_version: str, kind: str, loader_version: str
+) -> str:
+    """已经装好的同版本加载器直接复用，不再下载安装器，也不再要求 Java。"""
+    for version_id in _expected_loader_versions(mc_version, kind, loader_version):
+        if _loader_version_ready(game_dir, version_id):
+            return version_id
+    return ""
+
+
 def _find_loader_version(
     game_dir: Path,
     mc_version: str,
@@ -768,22 +819,7 @@ def _find_loader_version(
     # 安装器生成的版本 ID 不一定带完整的加载器版本（例如 NeoForge 1.20.1
     # 会生成 1.20.1-forge-47.1.106），重装时该目录也已在 before 集合里，
     # 因此这里用兼容的短版本号做一次确定性查找。
-    short_version = loader_version
-    if short_version.startswith(f"{mc_version}-"):
-        short_version = short_version[len(mc_version) + 1 :]
-    expected: list[str] = []
-    if kind == "forge":
-        expected.append(f"{mc_version}-forge-{short_version}")
-    else:
-        expected.extend(
-            [
-                f"neoforge-{loader_version}",
-                f"{mc_version}-neoforge-{loader_version}",
-                f"{mc_version}-forge-{short_version}",
-                f"{mc_version}-neoforge-{short_version}",
-            ]
-        )
-    for version_id in dict.fromkeys(expected):
+    for version_id in _expected_loader_versions(mc_version, kind, loader_version):
         if version_json_path(game_dir, version_id).exists():
             return version_id
     raise LoaderError("安装器已结束，但没有找到生成的版本，请查看日志")
@@ -929,8 +965,32 @@ def install_loader(
 
     if kind not in LOADER_NAMES:
         raise LoaderError("未知的加载器类型")
-    if kind != "fabric" and not java_path:
-        raise LoaderError(f"安装 {LOADER_NAMES[kind]} 需要 Java，请先在设置中选择 Java")
+
+    if kind in ("forge", "neoforge"):
+        installed = _installed_loader_version(
+            game_dir, mc_version, kind, loader_version
+        )
+        if installed:
+            # 整合包反复导入时不应该重新下载安装器，更不应该因为没指定
+            # Java 就被挡在门外：同版本加载器已经在本机了，直接复用。
+            log(f"{LOADER_NAMES[kind]} {loader_version} 已安装，复用 {installed}")
+            progress(50, f"复用已安装的 {LOADER_NAMES[kind]}")
+            return installed
+        if not java_path:
+            required = required_java_major(mc_version)
+            chosen = ensure_java(
+                required,
+                status_cb=lambda text: log(text),
+                cancel_event=cancel_event,
+            )
+            if chosen is None:
+                raise LoaderError(
+                    f"安装 {LOADER_NAMES[kind]} 需要 Java {required}，"
+                    "本机没有找到可用版本，自动下载也没有成功。"
+                    "请到设置中选择 java.exe，或手动安装 Java。"
+                )
+            java_path = chosen.path
+            log(f"未指定 Java，自动选用 Java {chosen.major or '?'}：{chosen.path}")
 
     progress(1, f"准备安装 {LOADER_NAMES[kind]}…")
     if kind == "fabric":

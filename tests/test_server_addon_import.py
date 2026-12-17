@@ -47,18 +47,20 @@ def _version(version_id: str, filename: str, size: int, sha1: str) -> dict:
 
 
 class ScanAddonPathsTests(unittest.TestCase):
-    def test_ignores_folder_paths(self) -> None:
+    def test_expands_folder_paths(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "a.jar").write_bytes(b"a")
+            jar = root / "a.jar"
+            jar.write_bytes(b"a")
             nested = root / "plugins"
             nested.mkdir()
-            (nested / "b.jar").write_bytes(b"b")
+            nested_jar = nested / "b.jar"
+            nested_jar.write_bytes(b"b")
 
             found, ignored = scan_addon_paths([root])
 
-            self.assertEqual(found, [])
-            self.assertEqual(ignored, [root])
+            self.assertEqual(found, [jar, nested_jar])
+            self.assertEqual(ignored, [])
 
     def test_collects_selected_jar_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -143,6 +143,10 @@ def _skip_name(name: str) -> bool:
 def _looks_like_version_json(data: dict[str, Any]) -> bool:
     if not isinstance(data.get("id"), str) or not data["id"].strip():
         return False
+    # PCL / HMCL 导出的实例版本 JSON 常常只有 id + inheritsFrom，
+    # 合法但字段很少；只要带继承关系就按版本 JSON 处理。
+    if isinstance(data.get("inheritsFrom"), str) and data["inheritsFrom"].strip():
+        return True
     markers = {
         "mainClass",
         "inheritsFrom",

@@ -4,8 +4,10 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 CREATE_NO_WINDOW = 0x08000000
 
@@ -186,3 +188,71 @@ def pick_java(
     if not suitable:
         return installs[0] if installs else None
     return min(suitable, key=lambda i: i.major)
+
+
+def required_java_major(mc_version: str) -> int:
+    """按 Minecraft 版本推算最低 Java 主版本。"""
+    pieces = [int(x) for x in re.findall(r"\d+", str(mc_version))[:3]]
+    if len(pieces) < 2:
+        return 21
+    major, minor = pieces[0], pieces[1]
+    patch = pieces[2] if len(pieces) > 2 else 0
+    # 2026 年起 Mojang 改用年份版本号（26.x），最低要求 Java 25。
+    if major >= 26:
+        return 25
+    if major > 1 or (major == 1 and minor >= 21):
+        return 21
+    if (major, minor, patch) >= (1, 20, 5):
+        return 21
+    if (major, minor) >= (1, 18):
+        return 17
+    if (major, minor) == (1, 17):
+        return 16
+    return 8
+
+
+def ensure_java(
+    required_major: int,
+    preferred: str = "",
+    *,
+    installs: list[JavaInfo] | None = None,
+    allow_download: bool = True,
+    status_cb: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> JavaInfo | None:
+    """挑一个满足要求的 Java；本机没有合适的就下载启动器运行时。
+
+    调用方没有手动指定 Java 时（例如导入 Forge / NeoForge 整合包），
+    不应该逼用户先去设置页选择，这里直接复用本机已有的 Java。
+    返回 None 表示确实没有可用 Java。
+    """
+    required = max(8, int(required_major or 8))
+    pool = list(installs or [])
+    if not pool:
+        pool = detect_java_installs(preferred)
+    chosen = pick_java(pool, required, preferred) if pool else None
+    if chosen is not None and (not chosen.major or chosen.major >= required):
+        return chosen
+
+    # 指定的 Java 版本过低时，再从全部已安装的 Java 里挑一个够新的。
+    suitable = [info for info in pool if info.major >= required]
+    if suitable:
+        return min(suitable, key=lambda info: info.major)
+    if not allow_download:
+        return None
+
+    try:
+        from .java_runtime import ensure_java_runtime
+    except Exception:
+        return None
+    if status_cb is not None:
+        try:
+            status_cb(f"没有找到满足要求的 Java，准备 Java {required} 运行环境…")
+        except Exception:
+            pass
+    try:
+        return ensure_java_runtime(
+            required, status_cb=status_cb, cancel_event=cancel_event
+        )
+    except Exception:
+        return None
