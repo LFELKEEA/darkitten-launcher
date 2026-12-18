@@ -4,6 +4,7 @@ import json
 import os
 import platform
 import re
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
@@ -982,11 +983,30 @@ def check_installation(
             index = json.loads(index_path.read_text(encoding="utf-8"))
             objects = index.get("objects") or {}
             objects_root = assets_dir(game_dir) / "objects"
-            for _name, obj in objects.items():
-                h = str(obj.get("hash", ""))
-                if h and not (objects_root / h[:2] / h).exists():
-                    missing.append("资源文件")
-                    break
+            hashes = [
+                str(obj.get("hash", ""))
+                for obj in objects.values()
+                if str(obj.get("hash", ""))
+            ]
+
+            def chunk_missing(items: list[str]) -> bool:
+                for h in items:
+                    if not (objects_root / h[:2] / h).exists():
+                        return True
+                return False
+
+            missing_asset = False
+            if len(hashes) >= 64:
+                # 几千个 exists 逐个做在机械盘上要花一两秒，
+                # 分块并行检查，任一块缺失就停。
+                workers = min(8, max(2, len(hashes) // 256))
+                chunks = [hashes[i::workers] for i in range(workers)]
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    missing_asset = any(pool.map(chunk_missing, chunks))
+            elif hashes:
+                missing_asset = chunk_missing(hashes)
+            if missing_asset:
+                missing.append("资源文件")
         except Exception:
             missing.append("资源索引损坏")
 

@@ -554,49 +554,70 @@ def _check_cancel(cancel_event: threading.Event | None) -> None:
         raise DownloadCancelled()
 
 
+def _url_candidates(urls: str | list[str] | tuple[str, ...]) -> list[str]:
+    """把单个地址或地址列表规整成去重后的列表。"""
+    if isinstance(urls, str):
+        raw = [urls]
+    else:
+        raw = list(urls or [])
+    result: list[str] = []
+    seen: set[str] = set()
+    for url in raw:
+        text = str(url or "").strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        result.append(text)
+    return result
+
+
 def _probe(
-    url: str,
+    urls: str | list[str],
     cancel_event: threading.Event | None,
     guard: _DownloadGuard | None = None,
 ) -> tuple[int, bool]:
     """探测文件大小与是否支持 Range；失败时返回未知大小。
 
     弱网下单次探测很容易被丢包打断，如果直接放弃就会退回单流下载，
-    所以这里固定做两次短重试。
+    所以这里对每条线路各做两次短重试；任何一条成功就用它的结果。
     """
-    for attempt in range(2):
-        _check_cancel(cancel_event)
-        try:
-            with http_open(
-                url,
-                timeout=net_tune.manifest_timeout(),
-                headers={"Range": "bytes=0-0"},
-                guard=guard,
-            ) as resp:
-                status = int(getattr(resp, "status", 200) or 200)
-                total = 0
-                content_range = str(resp.headers.get("Content-Range") or "")
-                match = re.match(r"bytes\s+\d+-\d+/(\d+)", content_range)
-                if match:
-                    total = int(match.group(1))
-                elif status == 200:
-                    total = int(resp.headers.get("Content-Length") or 0)
-                accept_ranges = (
-                    str(resp.headers.get("Accept-Ranges") or "").lower() == "bytes"
-                )
-                if status == 206:
-                    try:
-                        resp.read(1)
-                        if guard is not None:
-                            guard.touch()
-                    except Exception:
-                        pass
-                return total, accept_ranges or status == 206
-        except DownloadCancelled:
-            raise
-        except Exception:
-            if attempt == 0:
-                time.sleep(0.3)
+    for url in _url_candidates(urls):
+        for attempt in range(2):
+            _check_cancel(cancel_event)
+            try:
+                with http_open(
+                    url,
+                    timeout=net_tune.manifest_timeout(),
+                    headers={"Range": "bytes=0-0"},
+                    guard=guard,
+                ) as resp:
+                    status = int(getattr(resp, "status", 200) or 200)
+                    total = 0
+                    content_range = str(resp.headers.get("Content-Range") or "")
+                    match = re.match(r"bytes\s+\d+-\d+/(\d+)", content_range)
+                    if match:
+                        total = int(match.group(1))
+                    elif status == 200:
+                        total = int(resp.headers.get("Content-Length") or 0)
+                    accept_ranges = (
+                        str(resp.headers.get("Accept-Ranges") or "").lower()
+                        == "bytes"
+                    )
+                    if status == 206:
+                        try:
+                            resp.read(1)
+                            if guard is not None:
+                                guard.touch()
+                        except Exception:
+                            pass
+                    return total, accept_ranges or status == 206
+            except DownloadCancelled:
+                raise
+            except Exception:
+                # 换下一个线路前给第一次失败留一点喘息时间；
+                # 第二次失败直接换线，不在同一条死线路上耗着。
+                if attempt == 0:
+                    time.sleep(0.3)
     return 0, False
 
 
@@ -685,8 +706,15 @@ def _resume_plan(
     return _ResumePlan("single", total, [])
 
 
+# 低速连接早断：连续这段时间内收到的数据低于阈值就断开重连。
+# 参考 PCL2 的判定——数据包间隔超过 5 秒且速率低于 1 KB/s 时，
+# 基本可以断定这条连接已经卡死，干等 stall 超时只会白耗时间。
+SLOW_WINDOW_SECONDS = 5.0
+SLOW_WINDOW_BYTES = 5 * 1024
+
+
 def _download_segment(
-    url: str,
+    urls: str | list[str],
     path: Path,
     start: int,
     end: int,
@@ -695,13 +723,29 @@ def _download_segment(
     attempts: int = 0,
     guard: _DownloadGuard | None = None,
     timeout: float | None = None,
+    preferred: int = 0,
 ) -> None:
     expected = end - start + 1
     attempts = max(1, int(attempts or net_tune.attempts()))
     timeout = float(timeout or net_tune.timeout())
+    candidates = _url_candidates(urls)
+    if not candidates:
+        raise TransferError("没有可用的下载地址")
+    failed_sources: set[int] = set()
+    uses = 0
+    max_uses = attempts * len(candidates)
     last_error: Exception | None = None
-    for attempt in range(attempts):
+    while uses < max_uses:
+        available = [
+            index for index in range(len(candidates)) if index not in failed_sources
+        ]
+        if not available:
+            # 所有线路都不支持分段下载，交给上层回退单流。
+            raise RangeUnsupported()
         _check_cancel(cancel_event)
+        url_index = available[(preferred + uses) % len(available)]
+        url = candidates[url_index]
+        uses += 1
         written = path.stat().st_size if path.exists() else 0
         if written > expected:
             _remove_quietly(path)
@@ -725,6 +769,8 @@ def _download_segment(
                 if match and int(match.group(1)) != request_start:
                     _remove_quietly(path)
                     raise TransferError("服务器返回了错误的分段范围")
+                window_start = time.monotonic()
+                window_bytes = 0
                 with path.open("ab" if written else "wb") as fp:
                     remaining = expected - written
                     while remaining > 0:
@@ -735,9 +781,18 @@ def _download_segment(
                         fp.write(chunk)
                         written += len(chunk)
                         remaining -= len(chunk)
+                        window_bytes += len(chunk)
                         if guard is not None:
                             guard.touch()
                         on_bytes(len(chunk))
+                        now = time.monotonic()
+                        if now - window_start >= SLOW_WINDOW_SECONDS:
+                            if window_bytes < SLOW_WINDOW_BYTES:
+                                raise TransferError(
+                                    "连接速度过低，正在切换线路"
+                                )
+                            window_start = now
+                            window_bytes = 0
             if written != expected:
                 raise TransferError(
                     f"分段大小不一致（期望 {expected}，实际 {written}）"
@@ -748,26 +803,28 @@ def _download_segment(
             raise
         except RangeUnsupported:
             _remove_quietly(path)
-            raise
+            failed_sources.add(url_index)
+            last_error = RangeUnsupported()
+            continue
         except TransferError as exc:
             # 范围异常时不要沿用可能已经损坏的分段，下一轮从头开始。
             if "错误的分段范围" in str(exc):
                 _remove_quietly(path)
             last_error = exc
-            if attempt + 1 < attempts:
-                time.sleep(0.4 * (attempt + 1))
+            if uses < max_uses:
+                time.sleep(0.4 * min(3, uses))
         except Exception as exc:
             if cancel_event is not None and cancel_event.is_set():
                 raise DownloadCancelled() from None
             last_error = exc
             # 保留已写入的部分，下一次只补剩余字节，避免整段重下。
-            if attempt + 1 < attempts:
-                time.sleep(0.4 * (attempt + 1))
+            if uses < max_uses:
+                time.sleep(0.4 * min(3, uses))
     raise TransferError(f"分段下载失败：{last_error}")
 
 
 def _download_single(
-    url: str,
+    urls: str | list[str],
     part: Path,
     expected: int,
     cancel_event: threading.Event | None,
@@ -778,9 +835,16 @@ def _download_single(
 ) -> tuple[str, int]:
     attempts = max(1, int(attempts or net_tune.attempts()))
     timeout = float(timeout or net_tune.timeout())
+    candidates = _url_candidates(urls)
+    if not candidates:
+        raise TransferError("没有可用的下载地址")
     last_error: Exception | None = None
-    for attempt in range(attempts):
+    uses = 0
+    max_uses = attempts * len(candidates)
+    while uses < max_uses:
         _check_cancel(cancel_event)
+        url = candidates[uses % len(candidates)]
+        uses += 1
         written = part.stat().st_size if part.exists() else 0
         if expected and written > expected:
             _remove_quietly(part)
@@ -834,6 +898,8 @@ def _download_single(
                 elif total and not expected:
                     expected = written + total
 
+                window_start = time.monotonic()
+                window_bytes = 0
                 with part.open(mode) as fp:
                     while True:
                         _check_cancel(cancel_event)
@@ -843,11 +909,20 @@ def _download_single(
                         fp.write(chunk)
                         digest.update(chunk)
                         written += len(chunk)
+                        window_bytes += len(chunk)
                         if guard is not None:
                             guard.touch()
                         on_bytes(len(chunk))
                         if expected and written > expected:
                             raise TransferError("服务器返回了超出预期大小的数据")
+                        now = time.monotonic()
+                        if now - window_start >= SLOW_WINDOW_SECONDS:
+                            if window_bytes < SLOW_WINDOW_BYTES:
+                                raise TransferError(
+                                    "连接速度过低，正在切换线路"
+                                )
+                            window_start = now
+                            window_bytes = 0
             if expected and written != expected:
                 raise TransferError(
                     f"文件大小不一致（期望 {expected}，实际 {written}）"
@@ -860,8 +935,8 @@ def _download_single(
             if cancel_event is not None and cancel_event.is_set():
                 raise DownloadCancelled() from None
             last_error = exc
-            if attempt + 1 < attempts:
-                time.sleep(0.4 * (attempt + 1))
+            if uses < max_uses:
+                time.sleep(0.4 * min(3, uses))
     raise TransferError(f"下载失败：{last_error}")
 
 
@@ -869,6 +944,7 @@ def _download_to_file_impl(
     url: str,
     dest: Path,
     *,
+    urls: list[str] | None = None,
     sha1: str = "",
     size: int = 0,
     cancel_event: threading.Event | None = None,
@@ -880,6 +956,10 @@ def _download_to_file_impl(
 ) -> int:
     """下载到目标文件，支持多连接分段、跨会话续传、取消与 SHA1 校验。
 
+    urls 提供同一文件的备用线路（镜像），分段线程会在各条线路之间
+    轮转，某条线路失败或卡死不会拖住整个文件；url 仍是断点续传的
+    身份标识，必须保持稳定。
+
     probe 为 None（默认）时只在文件大小未知的情况下做一次 Range 探测；
     调用方已给出 size 时直接开始分段，可少一个网络往返。
 
@@ -887,6 +967,9 @@ def _download_to_file_impl(
     URL 再次调用会自动从断点继续；只有 SHA1 校验失败才清理损坏数据。
     """
     cancel_event = cancel_event or threading.Event()
+    candidates = _url_candidates([url, *(urls or [])])
+    if not candidates:
+        raise TransferError("没有可用的下载地址")
     # 参数没显式指定时按当前网络档位取：弱网少并发、长超时、多重试。
     timeout = float(timeout or net_tune.timeout())
     connections = net_tune.connections(6 if connections is None else connections)
@@ -925,7 +1008,7 @@ def _download_to_file_impl(
         ) and connections > 1 and (not total or total >= MIN_SEGMENT_SIZE)
 
         if should_probe:
-            probed, supports_range = _probe(url, cancel_event, guard)
+            probed, supports_range = _probe(candidates, cancel_event, guard)
             total = total or probed
             if not probed:
                 supports_range = False
@@ -1007,7 +1090,7 @@ def _download_to_file_impl(
                     futures = [
                         pool.submit(
                             _download_segment,
-                            url,
+                            candidates,
                             _segment_path(part, index),
                             start,
                             end,
@@ -1015,6 +1098,7 @@ def _download_to_file_impl(
                             report,
                             guard=guard,
                             timeout=timeout,
+                            preferred=index,
                         )
                         for index, start, end in ranges
                     ]
@@ -1060,7 +1144,7 @@ def _download_to_file_impl(
             hexdigest = digest.hexdigest()
         else:
             hexdigest, _written = _download_single(
-                url,
+                candidates,
                 part,
                 total,
                 cancel_event,
@@ -1097,6 +1181,7 @@ def download_to_file(
     url: str,
     dest: Path,
     *,
+    urls: list[str] | None = None,
     sha1: str = "",
     size: int = 0,
     cancel_event: threading.Event | None = None,
@@ -1106,7 +1191,12 @@ def download_to_file(
     timeout: float | None = None,
     stall_timeout: float | None = None,
 ) -> int:
-    """下载到目标文件，带取消看门狗与长时间无数据保护。"""
+    """下载到目标文件，带取消看门狗与长时间无数据保护。
+
+    urls 传入同一文件的镜像线路列表时，分段线程会在各线路之间轮转，
+    相当于 PCL2 的「同一文件多下载源」；url 作为断点续传的身份标识
+    保持不变。
+    """
     cancel_event = cancel_event or threading.Event()
     # 首次下载前确认一次网络档位；后续调用直接用缓存结果，不会反复测速。
     net_tune.ensure_profile()
@@ -1118,6 +1208,7 @@ def download_to_file(
         written = _download_to_file_impl(
             url,
             dest,
+            urls=urls,
             sha1=sha1,
             size=size,
             cancel_event=cancel_event,

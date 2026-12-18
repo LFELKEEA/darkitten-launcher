@@ -378,17 +378,45 @@ class Installer:
             if connections is None
             else max(1, min(16, int(connections)))
         )
-        # 用用户偏好（auto 时传到 order_sources 里按实测吞吐动态排序），
-        # 不固化到启动时测速选出的线路——清单延迟低不代表资源传得快。
-        for candidate in mirror_urls(url, self.source):
-            self._check_cancel()
-            last = [0]
+
+        def make_progress() -> Callable[[int, int], None]:
+            state = [0]
 
             def on_bytes(done: int, _total: int) -> None:
-                delta = done - last[0]
-                last[0] = done
+                delta = done - state[0]
+                state[0] = done
                 self._add_bytes(delta)
 
+            return on_bytes
+
+        # 与 PCL2 的 NetFile 一致：先让同一文件的分段在各条线路之间
+        # 轮转（官方源慢时镜像照样能把带宽跑满），整体失败后再逐条
+        # 线路单独重试，兜底并记入熔断统计。
+        # 用用户偏好（auto 时传到 order_sources 里按实测吞吐动态排序），
+        # 不固化到启动时测速选出的线路——清单延迟低不代表资源传得快。
+        candidates = mirror_urls(url, self.source)
+        if len(candidates) > 1:
+            self._check_cancel()
+            try:
+                download_to_file(
+                    candidates[0],
+                    dest,
+                    urls=candidates,
+                    sha1=sha1,
+                    size=size,
+                    cancel_event=self.cancel_event,
+                    progress_cb=make_progress(),
+                    connections=file_connections,
+                )
+                return True
+            except DownloadCancelled:
+                raise InstallCancelled() from None
+            except Exception as exc:
+                errors.append(str(exc))
+                self._check_cancel()
+
+        for candidate in candidates:
+            self._check_cancel()
             try:
                 download_to_file(
                     candidate,
@@ -396,7 +424,7 @@ class Installer:
                     sha1=sha1,
                     size=size,
                     cancel_event=self.cancel_event,
-                    progress_cb=on_bytes,
+                    progress_cb=make_progress(),
                     connections=file_connections,
                 )
                 report_success(candidate)
@@ -574,7 +602,7 @@ class Installer:
             return min(segments, 2)
         if size < 16 * 1024 * 1024:
             return min(segments, 4)
-        return min(segments, 6)
+        return min(segments, 8)
 
     def _install_libraries(self, resolved: ResolvedVersion, verify: bool = False) -> None:
         arts = active_library_artifacts(resolved)
@@ -666,7 +694,7 @@ class Installer:
         if total:
             with ThreadPoolExecutor(
                 max_workers=net_tune.workers(
-                    max(4, min(28, self.threads + 8))
+                    max(6, min(40, self.threads * 3))
                 )
             ) as pool:
                 futures = [pool.submit(worker, art) for art in all_arts]
@@ -763,26 +791,54 @@ class Installer:
             return
 
         objects_root = assets_dir(self.game_dir) / "objects"
-        tasks: list[tuple[str, int, Path]] = []
-        completed = 0
+        # 先把清单规整成 (hash, size, 目标路径)，再并行检查哪些已经存在。
+        # 几千个文件逐个 stat 在机械盘和杀毒实时扫描下要花好几秒
+        # （PCL2 也是每线程 40 个文件、最多 8 线程并行做这套检查）。
+        specs: list[tuple[str, int, Path]] = []
         for _name, obj in objects.items():
             h = str(obj.get("hash", ""))
             if not h:
                 continue
-            dest = objects_root / h[:2] / h
-            size = int(obj.get("size") or 0)
-            if dest.exists():
-                try:
-                    size_ok = not size or dest.stat().st_size == size
-                    if size_ok and not verify:
-                        completed += 1
-                        continue
-                    if size_ok and _sha1_file(dest) == h:
-                        completed += 1
-                        continue
-                except OSError:
-                    pass
-            tasks.append((h, size, dest))
+            specs.append(
+                (h, int(obj.get("size") or 0), objects_root / h[:2] / h)
+            )
+
+        def is_complete(spec: tuple[str, int, Path]) -> bool:
+            h, size, dest = spec
+            if not dest.exists():
+                return False
+            try:
+                if size and dest.stat().st_size != size:
+                    return False
+                if not verify:
+                    return True
+                return _sha1_file(dest) == h
+            except OSError:
+                return False
+
+        def missing_chunk(items: list[tuple[str, int, Path]]) -> list:
+            return [spec for spec in items if not is_complete(spec)]
+
+        tasks: list[tuple[str, int, Path]] = []
+        completed = 0
+        if specs:
+            check_workers = net_tune.workers(min(16, max(4, self.threads * 2)))
+            if check_workers > 1 and len(specs) >= 64:
+                chunks = [
+                    specs[index::check_workers]
+                    for index in range(check_workers)
+                ]
+                with ThreadPoolExecutor(
+                    max_workers=check_workers
+                ) as check_pool:
+                    groups = list(check_pool.map(missing_chunk, chunks))
+                tasks = [spec for group in groups for spec in group]
+            else:
+                tasks = missing_chunk(specs)
+            completed = len(specs) - len(tasks)
+
+        # 大文件优先，避免收尾时只剩一个几十 MB 的文件拖住进度。
+        tasks.sort(key=lambda spec: spec[1], reverse=True)
 
         self._set_progress(
             self._stage_percent(self.STAGE_ASSETS, completed, total),

@@ -41,20 +41,22 @@ LEVELS = ("offline", "weak", "normal", "fast")
 
 # 每档的下载参数。弱网的核心思路是“少并发、长超时、多重试”：
 # 并发一多反而互相抢带宽，超时太短会让本可以传完的分段反复作废。
+# 良好/一般网络的并发上限参考 PCL2（默认约 64 个下载线程）适度提高，
+# 卡死的连接由 downloader 的低速早断逻辑及时踢掉，不会长期占着名额。
 _TUNING = {
     "fast": {
         "timeout": 14.0,
         "attempts": 3,
-        "connections": 12,
+        "connections": 16,
         "stall": 12.0,
-        "workers": 24,
+        "workers": 40,
     },
     "normal": {
         "timeout": 12.0,
         "attempts": 3,
-        "connections": 8,
+        "connections": 12,
         "stall": 20.0,
-        "workers": 18,
+        "workers": 32,
     },
     "weak": {
         "timeout": 20.0,

@@ -1,14 +1,16 @@
 {
   "name": "LFELKEEA 伴侣模组",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "mc_version": "1.21.11",
   "loader": "fabric",
   "released": "2026-12-17",
-  "size": 89139,
-  "sha1": "ee924b9d0a1541ef1ff3a86cdeddc585be6101bf",
-  "sha256": "58a5706b397cd69882734c9ce0b99307e416980b68d7b9365ffe12e39725b0c3",
-  "download_url": "companion/lfelkeea-core-addon-1.21.11-0.1.0.jar",
+  "size": 96345,
+  "sha1": "8e33b82e2e45cc9566764e31cada8e934047d150",
+  "sha256": "7aed32995aea207b72f4f5a614731cdf5c3d6bbc5ace2d60e24a6642991a8d1d",
+  "download_url": "companion/lfelkeea-core-addon-1.21.11-0.1.1.jar",
   "notes": [
+    "修复多人模式皮肤：未安装本附加的玩家也能看到 LFELKEEA 的皮肤。服务端会自动推送一个皮肤资源包，接受一次即可；已装 addon 的玩家不会收到提示。",
+    "同伴皮肤变体固定为内置名，存档里的旧同伴加入时会自动纠正。",
     "Core Companion 附属：把游戏里的同伴皮肤、对话与启动器里的 LFELKEEA 接在一起。",
     "和启动器、桌宠共用同一份活人内核与记忆，好感度只在启动器里计算。",
     "1.21.11 Fabric 专用，需要 Core Companion 2.6.0 与 Geckolib 5.4.5 以上。"
