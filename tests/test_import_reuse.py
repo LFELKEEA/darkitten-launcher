@@ -268,6 +268,56 @@ class BatchStallTests(unittest.TestCase):
         )
         self.assertLess(elapsed, 4.0)
 
+    def test_largest_file_submitted_first(self) -> None:
+        """整合包批量下载按大小降序提交，避免大文件排在队尾拖慢整体。"""
+        started: list[str] = []
+
+        def fake_download(url, dest, **kwargs):
+            started.append(Path(dest).name)
+            Path(dest).write_bytes(b"ok")
+            return 2
+
+        sizes = [1024, 9 * 1024 * 1024, 4096, 3 * 1024 * 1024]
+        tasks = [
+            BatchDownload(
+                dest=self.root / f"{size}.bin",
+                urls=[f"https://example/{size}.bin"],
+                sha1="",
+                size=size,
+                label=f"{size}.bin",
+            )
+            for size in sizes
+        ]
+        downloaded, failures = download_batch(
+            tasks, max_workers=1, download_func=fake_download
+        )
+        self.assertEqual(downloaded, 4)
+        self.assertEqual(failures, [])
+        self.assertEqual(
+            started,
+            ["9437184.bin", "3145728.bin", "4096.bin", "1024.bin"],
+        )
+
+    def test_unknown_size_keeps_relative_order_at_tail(self) -> None:
+        started: list[str] = []
+
+        def fake_download(url, dest, **kwargs):
+            started.append(Path(dest).name)
+            Path(dest).write_bytes(b"ok")
+            return 2
+
+        tasks = [
+            BatchDownload(dest=self.root / "unknown-a.bin", urls=["https://example/u1"], size=0),
+            BatchDownload(dest=self.root / "known-big.bin", urls=["https://example/b"], size=8 * 1024 * 1024),
+            BatchDownload(dest=self.root / "unknown-c.bin", urls=["https://example/u2"], size=0),
+        ]
+        downloaded, failures = download_batch(
+            tasks, max_workers=1, download_func=fake_download
+        )
+        self.assertEqual(downloaded, 3)
+        self.assertEqual(failures, [])
+        self.assertEqual(started, ["known-big.bin", "unknown-a.bin", "unknown-c.bin"])
+
 
 if __name__ == "__main__":
     unittest.main()

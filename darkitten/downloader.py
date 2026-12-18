@@ -1326,6 +1326,10 @@ def download_batch(
     task_list = list(tasks)
     if not task_list:
         return 0, []
+    # 大文件优先提交：整合包这类几十上百个文件的场景里，最大的文件如果
+    # 排在队尾，其他文件都下完了它才刚开始，进度条会长时间卡在最后一段。
+    # 未知大小的任务保持原相对顺序，排在已知大小之后。
+    task_list.sort(key=lambda task: -(int(task.size or 0)))
     net_tune.ensure_profile()
     connections = net_tune.connections(connections)
     max_workers = net_tune.workers(max_workers)
