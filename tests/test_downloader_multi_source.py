@@ -57,6 +57,20 @@ class _FileHandler(BaseHTTPRequestHandler):
 
         range_header = self.headers.get("Range") or ""
         match = re.match(r"bytes=(\d+)-(\d*)", range_header)
+        if match and mode == "range-broken":
+            # 声明完整的分段长度却立即断开，模拟 CDN 反复重置分段连接。
+            start = int(match.group(1))
+            end = int(match.group(2)) if match.group(2) else len(payload) - 1
+            end = min(end, len(payload) - 1)
+            self.send_response(206)
+            self.send_header(
+                "Content-Range", f"bytes {start}-{end}/{len(payload)}"
+            )
+            self.send_header("Content-Length", str(end - start + 1))
+            self.end_headers()
+            self.wfile.flush()
+            self.close_connection = True
+            return
         if match and mode == "range":
             start = int(match.group(1))
             end = int(match.group(2)) if match.group(2) else len(payload) - 1
@@ -197,6 +211,44 @@ class MultiSourceTests(unittest.TestCase):
         # 慢源应该在低速窗口判定后被踢掉，而不是耗到 2 秒超时。
         self.assertLess(elapsed, 4.0)
         self.assertGreaterEqual(fast.hits, 1)
+
+    def test_segmented_failure_falls_back_to_single_stream(self) -> None:
+        server = self._start(self.payload, "range-broken")
+        dest = Path(self.tmp.name) / "fallback.bin"
+        with mock.patch.object(net_tune, "attempts", lambda: 1):
+            written = downloader.download_to_file(
+                _url(server),
+                dest,
+                sha1=self.sha1,
+                size=len(self.payload),
+                connections=4,
+                timeout=5,
+            )
+        self.assertEqual(written, len(self.payload))
+        self.assertEqual(dest.read_bytes(), self.payload)
+        # 分段全部失败后必须真的退回单流，而不是直接报错。
+        self.assertFalse((dest.parent / (dest.name + ".part")).exists())
+
+    def test_large_file_keeps_segments_when_segmented_fails(self) -> None:
+        server = self._start(self.payload, "range-broken")
+        dest = Path(self.tmp.name) / "large.bin"
+        with mock.patch.object(
+            downloader, "SEGMENT_FALLBACK_MAX", 1024
+        ), mock.patch.object(net_tune, "attempts", lambda: 1):
+            with self.assertRaises(downloader.TransferError):
+                downloader.download_to_file(
+                    _url(server),
+                    dest,
+                    sha1=self.sha1,
+                    size=len(self.payload),
+                    connections=4,
+                    timeout=5,
+                )
+        self.assertFalse(dest.exists())
+        # 大文件保留分片，下次可以断点续传而不是从头再来。
+        self.assertTrue(
+            (dest.parent / (dest.name + ".part.seg0")).exists()
+        )
 
     def test_candidates_dedupe_and_strip(self) -> None:
         self.assertEqual(

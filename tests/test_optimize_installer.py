@@ -14,7 +14,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from darkitten.game_context import LoaderContext  # noqa: E402
-from darkitten.optimize import _ModInstaller  # noqa: E402
+from darkitten.optimize import _ModInstaller, _sibling_mod_dirs  # noqa: E402
 
 PROJECT = {
     "id": "AABBCC",
@@ -29,7 +29,10 @@ JAR_SHA1 = hashlib.sha1(JAR_BYTES).hexdigest()
 class OptimizeInstallerTests(unittest.TestCase):
     def setUp(self) -> None:
         self._temp = tempfile.TemporaryDirectory()
-        self.root = Path(self._temp.name)
+        self.workspace = Path(self._temp.name)
+        # 模拟真实的 versions/<版本>/mods 布局，兄弟实例才能被正确收集。
+        self.root = self.workspace / "versions" / "1.21.11"
+        self.root.mkdir(parents=True)
         mods = self.root / "mods"
         mods.mkdir()
         self.context = LoaderContext(
@@ -97,6 +100,13 @@ class OptimizeInstallerTests(unittest.TestCase):
         self.assertIsNone(again)
         self.assertEqual(len(installer.installed), 1)
         self.assertEqual(installer.errors, [])
+
+    def test_sibling_instance_mod_dirs_are_collected(self) -> None:
+        sibling = self.workspace / "versions" / "1.21.10" / "mods"
+        sibling.mkdir(parents=True)
+        dirs = _sibling_mod_dirs(self.context.game_dir)
+        self.assertIn(sibling, dirs)
+        self.assertNotIn(self.context.mods_dir, dirs)
 
     def test_missing_version_reports_skip(self) -> None:
         installer = _ModInstaller(self.context)

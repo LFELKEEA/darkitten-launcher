@@ -45,6 +45,10 @@ DYNAMIC_SPLIT_MIN_FILE = 16 * 1024 * 1024
 # 16 线程下 55MB 的文件每段约 3.4MB，也能把慢段尾部一层层切走。
 DYNAMIC_SPLIT_MIN_REMAIN = 1024 * 1024
 DYNAMIC_SPLIT_RATIO = 0.4
+# 分段线路全部失败时，不超过该大小的文件直接退回单流整文件下载：
+# Mod/光影包这类小文件用单连接往往反而能传完，也不会因某条线路被
+# CDN 限速而永远卡住。大文件保留分片断点，避免几十 MB 的进度作废。
+SEGMENT_FALLBACK_MAX = 64 * 1024 * 1024
 
 # HTTP 长连接池。urllib 每发起一个请求都会重新完成一次 TCP + TLS 握手，
 # 安装原版时几千个资源文件会因此浪费大量时间；这里按主机复用连接。
@@ -1379,8 +1383,29 @@ def _download_to_file_impl(
                 # 保留所有已写入的分段，供下次继续。
                 raise
             except Exception:
-                # 网络中断同样保留分段，避免几十 MB 的进度作废。
-                raise
+                if total and total > SEGMENT_FALLBACK_MAX:
+                    # 大文件网络中断：保留分段，下次断点续传。
+                    raise
+                # 小文件分段全部失败（常见于 CDN 对多连接限速/重置）：
+                # 清掉分片，退回单流整文件重下一次。动态切分可能追加过
+                # 区间，这里按上限全清，避免残留 .segN 干扰下一次。
+                for index in range(MAX_SEGMENTS):
+                    _remove_quietly(_segment_path(part, index))
+                _remove_quietly(part)
+                segment_count = 1
+                ranges = []
+                _write_part_meta(
+                    part,
+                    {
+                        "url": str(url),
+                        "size": total,
+                        "sha1": str(sha1 or "").lower(),
+                        "mode": "single",
+                        "ranges": [],
+                    },
+                )
+                with lock:
+                    downloaded = 0
 
         if segment_count > 1:
             digest = hashlib.sha1()

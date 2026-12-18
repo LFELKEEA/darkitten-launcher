@@ -561,6 +561,29 @@ def metadata_for(
     }
 
 
+def _sibling_mod_dirs(game_dir: Path) -> list[Path]:
+    """其他实例的 mods 目录，供下载失败前复用同名同哈希的本地文件。"""
+    game_dir = Path(game_dir)
+    try:
+        root = game_dir.parent
+        if not root.is_dir():
+            return []
+        current = game_dir.resolve()
+        result: list[Path] = []
+        for item in root.iterdir():
+            try:
+                if not item.is_dir() or item.resolve() == current:
+                    continue
+            except OSError:
+                continue
+            mods = item / "mods"
+            if mods.is_dir():
+                result.append(mods)
+        return result
+    except OSError:
+        return []
+
+
 class _ModInstaller:
     """串行安装 Mod 与其前置依赖，重复项目只下载一次。"""
 
@@ -577,6 +600,7 @@ class _ModInstaller:
         self.cancel = cancel_event
         self.progress = progress_cb or (lambda p, m: None)
         self.known = installed_meta_keys(context.mods_dir)
+        self.local_mod_dirs = _sibling_mod_dirs(context.game_dir)
         self.claimed: set[str] = set()
         self.installed: list[InstalledOptimization] = []
         self.errors: list[str] = []
@@ -710,6 +734,9 @@ class _ModInstaller:
                 progress_cb=self.progress,
                 cancel_event=self.cancel,
                 threads=self.threads,
+                search_dirs=(
+                    self.local_mod_dirs if content_type == "mod" else None
+                ),
             )
         except Exception as exc:
             if self._cancelled():

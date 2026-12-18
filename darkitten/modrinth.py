@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import shutil
 import threading
+import time
 import urllib.parse
 from pathlib import Path
 from typing import Any, Callable
@@ -262,6 +265,67 @@ def required_dependencies(version: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
+def _file_sha1(path: Path) -> str:
+    digest = hashlib.sha1()
+    with Path(path).open("rb") as fp:
+        while True:
+            chunk = fp.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _mod_connections(size: int, threads: int) -> int:
+    """按文件大小选择连接数。
+
+    Mod 文件普遍只有几百 KB 到几 MB，对 CDN 同时开多条连接不但不会更快，
+    反而容易触发限速和连接重置（表现为“下载失败/下载不全”）。小文件走
+    单流，大一点的文件再逐级增加连接。
+    """
+    if size <= 0:
+        return 1
+    budget = max(1, min(8, int(threads or 8)))
+    if size < 4 * 1024 * 1024:
+        return 1
+    if size < 16 * 1024 * 1024:
+        return min(2, budget)
+    if size < 64 * 1024 * 1024:
+        return min(4, budget)
+    return budget
+
+
+def _reuse_local_file(
+    filename: str,
+    sha1: str,
+    size: int,
+    dest: Path,
+    search_dirs: list[Path] | None,
+    progress: ProgressCallback,
+) -> bool:
+    """从其他实例的 mods 目录复用同名同哈希文件，省掉一次下载。"""
+    if not sha1 or not search_dirs:
+        return False
+    dest_resolved = dest.resolve()
+    for raw_dir in search_dirs:
+        candidate = Path(raw_dir) / filename
+        try:
+            if not candidate.is_file():
+                continue
+            if candidate.resolve() == dest_resolved:
+                continue
+            if size and candidate.stat().st_size != size:
+                continue
+            if _file_sha1(candidate).lower() != sha1.lower():
+                continue
+            shutil.copyfile(candidate, dest)
+        except OSError:
+            continue
+        progress(100, f"{filename} 已复用本地文件")
+        return True
+    return False
+
+
 def download_mod_file(
     version: dict[str, Any],
     mods_dir: Path,
@@ -269,6 +333,7 @@ def download_mod_file(
     progress_cb: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
     threads: int = 8,
+    search_dirs: list[Path] | None = None,
 ) -> Path:
     progress = progress_cb or (lambda p, m: None)
     file = primary_file(version)
@@ -285,12 +350,29 @@ def download_mod_file(
     size = int(file.get("size") or 0)
 
     if dest.exists():
-        if size and dest.stat().st_size == size:
-            progress(100, f"{filename} 已存在")
-            return dest
-        if not size:
-            progress(100, f"{filename} 已存在")
-            return dest
+        try:
+            same_size = not size or dest.stat().st_size == size
+        except OSError:
+            same_size = False
+        if same_size:
+            if not sha1:
+                progress(100, f"{filename} 已存在")
+                return dest
+            try:
+                existing_sha1 = _file_sha1(dest)
+            except OSError:
+                existing_sha1 = ""
+            if existing_sha1.lower() == sha1.lower():
+                progress(100, f"{filename} 已存在")
+                return dest
+        # 大小或哈希对不上：旧文件不可信（可能上次没下完），删掉重下。
+        try:
+            dest.unlink()
+        except OSError:
+            pass
+
+    if _reuse_local_file(filename, sha1, size, dest, search_dirs, progress):
+        return dest
 
     progress(1, f"正在下载 {filename}")
 
@@ -304,19 +386,33 @@ def download_mod_file(
         else:
             progress(50, f"正在下载 {filename}")
 
-    try:
-        download_to_file(
-            str(file["url"]),
-            dest,
-            sha1=sha1,
-            size=size,
-            cancel_event=cancel_event,
-            progress_cb=on_bytes,
-            connections=min(8, max(2, int(threads))),
-        )
-    except DownloadCancelled:
-        raise
-    except Exception as exc:
-        raise ModrinthError(str(exc)) from exc
-    progress(100, "下载完成")
-    return dest
+    connections = _mod_connections(size, threads)
+    last_error: Exception | None = None
+    for attempt in range(2):
+        try:
+            download_to_file(
+                str(file["url"]),
+                dest,
+                sha1=sha1,
+                size=size,
+                cancel_event=cancel_event,
+                progress_cb=on_bytes,
+                # 第二次强制单流：分段线路全被 CDN 卡住时，整文件单连接
+                # 往往反而能传完。
+                connections=connections if attempt == 0 else 1,
+                # Modrinth CDN 会间歇性长时间不吐数据，默认 12s 超时会在
+                # 文件传完前反复放弃；放宽到 30s 并允许 60s 无数据，
+                # 弱网下宁可慢一点也要把文件下完整。
+                timeout=30,
+                stall_timeout=60,
+            )
+        except DownloadCancelled:
+            raise
+        except Exception as exc:
+            last_error = exc
+            if attempt == 0:
+                time.sleep(0.5)
+            continue
+        progress(100, "下载完成")
+        return dest
+    raise ModrinthError(str(last_error or "下载失败")) from last_error
