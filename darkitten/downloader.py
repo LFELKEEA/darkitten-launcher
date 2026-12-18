@@ -900,6 +900,7 @@ def _run_dynamic_segments(
     到不值得切。切分会实时写回 .part.json，取消或崩溃后断点仍然有效。
     """
     lock = threading.Lock()
+    meta_lock = threading.Lock()
     pending: list[_SegTask] = []
     for index, start, end in ranges:
         task = _SegTask(index, start, end)
@@ -919,9 +920,14 @@ def _run_dynamic_segments(
     ended = _CombinedCancel(cancel_event, stop)
 
     def write_meta() -> None:
-        with lock:
-            snapshot = {index: list(pair) for index, pair in all_ranges.items()}
-        meta_cb(snapshot)
+        # 快照与写盘必须在同一把锁里完成：两个线程同时切分时，如果旧
+        # 快照比新快照更晚落盘，断点文件会漏掉区间，恢复后大小对不上。
+        with meta_lock:
+            with lock:
+                snapshot = {
+                    index: list(pair) for index, pair in all_ranges.items()
+                }
+            meta_cb(snapshot)
 
     def make_on_bytes(task: _SegTask) -> Callable[[int], None]:
         def on_bytes(count: int) -> None:

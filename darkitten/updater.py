@@ -244,16 +244,21 @@ def fetch_manifest(url: str, timeout: int = 25) -> dict:
     scheme = urllib.parse.urlparse(url).scheme.lower()
     if scheme not in ("http", "https", "file"):
         raise UpdateError("更新源地址必须以 http://、https:// 或 file:// 开头")
-    # 清单保持原地址优先（避免 CDN 缓存让用户晚几天看到更新），
-    # 原地址连不上时再依次尝试镜像线路。
+    # 清单必须原地址优先：jsDelivr 这类镜像会把旧清单缓存十几个小时，
+    # 曾经导致刚发布的新版本被客户端误判为「已是最新」。镜像只在前者
+    # 连不上时兜底，接受它可能稍旧。
     targets = [url]
     if scheme in ("http", "https"):
-        targets = mirrors.candidates(url)
+        for candidate in mirrors.candidates(url):
+            if candidate not in targets:
+                targets.append(candidate)
     raw = b""
     errors: list[str] = []
-    for target in targets:
+    for index, target in enumerate(targets):
         try:
-            with http_open(target, timeout=timeout) as resp:
+            # 原地址给较短超时：万一被墙，尽快落到镜像，别让启动检查卡住。
+            probe_timeout = min(timeout, 10.0) if index == 0 else timeout
+            with http_open(target, timeout=probe_timeout) as resp:
                 raw = resp.read(4 * 1024 * 1024 + 1)
             break
         except Exception as exc:
