@@ -41,7 +41,9 @@ DEFAULT_STALL_TIMEOUT = 10.0
 # 停止切分而不是让 .part.json 无限制膨胀。
 MAX_SEGMENTS = 64
 DYNAMIC_SPLIT_MIN_FILE = 16 * 1024 * 1024
-DYNAMIC_SPLIT_MIN_REMAIN = 4 * 1024 * 1024
+# 剩余量低于该值就不再切。1MB 配合 MIN_CONNECTION_SIZE=512KB 的切分下限：
+# 16 线程下 55MB 的文件每段约 3.4MB，也能把慢段尾部一层层切走。
+DYNAMIC_SPLIT_MIN_REMAIN = 1024 * 1024
 DYNAMIC_SPLIT_RATIO = 0.4
 
 # HTTP 长连接池。urllib 每发起一个请求都会重新完成一次 TCP + TLS 握手，
@@ -635,6 +637,15 @@ def _segment_path(part: Path, index: int) -> Path:
     return part.with_name(f"{part.name}.seg{index}")
 
 
+def _segment_count(total: int, connections: int) -> int:
+    """初始分段数：不超过请求的连接数和 MAX_SEGMENTS，且每段至少 512KB。"""
+    if total <= 0 or connections <= 1:
+        return 1
+    return max(
+        2, min(MAX_SEGMENTS, connections, total // MIN_CONNECTION_SIZE)
+    )
+
+
 def _remove_quietly(path: Path) -> None:
     try:
         path.unlink(missing_ok=True)
@@ -1225,10 +1236,7 @@ def _download_to_file_impl(
         _check_cancel(cancel_event)
 
         if supports_range and total >= MIN_SEGMENT_SIZE and connections > 1:
-            count = min(
-                16,
-                max(2, min(int(connections), total // MIN_CONNECTION_SIZE)),
-            )
+            count = _segment_count(total, int(connections))
             per_segment = (total + count - 1) // count
             for index in range(count):
                 start = index * per_segment
@@ -1321,9 +1329,9 @@ def _download_to_file_impl(
                         guard=guard,
                         timeout=timeout,
                         meta_cb=write_segment_meta,
-                        # 断点恢复时区间可能接近 MAX_SEGMENTS，控制并发
-                        # 上限，避免瞬间拉起几十条连接。
-                        threads=min(len(ranges), 32),
+                        # 断点恢复时区间可能达到 MAX_SEGMENTS，工作线程与
+                        # 分段上限保持一致，用户选了 64 线程就真给 64。
+                        threads=min(len(ranges), MAX_SEGMENTS),
                     )
                     ranges = [
                         (index, pair[0], pair[1])

@@ -573,7 +573,7 @@ class _ModInstaller:
         progress_cb: ProgressCallback | None = None,
     ) -> None:
         self.context = context
-        self.threads = max(1, min(16, int(threads or 8)))
+        self.threads = max(1, min(64, int(threads or 8)))
         self.cancel = cancel_event
         self.progress = progress_cb or (lambda p, m: None)
         self.known = installed_meta_keys(context.mods_dir)

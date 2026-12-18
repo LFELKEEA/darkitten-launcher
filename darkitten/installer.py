@@ -249,8 +249,12 @@ class Installer:
         self.progress_cb = progress_cb or (lambda p, m: None)
         self.log_cb = log_cb or (lambda m: None)
         self.cancel_event = cancel_event or threading.Event()
-        self.threads = max(1, min(16, int(threads)))
+        self.threads = max(1, min(64, int(threads)))
+        # 依赖库/资源文件是几千个小文件并行，单文件分段保持 16 封顶，
+        # 避免几百条连接一起打小文件；客户端 jar 这种单文件大件用
+        # big_file_connections，跟着用户设置一路到 64。
         self.segments = min(16, max(3, self.threads))
+        self.big_file_connections = min(64, max(2, self.threads))
 
         self._last_percent = 0
         self._last_emit = 0.0
@@ -376,7 +380,7 @@ class Installer:
         file_connections = (
             self.segments
             if connections is None
-            else max(1, min(16, int(connections)))
+            else max(1, min(64, int(connections)))
         )
 
         def make_progress() -> Callable[[int, int], None]:
@@ -583,6 +587,7 @@ class Installer:
                     size=int(info.get("size") or 0),
                     verify=verify,
                     label="客户端 jar",
+                    connections=self.big_file_connections,
                 )
                 self._set_progress(self.STAGE_CLIENT[1], "客户端文件就绪")
                 return

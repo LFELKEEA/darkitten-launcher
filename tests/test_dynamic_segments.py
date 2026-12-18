@@ -159,6 +159,22 @@ class DynamicSegmentTests(unittest.TestCase):
         self.assertEqual(dest.read_bytes(), self.payload)
         self.assertGreaterEqual(len(server.ranges), 4)  # type: ignore[attr-defined]
 
+    def test_64_connections_download_correctly(self) -> None:
+        server = self._start(self.payload)
+        dest = Path(self.tmp.name) / "wide.bin"
+        written = downloader.download_to_file(
+            _url(server),
+            dest,
+            sha1=self.sha1,
+            size=self.total,
+            connections=64,
+            timeout=10,
+        )
+        self.assertEqual(written, self.total)
+        self.assertEqual(dest.read_bytes(), self.payload)
+        # 17.5MB // 512KB = 35 段，用户选 64 线程时按 35 条连接并发。
+        self.assertGreaterEqual(len(server.ranges), 32)  # type: ignore[attr-defined]
+
     def test_slow_segment_is_split_away(self) -> None:
         server = self._start(self.payload)
         server.slow_start = 0  # type: ignore[attr-defined]
@@ -279,6 +295,23 @@ class DynamicSegmentTests(unittest.TestCase):
         self.assertIsNotNone(plan)
         self.assertEqual(plan.mode, "segments")
         self.assertEqual(len(plan.ranges), 2)
+
+    def test_initial_segment_count_goes_to_64(self) -> None:
+        mb = 1024 * 1024
+        # 55MB 的文件选 64 线程，应该真的切成 64 段。
+        self.assertEqual(downloader._segment_count(55 * mb, 64), 64)
+        # 16 线程保持 16 段，交给动态切分处理慢段。
+        self.assertEqual(downloader._segment_count(55 * mb, 16), 16)
+        # 不超过 MAX_SEGMENTS。
+        self.assertEqual(
+            downloader._segment_count(200 * mb, 128),
+            downloader.MAX_SEGMENTS,
+        )
+        # 每段至少 512KB：8MB 文件最多 16 段。
+        self.assertEqual(downloader._segment_count(8 * mb, 64), 16)
+        # 1MB 文件只够切 2 段；单连接不切。
+        self.assertEqual(downloader._segment_count(mb, 64), 2)
+        self.assertEqual(downloader._segment_count(55 * mb, 1), 1)
 
 
 if __name__ == "__main__":

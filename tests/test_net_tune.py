@@ -79,16 +79,20 @@ class TuningTests(unittest.TestCase):
     def test_limits_by_level(self) -> None:
         _reset("fast")
         self.assertEqual(net_tune.connections(8), 8)
+        self.assertEqual(net_tune.connections(64), 64)
         self.assertEqual(net_tune.workers(8), 8)
         self.assertEqual(net_tune.attempts(), 3)
 
         _reset("normal")
         self.assertEqual(net_tune.connections(8), 8)
-        self.assertEqual(net_tune.connections(32), 12)
+        # 用户在设置里选了 64 线程，一般网络也要照办，不能偷偷砍到 12。
+        self.assertEqual(net_tune.connections(32), 32)
+        self.assertEqual(net_tune.connections(64), 64)
         self.assertEqual(net_tune.workers(8), 8)
 
         _reset("weak")
         self.assertEqual(net_tune.connections(8), 2)
+        self.assertEqual(net_tune.connections(64), 2)
         self.assertEqual(net_tune.workers(8), 3)
         self.assertEqual(net_tune.attempts(), 5)
         self.assertGreaterEqual(net_tune.timeout(), 20.0)

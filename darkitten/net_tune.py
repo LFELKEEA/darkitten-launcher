@@ -47,14 +47,16 @@ _TUNING = {
     "fast": {
         "timeout": 14.0,
         "attempts": 3,
-        "connections": 16,
+        # 用户在设置里选了 64 线程就按 64 走，只有真正糟糕的网络才降并发：
+        # 弱网一多反而互相抢带宽，超时也太短会让分段反复作废。
+        "connections": 64,
         "stall": 12.0,
         "workers": 40,
     },
     "normal": {
         "timeout": 12.0,
         "attempts": 3,
-        "connections": 12,
+        "connections": 64,
         "stall": 20.0,
         "workers": 32,
     },

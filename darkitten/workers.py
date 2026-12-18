@@ -159,7 +159,7 @@ class InstallWorker(QObject):
         self.version_url = version_url
         self.source = source
         self.verify = verify
-        self.threads = max(1, min(16, int(threads)))
+        self.threads = max(1, min(64, int(threads)))
         self.cancel_event = threading.Event()
         self.installer: Installer | None = None
         self._thread: threading.Thread | None = None
@@ -579,7 +579,7 @@ class UpdateDownloadWorker(QObject):
         super().__init__(parent)
         self.release = release
         self.dest_dir = Path(dest_dir)
-        self.threads = max(1, min(8, int(threads)))
+        self.threads = max(1, min(64, int(threads)))
         self.cancel_event = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -646,7 +646,7 @@ class PetDownloadWorker(QObject):
         super().__init__(parent)
         self.release = release
         self.root = Path(root) if root is not None else None
-        self.threads = max(1, min(8, int(threads)))
+        self.threads = max(1, min(64, int(threads)))
         self.cancel_event = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -727,7 +727,7 @@ class ModAgentDownloadWorker(QObject):
         super().__init__(parent)
         self.release = release
         self.root = Path(root) if root is not None else None
-        self.threads = max(1, min(8, int(threads)))
+        self.threads = max(1, min(64, int(threads)))
         self.cancel_event = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -855,7 +855,7 @@ class PackImportWorker(QObject):
         self.resume = bool(resume)
         self.isolated = bool(isolated)
         self.source = source
-        self.threads = max(1, min(16, int(threads)))
+        self.threads = max(1, min(64, int(threads)))
         self.cancel_event = threading.Event()
 
     def start(self) -> None:
@@ -1020,7 +1020,7 @@ class ModrinthPackImportWorker(QObject):
         self.resume = bool(resume)
         self.isolated = bool(isolated)
         self.source = source
-        self.threads = max(1, min(16, int(threads)))
+        self.threads = max(1, min(64, int(threads)))
         self.cancel_event = threading.Event()
 
     def start(self) -> None:
@@ -1096,7 +1096,7 @@ class CurseForgePackImportWorker(QObject):
         self.resume = bool(resume)
         self.isolated = bool(isolated)
         self.source = source
-        self.threads = max(1, min(16, int(threads)))
+        self.threads = max(1, min(64, int(threads)))
         self.cancel_event = threading.Event()
 
     def start(self) -> None:
@@ -1169,7 +1169,7 @@ class VersionZipImportWorker(QObject):
         self.isolated = bool(isolated)
         self.complete = bool(complete)
         self.source = source
-        self.threads = max(1, min(16, int(threads)))
+        self.threads = max(1, min(64, int(threads)))
         self.cancel_event = threading.Event()
 
     def start(self) -> None:
@@ -1237,7 +1237,7 @@ class ContainerImportWorker(QObject):
         self.complete = bool(complete)
         self.isolated = bool(isolated)
         self.source = source
-        self.threads = max(1, min(16, int(threads)))
+        self.threads = max(1, min(64, int(threads)))
         self.cancel_event = threading.Event()
 
     def start(self) -> None:
@@ -1351,7 +1351,7 @@ class VersionFolderImportWorker(QObject):
         self.complete = bool(complete)
         self.isolated = bool(isolated)
         self.source = source
-        self.threads = max(1, min(16, int(threads)))
+        self.threads = max(1, min(64, int(threads)))
         self.cancel_event = threading.Event()
 
     def start(self) -> None:
@@ -1408,7 +1408,7 @@ class PackFetchWorker(QObject):
     ) -> None:
         super().__init__(parent)
         self.url = str(url or "").strip()
-        self.threads = max(1, min(16, int(threads)))
+        self.threads = max(1, min(64, int(threads)))
         self.inspect_result = bool(inspect_result)
         self.default_suffix = str(default_suffix or ".dklpack")
         self.cancel_event = threading.Event()
@@ -1790,7 +1790,7 @@ class MigrationWorker(QObject):
         self.loader_version = loader_version
         self.java_path = java_path
         self.source = source
-        self.threads = max(1, min(16, int(threads)))
+        self.threads = max(1, min(64, int(threads)))
         self.cancel_event = threading.Event()
         self._process: subprocess.Popen | None = None
         self._lock = threading.Lock()
@@ -2353,7 +2353,7 @@ class ModUpdateApplyWorker(QObject):
         super().__init__(parent)
         self.updates = list(updates)
         self.mods_dir = Path(mods_dir)
-        self.threads = max(1, min(16, int(threads)))
+        self.threads = max(1, min(64, int(threads)))
         self.label = str(label or "Mod")
         self.cancel_event = threading.Event()
 
@@ -2410,7 +2410,7 @@ class ModDownloadWorker(QObject):
         super().__init__(parent)
         self.version = version
         self.mods_dir = Path(mods_dir)
-        self.threads = max(1, min(16, int(threads)))
+        self.threads = max(1, min(64, int(threads)))
         self.cancel_event = threading.Event()
         self.metadata = dict(metadata or {})
         self.source = str(
@@ -3730,7 +3730,7 @@ class CompanionInstallWorker(QObject):
     ) -> None:
         super().__init__(parent)
         self.plan = plan
-        self.threads = max(1, min(8, int(threads)))
+        self.threads = max(1, min(64, int(threads)))
         self.cancel_event = threading.Event()
 
     def start(self) -> None:

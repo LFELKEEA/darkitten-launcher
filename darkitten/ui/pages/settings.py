@@ -820,7 +820,7 @@ class SettingsPage(QWidget):
 
         self.thread_combo = QComboBox()
         self.thread_combo.setFixedWidth(150)
-        thread_values = [4, 8, 12, 16]
+        thread_values = [4, 8, 12, 16, 24, 32, 48, 64]
         current_threads = int(self.main.config.download_threads)
         if current_threads not in thread_values:
             thread_values.append(current_threads)
@@ -833,7 +833,8 @@ class SettingsPage(QWidget):
         layout.addWidget(
             self._row(
                 "下载线程",
-                "多线程分段下载可明显加快 1.21.1 等大版本和 Mod 的下载速度。",
+                "单个文件最多使用的分段连接数（上限 64）；"
+                "同时下载多个文件时会按任务数自动分摊。",
                 self.thread_combo,
             )
         )
@@ -2241,7 +2242,7 @@ class SettingsPage(QWidget):
 
     def _save_threads(self, _index: int) -> None:
         value = int(self.thread_combo.currentData() or 8)
-        value = max(1, min(16, value))
+        value = max(1, min(64, value))
         if value == self.main.config.download_threads:
             return
         self.main.config.download_threads = value

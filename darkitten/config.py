@@ -16,7 +16,7 @@ APP_SHORT_NAME = "DKL"
 APP_TAGLINE = "恶魔小猫的秘密基地"
 APP_AUTHOR = "LFELKEEA"
 APP_EMAIL = "lfel278623@outlook.com"
-APP_VERSION = "1.27.14"
+APP_VERSION = "1.27.15"
 APP_ID = "DarkittenLauncher"
 DEFAULT_UPDATE_URL = "https://lfelkeea.github.io/darkitten-launcher/update.json"
 
@@ -338,7 +338,7 @@ class Config:
         if cfg.download_source not in ("auto", "official", "bmclapi"):
             cfg.download_source = "auto"
         try:
-            cfg.download_threads = max(1, min(16, int(cfg.download_threads)))
+            cfg.download_threads = max(1, min(64, int(cfg.download_threads)))
         except Exception:
             cfg.download_threads = 8
         cfg.version_isolation = bool(cfg.version_isolation)
