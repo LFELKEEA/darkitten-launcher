@@ -442,38 +442,30 @@ def load_companion_release() -> dict | None:
 def sync_site_version(version: str) -> None:
     index = PUBLIC / "index.html"
     text = index.read_text(encoding="utf-8")
-    previous = ""
-    try:
-        manifest = json.loads((PUBLIC / "update.json").read_text(encoding="utf-8"))
-        previous = str(manifest.get("version") or "")
-    except (OSError, ValueError):
-        pass
-    if previous and previous != version:
-        # 只改被版本号上下文包住的那些位置，避免把「Forge 1.20.1 可接管游戏」
-        # 或「适合 1.20.1 及更早版本的更新器」这类 Minecraft 版本说明一起换掉。
-        def _swap(match: re.Match[str]) -> str:
-            return match.group(1) + version + match.group(2)
 
-        for pattern in (
-            r"(data-version>)" + re.escape(previous) + r"(<)",
-            r"(DarkittenLauncher-)" + re.escape(previous) + r"(-source\.)",
-            r"(DKL-)" + re.escape(previous) + r"(-update\.)",
-            r"(name=\"version\" value=\")" + re.escape(previous) + r"(\")",
-        ):
-            text = re.sub(pattern, _swap, text)
-        # 发布标题里的版本号形如「v1.20.1」，只认紧跟在 v 后面的那一个。
-        text = re.sub(
-            r"(<span class=\"release-v\">v)" + re.escape(previous) + r"(<)",
-            _swap,
-            text,
-        )
-    else:
-        text = re.sub(r"1\.(?:9|10)\.\d+", version, text)
+    # 只改被版本号上下文包住的那些位置，避免把「Forge 1.20.1 可接管游戏」
+    # 或「适合 1.20.1 及更早版本的更新器」这类 Minecraft 版本说明一起换掉。
+    # 不能只替换上一版号：页面数据-version 可能已落后好几个版本。
+    def _swap(match: re.Match[str]) -> str:
+        return match.group(1) + version + match.group(2)
+
+    for pattern in (
+        r"(data-version>)\d+\.\d+\.\d+(<)",
+        r"(DarkittenLauncher-)\d+\.\d+\.\d+(-source\.)",
+        r"(DKL-)\d+\.\d+\.\d+(-update\.)",
+        r"(name=\"version\" value=\")\d+\.\d+\.\d+(\")",
+    ):
+        text = re.sub(pattern, _swap, text)
+    # 发布标题里的版本号形如「v1.20.1」，只认紧跟在 v 后面的那一个。
+    text = re.sub(
+        r"(<span class=\"release-v\">v)\d+\.\d+\.\d+(<)",
+        _swap,
+        text,
+    )
     index.write_text(text, encoding="utf-8")
 
     script = PUBLIC / "app.js"
     text = script.read_text(encoding="utf-8")
-    text = re.sub(r'(\|\| ")\d+\.\d+\.\d+(")', rf"\g<1>{version}\g<2>", text)
     text = re.sub(
         r'(FEEDBACK_VERSION_FALLBACK\s*=\s*")\d+\.\d+\.\d+(")',
         rf"\g<1>{version}\g<2>",
