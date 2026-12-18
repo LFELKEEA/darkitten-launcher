@@ -34,6 +34,16 @@ META_MIN_SIZE = 512 * 1024
 DEFAULT_TIMEOUT = 8.0
 DEFAULT_STALL_TIMEOUT = 10.0
 
+# 动态分片（参考 PCL2 的 TryBeginThread）：空闲线程从剩余量最大的分片
+# 尾部切走 40% 继续下载，慢分片不会拖住整个文件。只有大文件才启用，
+# 小文件静态等分的收益已经够用，没必要多付一层调度开销。
+# MAX_SEGMENTS 是断点文件允许的最大区间数：动态切分会追加区间，用完后
+# 停止切分而不是让 .part.json 无限制膨胀。
+MAX_SEGMENTS = 64
+DYNAMIC_SPLIT_MIN_FILE = 16 * 1024 * 1024
+DYNAMIC_SPLIT_MIN_REMAIN = 4 * 1024 * 1024
+DYNAMIC_SPLIT_RATIO = 0.4
+
 # HTTP 长连接池。urllib 每发起一个请求都会重新完成一次 TCP + TLS 握手，
 # 安装原版时几千个资源文件会因此浪费大量时间；这里按主机复用连接。
 _IDLE_TTL = 45.0
@@ -656,7 +666,7 @@ def _write_part_meta(part: Path, payload: dict) -> None:
 
 def _remove_partial_state(part: Path) -> None:
     _remove_quietly(part)
-    for index in range(16):
+    for index in range(MAX_SEGMENTS):
         _remove_quietly(_segment_path(part, index))
     _remove_quietly(_part_meta_path(part))
 
@@ -695,7 +705,7 @@ def _resume_plan(
                 index, start, end = (int(value) for value in item)
             except (TypeError, ValueError):
                 return None
-            if index < 0 or index >= 16 or start < 0 or end < start:
+            if index < 0 or index >= MAX_SEGMENTS or start < 0 or end < start:
                 return None
             if not total or end >= total:
                 return None
@@ -724,8 +734,10 @@ def _download_segment(
     guard: _DownloadGuard | None = None,
     timeout: float | None = None,
     preferred: int = 0,
+    end_ref: list[int] | None = None,
 ) -> None:
-    expected = end - start + 1
+    # end_ref 是动态分片共享的单元素列表：别的线程切走尾部后会把终点
+    # 改小，这里每读一块都重新取当前终点，绝不重复下载已切走的字节。
     attempts = max(1, int(attempts or net_tune.attempts()))
     timeout = float(timeout or net_tune.timeout())
     candidates = _url_candidates(urls)
@@ -735,6 +747,10 @@ def _download_segment(
     uses = 0
     max_uses = attempts * len(candidates)
     last_error: Exception | None = None
+
+    def target_end() -> int:
+        return end_ref[0] if end_ref is not None else end
+
     while uses < max_uses:
         available = [
             index for index in range(len(candidates)) if index not in failed_sources
@@ -747,17 +763,18 @@ def _download_segment(
         url = candidates[url_index]
         uses += 1
         written = path.stat().st_size if path.exists() else 0
+        expected = target_end() - start + 1
         if written > expected:
             _remove_quietly(path)
             written = 0
-        if written == expected:
+        if written >= expected:
             return
         try:
             request_start = start + written
             with http_open(
                 url,
                 timeout=timeout,
-                headers={"Range": f"bytes={request_start}-{end}"},
+                headers={"Range": f"bytes={request_start}-{target_end()}"},
                 guard=guard,
             ) as resp:
                 if int(getattr(resp, "status", 200) or 200) != 206:
@@ -772,15 +789,24 @@ def _download_segment(
                 window_start = time.monotonic()
                 window_bytes = 0
                 with path.open("ab" if written else "wb") as fp:
-                    remaining = expected - written
-                    while remaining > 0:
+                    while True:
                         _check_cancel(cancel_event)
+                        current_end = target_end()
+                        remaining = current_end - (start + written) + 1
+                        if remaining <= 0:
+                            break
                         chunk = resp.read(min(CHUNK_SIZE, remaining))
                         if not chunk:
                             break
+                        # 读的过程中终点可能又被切小，只保留仍属于本分片
+                        # 的部分，超出的字节由切走它的线程去下载。
+                        limit = target_end() - (start + written) + 1
+                        if limit <= 0:
+                            break
+                        if len(chunk) > limit:
+                            chunk = chunk[:limit]
                         fp.write(chunk)
                         written += len(chunk)
-                        remaining -= len(chunk)
                         window_bytes += len(chunk)
                         if guard is not None:
                             guard.touch()
@@ -793,7 +819,8 @@ def _download_segment(
                                 )
                             window_start = now
                             window_bytes = 0
-            if written != expected:
+            expected = target_end() - start + 1
+            if written < expected:
                 raise TransferError(
                     f"分段大小不一致（期望 {expected}，实际 {written}）"
                 )
@@ -821,6 +848,179 @@ def _download_segment(
             if uses < max_uses:
                 time.sleep(0.4 * min(3, uses))
     raise TransferError(f"分段下载失败：{last_error}")
+
+
+class _SegTask:
+    """动态分段调度中的一个下载区间。"""
+
+    __slots__ = ("index", "start", "end_ref", "written")
+
+    def __init__(self, index: int, start: int, end: int) -> None:
+        self.index = index
+        self.start = start
+        self.end_ref = [end]
+        self.written = 0
+
+    @property
+    def end(self) -> int:
+        return self.end_ref[0]
+
+    def remaining(self) -> int:
+        return max(0, self.end - self.start + 1 - self.written)
+
+
+class _CombinedCancel:
+    """把外部取消与内部停止合并成一个可传给下载函数的取消信号。"""
+
+    __slots__ = ("_events",)
+
+    def __init__(self, *events: threading.Event) -> None:
+        self._events = events
+
+    def is_set(self) -> bool:
+        return any(event.is_set() for event in self._events)
+
+
+def _run_dynamic_segments(
+    candidates: list[str],
+    part: Path,
+    ranges: list[tuple[int, int, int]],
+    cancel_event: threading.Event,
+    report: Callable[[int], None],
+    *,
+    guard: _DownloadGuard | None,
+    timeout: float,
+    meta_cb: Callable[[dict[int, list[int]]], None],
+    threads: int,
+) -> dict[int, list[int]]:
+    """动态分片调度：空闲线程从剩余量最大的分片尾部切走 40%。
+
+    参考 PCL2 的 TryBeginThread。每个线程先领一个初始分片，完成后如果
+    别的分片还剩余很多，就从它的尾部切一块继续下载，直到所有分片都短
+    到不值得切。切分会实时写回 .part.json，取消或崩溃后断点仍然有效。
+    """
+    lock = threading.Lock()
+    pending: list[_SegTask] = []
+    for index, start, end in ranges:
+        task = _SegTask(index, start, end)
+        try:
+            written = _segment_path(part, index).stat().st_size
+        except OSError:
+            written = 0
+        task.written = min(max(0, written), end - start + 1)
+        pending.append(task)
+    active: dict[int, _SegTask] = {}
+    all_ranges: dict[int, list[int]] = {
+        index: [start, end] for index, start, end in ranges
+    }
+    next_index = max(index for index, _start, _end in ranges) + 1
+    stop = threading.Event()
+    first_error: list[BaseException] = []
+    ended = _CombinedCancel(cancel_event, stop)
+
+    def write_meta() -> None:
+        with lock:
+            snapshot = {index: list(pair) for index, pair in all_ranges.items()}
+        meta_cb(snapshot)
+
+    def make_on_bytes(task: _SegTask) -> Callable[[int], None]:
+        def on_bytes(count: int) -> None:
+            with lock:
+                task.written += count
+            report(count)
+
+        return on_bytes
+
+    def try_split() -> _SegTask | None:
+        nonlocal next_index
+        with lock:
+            best: _SegTask | None = None
+            best_remaining = 0
+            for task in active.values():
+                remain = task.remaining()
+                if remain > best_remaining:
+                    best, best_remaining = task, remain
+            if best is None or best_remaining < DYNAMIC_SPLIT_MIN_REMAIN:
+                return None
+            if next_index >= MAX_SEGMENTS:
+                return None
+            cut = min(
+                int(best_remaining * DYNAMIC_SPLIT_RATIO),
+                best_remaining - MIN_CONNECTION_SIZE,
+            )
+            if cut < MIN_CONNECTION_SIZE:
+                return None
+            new_end = best.end
+            new_start = new_end - cut + 1
+            best.end_ref[0] = new_start - 1
+            all_ranges[best.index][1] = new_start - 1
+            task = _SegTask(next_index, new_start, new_end)
+            next_index += 1
+            all_ranges[task.index] = [new_start, new_end]
+            active[task.index] = task
+        write_meta()
+        return task
+
+    def worker() -> None:
+        while not stop.is_set():
+            with lock:
+                task = pending.pop(0) if pending else None
+                if task is not None:
+                    active[task.index] = task
+            if task is None:
+                task = try_split()
+            if task is None:
+                with lock:
+                    busy = bool(active) and not stop.is_set()
+                if not busy:
+                    return
+                # 还有分片在跑：它们结束后可能又让出可切的剩余量。
+                time.sleep(0.05)
+                continue
+            try:
+                _download_segment(
+                    candidates,
+                    _segment_path(part, task.index),
+                    task.start,
+                    task.end,
+                    ended,
+                    make_on_bytes(task),
+                    guard=guard,
+                    timeout=timeout,
+                    preferred=task.index,
+                    end_ref=task.end_ref,
+                )
+            except DownloadCancelled:
+                # 用户取消或别的线程已判失败；主线程统一收尾。
+                return
+            except BaseException as exc:  # noqa: BLE001 - 交给主线程统一抛出
+                with lock:
+                    if not first_error:
+                        first_error.append(exc)
+                stop.set()
+                return
+            finally:
+                with lock:
+                    active.pop(task.index, None)
+
+    workers = max(1, min(int(threads), len(ranges)))
+    threads_list = [
+        threading.Thread(target=worker, name=f"dkl-seg-{i}", daemon=True)
+        for i in range(workers)
+    ]
+    for thread in threads_list:
+        thread.start()
+    for thread in threads_list:
+        thread.join()
+
+    if first_error:
+        if isinstance(first_error[0], RangeUnsupported):
+            for index in all_ranges:
+                _remove_quietly(_segment_path(part, index))
+        raise first_error[0]
+    if cancel_event.is_set():
+        raise DownloadCancelled()
+    return all_ranges
 
 
 def _download_single(
@@ -997,7 +1197,7 @@ def _download_to_file_impl(
         ranges = plan.ranges
         segment_count = len(ranges)
         keep = {index for index, _start, _end in ranges}
-        for index in range(16):
+        for index in range(MAX_SEGMENTS):
             if index not in keep:
                 _remove_quietly(_segment_path(part, index))
     elif plan is not None:
@@ -1080,30 +1280,70 @@ def _download_to_file_impl(
         if progress_cb is not None:
             progress_cb(current, total)
 
+    def write_segment_meta(ranges_map: dict[int, list[int]]) -> None:
+        """动态切分后立即刷新断点信息，崩溃/取消也不会丢新增区间。"""
+        _write_part_meta(
+            part,
+            {
+                "url": str(url),
+                "size": total,
+                "sha1": str(sha1 or "").lower(),
+                "mode": "segments",
+                "ranges": [
+                    [index, pair[0], pair[1]]
+                    for index, pair in sorted(ranges_map.items())
+                ],
+            },
+        )
+
     if progress_cb is not None and downloaded > 0:
         progress_cb(downloaded, total)
 
     try:
         if segment_count > 1:
             try:
-                with ThreadPoolExecutor(max_workers=len(ranges)) as pool:
-                    futures = [
-                        pool.submit(
-                            _download_segment,
-                            candidates,
-                            _segment_path(part, index),
-                            start,
-                            end,
-                            cancel_event,
-                            report,
-                            guard=guard,
-                            timeout=timeout,
-                            preferred=index,
+                dynamic = total >= DYNAMIC_SPLIT_MIN_FILE and len(ranges) >= 2
+                if dynamic:
+                    # 大文件走动态调度：空闲线程会从剩余量最大的分片
+                    # 尾部切走 40%，慢分片不会拖住整个文件（PCL2 同款）。
+                    final_ranges = _run_dynamic_segments(
+                        candidates,
+                        part,
+                        ranges,
+                        cancel_event,
+                        report,
+                        guard=guard,
+                        timeout=timeout,
+                        meta_cb=write_segment_meta,
+                        # 断点恢复时区间可能接近 MAX_SEGMENTS，控制并发
+                        # 上限，避免瞬间拉起几十条连接。
+                        threads=min(len(ranges), 32),
+                    )
+                    ranges = [
+                        (index, pair[0], pair[1])
+                        for index, pair in sorted(
+                            final_ranges.items(), key=lambda item: item[1][0]
                         )
-                        for index, start, end in ranges
                     ]
-                    for future in futures:
-                        future.result()
+                else:
+                    with ThreadPoolExecutor(max_workers=len(ranges)) as pool:
+                        futures = [
+                            pool.submit(
+                                _download_segment,
+                                candidates,
+                                _segment_path(part, index),
+                                start,
+                                end,
+                                cancel_event,
+                                report,
+                                guard=guard,
+                                timeout=timeout,
+                                preferred=index,
+                            )
+                            for index, start, end in ranges
+                        ]
+                        for future in futures:
+                            future.result()
             except RangeUnsupported:
                 for index, _start, _end in ranges:
                     _remove_quietly(_segment_path(part, index))
@@ -1131,8 +1371,19 @@ def _download_to_file_impl(
         if segment_count > 1:
             digest = hashlib.sha1()
             with part.open("wb") as out:
-                for index, _start, _end in ranges:
+                # 动态切分会追加区间，合并顺序必须按起始偏移而不是编号。
+                for index, _start, _end in sorted(ranges, key=lambda item: item[1]):
                     segment = _segment_path(part, index)
+                    expected_len = _end - _start + 1
+                    try:
+                        actual_len = segment.stat().st_size
+                    except OSError:
+                        actual_len = 0
+                    if actual_len != expected_len:
+                        raise TransferError(
+                            f"分段 {index} 大小不一致"
+                            f"（期望 {expected_len}，实际 {actual_len}）"
+                        )
                     with segment.open("rb") as src:
                         while True:
                             chunk = src.read(1024 * 1024)
