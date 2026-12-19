@@ -22,6 +22,7 @@ from .optimize import (
     _present_mods,
     _state_dir,
     _state_path,
+    install_optimization_mods,
     mc_in_range,
     system_memory_mb,
 )
@@ -408,27 +409,16 @@ def apply_server_optimization(
             cancel_event=cancel_event,
             progress_cb=None,
         )
-        total = len(missing)
-        for index, mod in enumerate(missing):
-            if cancel_event is not None and cancel_event.is_set():
-                result.cancelled = True
-                break
-
-            def on_file_progress(
-                percent: int, message: str, i: int = index
-            ) -> None:
-                inner = max(0, min(100, int(percent)))
-                overall = base + int(
-                    (i + inner / 100) / total * (100 - base)
-                )
-                progress(overall, f"[{i + 1}/{total}] {message}")
-
-            installer.progress = on_file_progress
-            progress(
-                base + int(index / total * (100 - base)),
-                f"正在准备 {mod.title}…",
-            )
-            installer.install_project(mod.slug, title=mod.title, content_type="mod")
+        install_optimization_mods(
+            installer,
+            missing,
+            base=base,
+            progress=progress,
+            cancel_event=cancel_event,
+        )
+        result.cancelled = bool(
+            cancel_event is not None and cancel_event.is_set()
+        )
         result.installed = list(installer.installed)
         result.errors = list(installer.errors)
         if installer.installed:

@@ -7,12 +7,14 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from . import mod_install, modrinth
+from . import mod_install, modrinth, net_tune
 from .game_context import (
     LOADER_NAMES,
     LoaderContext,
@@ -759,35 +761,56 @@ class _ModInstaller:
         self.errors: list[str] = []
         self._count = 0
         self._limit = 28
+        # 优化 Mod 现在会并行安装，共享状态统一加锁；文件名列表只扫
+        # 一次，装完再追加，避免每个项目都重新遍历整个 mods 目录。
+        self._lock = threading.RLock()
+        self._filenames = [
+            path.name.lower() for path in all_mod_files(context.mods_dir)
+        ]
 
     # ------------------------------------------------------------------
     def _cancelled(self) -> bool:
         return bool(self.cancel is not None and self.cancel.is_set())
 
     def _error(self, message: str) -> None:
-        if message and message not in self.errors:
-            self.errors.append(message)
+        if not message:
+            return
+        with self._lock:
+            if message not in self.errors:
+                self.errors.append(message)
 
-    def _mark(self, project: dict[str, Any]) -> None:
-        for key in (project.get("id"), project.get("slug")):
-            value = str(key or "").strip().lower()
-            if value:
+    def record_error(self, message: str) -> None:
+        self._error(message)
+
+    def _reserve(self, project: dict[str, Any]) -> bool:
+        """原子地占用项目；并发安装时同一个前置只会下载一次。"""
+        values = [
+            str(project.get("id") or "").strip().lower(),
+            str(project.get("slug") or "").strip().lower(),
+        ]
+        values = [value for value in values if value]
+        with self._lock:
+            if any(value in self.claimed for value in values):
+                return False
+            for value in values:
                 self.claimed.add(value)
                 self.known.add(value)
+            return True
 
     def _project_known(self, project: dict[str, Any]) -> bool:
         values = [
             str(project.get("id") or "").lower(),
             str(project.get("slug") or "").lower(),
         ]
-        if any(value and value in self.known for value in values):
-            return True
         tokens = [value for value in values if value]
-        for path in all_mod_files(self.context.mods_dir):
-            if filename_matches(path.name, *tokens):
-                self.known.add(path.name.lower())
+        with self._lock:
+            if any(value and value in self.known for value in values):
                 return True
-        return False
+            for name in self._filenames:
+                if filename_matches(name, *tokens):
+                    self.known.add(name)
+                    return True
+            return False
 
     def _pick_versions(
         self,
@@ -867,12 +890,19 @@ class _ModInstaller:
         content_type: str = "mod",
         preferred_version_id: str = "",
         depth: int = 0,
+        progress_cb: ProgressCallback | None = None,
     ) -> Path | None:
         if self._cancelled():
             return None
+        # 并行安装时每个项目携带自己的进度回调，避免互相覆盖
+        # installer.progress 导致进度跳动或丢失。
+        emit = progress_cb or self.progress
         ident = str(ident or "").strip()
-        if not ident or ident.lower() in self.claimed:
+        if not ident:
             return None
+        with self._lock:
+            if ident.lower() in self.claimed:
+                return None
         if self._count >= self._limit:
             self._error("依赖数量超过上限，已停止继续安装前置 Mod")
             return None
@@ -895,9 +925,9 @@ class _ModInstaller:
 
         slug = str(project.get("slug") or ident)
         name = str(title or project.get("title") or slug)
-        # 先查重再登记：_mark 会把项目写进 known，写在前面会让每次安装都误判为“已安装”。
+        # 先查重再登记：登记会把项目写进 known，写在前面会让每次安装都误判为“已安装”。
         if content_type == "mod" and self._project_known(project):
-            self.progress(100, f"{name} 已安装")
+            emit(100, f"{name} 已安装")
             return None
 
         if searched_versions is not None:
@@ -919,7 +949,7 @@ class _ModInstaller:
                 slug = str(project.get("slug") or ident)
                 name = str(title or project.get("title") or slug)
                 if content_type == "mod" and self._project_known(project):
-                    self.progress(100, f"{name} 已安装")
+                    emit(100, f"{name} 已安装")
                     return None
 
         if not versions:
@@ -929,7 +959,11 @@ class _ModInstaller:
             )
             return None
 
-        self._mark(project)
+        # 版本确定后再原子占用；并发安装同一依赖时只有第一个线程
+        # 占用成功，其余线程直接返回，不会重复下载。
+        if not self._reserve(project):
+            emit(100, f"{name} 已安装")
+            return None
         version = versions[0]
         version_id = str(version.get("id") or "")
 
@@ -946,7 +980,7 @@ class _ModInstaller:
             path = mod_install.install_version(
                 version,
                 target_dir,
-                progress_cb=self.progress,
+                progress_cb=emit,
                 cancel_event=self.cancel,
                 threads=self.threads,
                 search_dirs=(
@@ -959,7 +993,11 @@ class _ModInstaller:
             self._error(f"{name} 下载失败：{exc}")
             return None
 
-        self._count += 1
+        with self._lock:
+            self._count += 1
+            # 并行安装时其他线程也要立刻看到新文件名，避免把同一
+            # 个前置 Mod 重复排队下载。
+            self._filenames.append(path.name.lower())
         metadata = metadata_for(project, version, path, self.context, content_type)
         sha1 = str(metadata.get("sha1") or "")
         expected = str(sha1 or "").lower()
@@ -972,18 +1010,19 @@ class _ModInstaller:
                 remember_downloaded_mod(target_dir, path, metadata)
             except Exception:
                 pass
-        self.installed.append(
-            InstalledOptimization(
-                kind=content_type,
-                slug=slug,
-                title=name,
-                filename=path.name,
-                sha1=sha1 or file_sha1(path),
-                version_id=version_id,
-                project_id=str(project.get("id") or ""),
+        with self._lock:
+            self.installed.append(
+                InstalledOptimization(
+                    kind=content_type,
+                    slug=slug,
+                    title=name,
+                    filename=path.name,
+                    sha1=sha1 or file_sha1(path),
+                    version_id=version_id,
+                    project_id=str(project.get("id") or ""),
+                )
             )
-        )
-        self.progress(100, f"{name} 安装完成")
+        emit(100, f"{name} 安装完成")
 
         if content_type == "mod" and depth < 2:
             for dep in modrinth.required_dependencies(version):
@@ -998,10 +1037,90 @@ class _ModInstaller:
                         content_type="mod",
                         preferred_version_id=str(dep.get("version_id") or ""),
                         depth=depth + 1,
+                        progress_cb=emit,
                     )
                 except Exception as exc:
                     self._error(f"{name} 的前置 Mod 安装失败：{exc}")
         return path
+
+
+def install_optimization_mods(
+    installer: _ModInstaller,
+    mods: Iterable[Any],
+    *,
+    base: int,
+    progress: ProgressCallback,
+    cancel_event=None,
+) -> None:
+    """并行安装顶层优化 Mod，按完成个数聚合总进度。
+
+    单个文件内部仍由 mod_install 的分片下载负责提速；这里把“查元数据、
+    等响应、等落盘”的串行空档重叠起来。并发数跟随网络档位：良好网络
+    4 个，弱网 2~3 个，离线 1 个，避免多条线路互相抢带宽。
+    """
+    items = list(mods)
+    total = len(items)
+    if not total:
+        return
+    base = max(0, min(100, int(base)))
+    span = max(1, 100 - base)
+    state = {"done": 0, "shown": base}
+    lock = threading.Lock()
+
+    def overall(done: int, inner: float, message: str) -> None:
+        value = min(float(total), float(done) + max(0.0, min(1.0, inner)))
+        percent = min(99, base + int(value / total * span))
+        # 多个线程交替上报时进度只许前进，不能因为另一个文件刚开始
+        # 就从 80% 掉回 10%，否则界面看起来像卡住了。
+        with lock:
+            if percent < state["shown"]:
+                percent = state["shown"]
+            else:
+                state["shown"] = percent
+        progress(percent, message)
+
+    def work(index: int, mod: Any) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            return
+        title = str(getattr(mod, "title", "") or getattr(mod, "slug", ""))
+        with lock:
+            done = state["done"]
+        overall(done, 0.0, f"[{index + 1}/{total}] 正在准备 {title}…")
+
+        def on_progress(percent: int, message: str) -> None:
+            with lock:
+                done_now = state["done"]
+            inner = max(0, min(100, int(percent))) / 100.0
+            overall(done_now, inner, f"[{index + 1}/{total}] {message}")
+
+        try:
+            installer.install_project(
+                str(getattr(mod, "slug", "")),
+                title=str(getattr(mod, "title", "")),
+                content_type="mod",
+                progress_cb=on_progress,
+            )
+        except Exception as exc:
+            installer.record_error(f"{title} 安装失败：{exc}")
+        finally:
+            with lock:
+                state["done"] += 1
+                done_now = state["done"]
+            overall(done_now, 0.0, f"{title} 已处理")
+
+    count = max(1, min(net_tune.workers(4), total))
+    if count == 1:
+        for index, mod in enumerate(items):
+            work(index, mod)
+        return
+    with ThreadPoolExecutor(
+        max_workers=count, thread_name_prefix="dkl-opt"
+    ) as pool:
+        futures = [
+            pool.submit(work, index, mod) for index, mod in enumerate(items)
+        ]
+        for future in futures:
+            future.result()
 
 
 def apply_optimization(
@@ -1047,30 +1166,16 @@ def apply_optimization(
             cancel_event=cancel_event,
             progress_cb=None,
         )
-        total = len(plan.missing)
-        for index, mod in enumerate(plan.missing):
-            if cancel_event is not None and cancel_event.is_set():
-                result.cancelled = True
-                break
-
-            def on_file_progress(
-                percent: int, message: str, i: int = index
-            ) -> None:
-                inner = max(0, min(100, int(percent)))
-                overall = base + int(
-                    (i + inner / 100) / total * (100 - base)
-                )
-                progress(
-                    overall,
-                    f"[{i + 1}/{total}] {message}",
-                )
-
-            installer.progress = on_file_progress
-            progress(
-                base + int(index / total * (100 - base)),
-                f"正在准备 {mod.title}…",
-            )
-            installer.install_project(mod.slug, title=mod.title, content_type="mod")
+        install_optimization_mods(
+            installer,
+            plan.missing,
+            base=base,
+            progress=progress,
+            cancel_event=cancel_event,
+        )
+        result.cancelled = bool(
+            cancel_event is not None and cancel_event.is_set()
+        )
         result.installed = list(installer.installed)
         result.errors = list(installer.errors)
         if installer.installed:

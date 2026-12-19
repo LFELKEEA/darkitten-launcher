@@ -327,6 +327,94 @@ class ModInstallTests(unittest.TestCase):
         self.assertEqual(report.count, 2)
 
 
+class ParallelInstallHitsTests(unittest.TestCase):
+    """批量安装：并行下载、共享前置去重、报告顺序稳定。"""
+
+    def test_parallel_hits_dedupe_dependency_and_keep_order(self) -> None:
+        versions = {
+            "p1": {"project_id": "p1", "files": []},
+            "p2": {"project_id": "p2", "files": []},
+            "p3": {"project_id": "p3", "files": []},
+            "dep": {"project_id": "dep", "files": []},
+        }
+        deps = {
+            "p1": [{"project_id": "dep"}],
+            "p2": [{"project_id": "dep"}],
+            "p3": [],
+        }
+        hits = [
+            {"project_id": "p1", "title": "First"},
+            {"project_id": "p2", "title": "Second"},
+            {"project_id": "p3", "title": "Third"},
+        ]
+        downloads: list[str] = []
+        events: list[tuple[int, str]] = []
+
+        def fake_versions(project_id, _loader, _game, **_kwargs):
+            return [versions[project_id]]
+
+        def fake_deps(version):
+            return list(deps.get(str(version.get("project_id")), []))
+
+        def fake_install(version_dict, target_dir, **_kwargs):
+            project = str(version_dict.get("project_id"))
+            downloads.append(project)
+            return Path(target_dir) / f"{project}.jar"
+
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(
+            mod_install.modrinth,
+            "fetch_mod_versions",
+            side_effect=fake_versions,
+        ), mock.patch.object(
+            mod_install.modrinth,
+            "required_dependencies",
+            side_effect=fake_deps,
+        ), mock.patch.object(
+            mod_install,
+            "install_version",
+            side_effect=fake_install,
+        ):
+            report = mod_install.install_hits(
+                hits,
+                kind="mod",
+                game_version="1.21.8",
+                loader="fabric",
+                target_dir=Path(temp),
+                progress_cb=lambda percent, message: events.append(
+                    (percent, message)
+                ),
+            )
+
+        self.assertEqual(report.installed, ["First", "Second", "Third"])
+        self.assertEqual(report.dependencies, ["dep"])
+        self.assertEqual(report.errors, [])
+        self.assertEqual(sorted(downloads), ["dep", "p1", "p2", "p3"])
+        self.assertEqual(downloads.count("dep"), 1)
+        percents = [percent for percent, _ in events]
+        self.assertEqual(percents, sorted(percents))
+        self.assertEqual(percents[-1], 100)
+
+    def test_cancelled_install_reports_once(self) -> None:
+        import threading
+
+        cancel = threading.Event()
+        cancel.set()
+        with tempfile.TemporaryDirectory() as temp:
+            report = mod_install.install_hits(
+                [
+                    {"project_id": "p1", "title": "First"},
+                    {"project_id": "p2", "title": "Second"},
+                ],
+                kind="mod",
+                game_version="1.21.8",
+                loader="fabric",
+                target_dir=Path(temp),
+                cancel_event=cancel,
+            )
+        self.assertEqual(report.installed, [])
+        self.assertEqual(report.errors, ["已取消"])
+
+
 class CrashGuardTests(unittest.TestCase):
     def test_write_crash_log(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

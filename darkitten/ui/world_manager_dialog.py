@@ -26,6 +26,9 @@ from PySide6.QtWidgets import (
 
 from .. import game_assistant as ga
 from .. import worlds
+from ..server_config import read_server_properties
+from ..servers import SERVER_NAMES, scan_servers
+from ..world_import import WorldImportError, WorldSource, inspect_world_source
 from . import icons
 from .dialogs import ConfirmDialog, StyledDialog
 from .widgets import SegmentedControl, badge, colors, icon_button, repolish
@@ -93,6 +96,7 @@ class WorldRow(QFrame):
     folder_requested = Signal(str)
     seed_copy_requested = Signal(str)
     icon_requested = Signal(str)
+    migrate_requested = Signal(str)
 
     def __init__(self, info: worlds.WorldInfo, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -155,6 +159,18 @@ class WorldRow(QFrame):
             lambda _=False: self.folder_requested.emit(str(self.info.folder))
         )
         layout.addWidget(folder_btn)
+
+        migrate_btn = icon_button(
+            "server",
+            "迁移到服务器：导入现有服务端，或用这个存档新建服务端",
+            colors()["muted"],
+            28,
+            15,
+        )
+        migrate_btn.clicked.connect(
+            lambda _=False: self.migrate_requested.emit(str(self.info.folder))
+        )
+        layout.addWidget(migrate_btn)
 
         edit_btn = icon_button("settings", "存档设置：难度、种子、天气与游戏规则", colors()["muted"], 28, 15)
         edit_btn.clicked.connect(
@@ -243,6 +259,66 @@ class ServerRow(QFrame):
         if event.button() == Qt.LeftButton:
             self.edit_requested.emit(self.index)
         super().mouseDoubleClickEvent(event)
+
+
+class ServerTargetDialog(StyledDialog):
+    """选择把存档迁移到现有服务端，还是用存档新建一个服务端。"""
+
+    def __init__(
+        self,
+        parent,
+        source: WorldSource,
+        servers: list,
+        running: set[str],
+    ) -> None:
+        super().__init__(parent, "迁移存档到服务器", "server", width=580)
+        self._running = set(running)
+
+        intro = QLabel(
+            f"把存档「{source.name}」（{source.version_text}）迁移到服务端。"
+            "选择现有服务端会打开维度选择，旧世界先备份再替换；"
+            "也可以直接用这个存档新建一个服务端，安装完成后自动导入。"
+        )
+        intro.setObjectName("DialogText")
+        intro.setWordWrap(True)
+        self.body.addWidget(intro)
+
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        label = QLabel("目标")
+        label.setFixedWidth(56)
+        label.setStyleSheet("font-weight: 700; font-size: 12px;")
+        row.addWidget(label)
+        self.combo = QComboBox()
+        self.combo.setMinimumContentsLength(20)
+        self.combo.setSizeAdjustPolicy(
+            QComboBox.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.combo.addItem("新建服务端（用这个存档初始化）", "")
+        for info in servers:
+            text = (
+                f"{info.name} · {SERVER_NAMES.get(info.kind, info.kind)} "
+                f"{info.mc_version}"
+            )
+            if info.folder in self._running:
+                text += " · 运行中"
+            self.combo.addItem(text, info.folder)
+        row.addWidget(self.combo, 1)
+        self.body.addLayout(row)
+
+        self.note = QLabel(
+            "迁移到现有服务端前需要先停止服务端，避免世界正在写入；"
+            "正在运行的服务端会提示先停止。"
+        )
+        self.note.setObjectName("Tiny")
+        self.note.setWordWrap(True)
+        self.body.addWidget(self.note)
+
+        self.add_button("取消", "Secondary", self.reject)
+        self.add_button("继续", "Primary", self.accept)
+
+    def selected_folder(self) -> str:
+        return str(self.combo.currentData() or "")
 
 
 class WorldManagerDialog(StyledDialog):
@@ -408,6 +484,7 @@ class WorldManagerDialog(StyledDialog):
                 lambda seed: self._copy(seed, "种子已复制")
             )
             row.icon_requested.connect(self._change_world_icon)
+            row.migrate_requested.connect(self._migrate_world)
             self.list_layout.insertWidget(self.list_layout.count() - 1, row)
 
     def _reload_servers(self) -> None:
@@ -453,6 +530,73 @@ class WorldManagerDialog(StyledDialog):
         if dialog.import_result is not None:
             self._toast(f"已导入存档「{dialog.import_result.source.name}」", "success")
             self._reload()
+
+    def _running_server_folders(self) -> set[str]:
+        page = getattr(self.main, "server_page", None)
+        processes = getattr(page, "_processes", {}) if page is not None else {}
+        return {
+            str(folder)
+            for folder, process in processes.items()
+            if getattr(process, "state", "stopped") != "stopped"
+        }
+
+    def _migrate_world(self, folder: str) -> None:
+        """把一个游戏版本存档迁移到现有服务端，或用它新建服务端。"""
+        path = Path(folder)
+        try:
+            source = inspect_world_source(path)
+        except WorldImportError as error:
+            self._toast(f"无法读取存档：{error}", "error")
+            return
+        servers = [info for info in scan_servers() if info.installed]
+        running = self._running_server_folders()
+        picker = ServerTargetDialog(self, source, servers, running)
+        if not picker.exec():
+            return
+        selected = picker.selected_folder()
+        if not selected:
+            from .server_dialog import ServerCreateDialog
+
+            dialog = ServerCreateDialog(self.main, initial_world=path)
+            dialog.exec()
+            if dialog.server is not None:
+                self._toast(
+                    f"{dialog.server.name} 已创建，存档已迁移", "success"
+                )
+            return
+        info = next((item for item in servers if item.folder == selected), None)
+        if info is None:
+            self._toast("没有找到目标服务端，请刷新后重试", "error")
+            return
+        if info.folder in running:
+            self._toast(
+                f"服务端「{info.name}」正在运行，先停止再迁移存档", "error"
+            )
+            return
+        properties = read_server_properties(info.path / "server.properties")
+        level_name = (properties.get("level-name") or "world").strip() or "world"
+        from .world_import_dialog import WorldImportDialog
+
+        dialog = WorldImportDialog(
+            self.main,
+            target_text=(
+                f"把游戏存档「{source.name}」迁移到服务端「{info.name}」，"
+                "作为它的主世界。可以选择只导入主世界、下界或末地；"
+                "只选部分维度时会合并到现有世界，level.dat、玩家数据和"
+                "未选维度保持原样。导入后 server.properties 的 level-name "
+                "会同步更新。"
+            ),
+            default_name=level_name,
+            server_info=info,
+            target_version=info.mc_version,
+            initial_path=path,
+        )
+        dialog.exec()
+        if dialog.import_result is not None:
+            page = getattr(self.main, "server_page", None)
+            if page is not None:
+                page.refresh_servers(info.folder)
+            self._toast(f"存档已迁移到服务端「{info.name}」", "success")
 
     def _create_world(self) -> None:
         dialog = WorldCreateDialog(self, self.version_id)

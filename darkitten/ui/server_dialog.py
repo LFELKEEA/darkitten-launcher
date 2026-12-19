@@ -58,7 +58,9 @@ TYPE_HINTS = {
 
 
 class ServerCreateDialog(StyledDialog):
-    def __init__(self, main) -> None:
+    def __init__(
+        self, main, *, initial_world: str | Path | None = None
+    ) -> None:
         super().__init__(main, "新建服务端", "server", icon_color="#0E9F9A", width=720)
         self.main = main
         self.server: ServerInfo | None = None
@@ -289,6 +291,10 @@ class ServerCreateDialog(StyledDialog):
         self._update_port_note()
         self._update_name()
         self._update_action()
+        if initial_world is not None:
+            # 从“存档迁移到服务器”进来时，直接把来源存档填好，
+            # 并把服务端名称 / 游戏版本对齐到存档，减少手动选择。
+            self.set_world_source(initial_world)
 
     # ------------------------------------------------------------------
     def _row_label(self, text: str) -> QLabel:
@@ -400,13 +406,17 @@ class ServerCreateDialog(StyledDialog):
             )
         if not path:
             return
+        self.set_world_source(path)
+
+    def set_world_source(self, path: str | Path) -> bool:
+        """把指定存档填进“初始存档”，并尽量对齐名称与游戏版本。"""
         try:
             source = inspect_world_source(path)
         except WorldImportError as error:
             NoticeDialog(
                 self, "无法读取存档", str(error), icon_name="warning"
             ).exec()
-            return
+            return False
         self._import_source = source
         self.world_edit.setText(str(source.path))
         self.world_clear_btn.setVisible(True)
@@ -415,7 +425,24 @@ class ServerCreateDialog(StyledDialog):
             "已选择导入存档，种子只用于生成新世界，因此填写种子不再生效。"
         )
         self.seed_hint.setStyleSheet(f"color: {colors()['muted']};")
-        self._show_world_source()
+        name = str(source.name or "").strip()
+        if name:
+            self.name_edit.setText(name)
+            self._name_auto = False
+        version = str(source.version_name or "").strip()
+        parts = version.split(".")
+        is_release = (
+            len(parts) in (2, 3) and all(part.isdigit() for part in parts)
+        )
+        if is_release and version != self._current_mc():
+            # level.dat 里的版本名就是 1.21.1 这类正式版本号；快照名或
+            # 空值保持当前选择，避免把服务端装到不存在的版本上。
+            self.mc_combo.setEditText(version)
+            self._on_mc_changed()
+        else:
+            self._show_world_source()
+        self._update_action()
+        return True
 
     def _show_world_source(self) -> None:
         source = self._import_source

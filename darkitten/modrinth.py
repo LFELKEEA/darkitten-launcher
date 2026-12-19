@@ -4,10 +4,12 @@ import hashlib
 import json
 import shutil
 import threading
+import time
 import urllib.parse
 from pathlib import Path
 from typing import Any, Callable
 
+from . import net_tune
 from .downloader import DownloadCancelled, download_to_file, http_open as _http_open
 
 MODRINTH_API = "https://api.modrinth.com/v2"
@@ -21,10 +23,54 @@ class ModrinthError(Exception):
     pass
 
 
+# 优化安装、模组页和插件页会对同一批项目反复查询 project / version，
+# 每次都要一个完整的网络往返。这里缓存原始响应 5 分钟，直接消除串行
+# 安装时“等元数据”的固定开销；解析仍在每次调用时进行，返回给调用方
+# 的始终是全新对象，调用方修改结果不会污染缓存。
+_CACHE_TTL = 300.0
+_CACHE_LIMIT = 128
+_cache: dict[str, tuple[float, bytes]] = {}
+_cache_lock = threading.Lock()
+
+
+def _cache_get(url: str) -> bytes | None:
+    now = time.monotonic()
+    with _cache_lock:
+        entry = _cache.get(url)
+        if entry is None:
+            return None
+        stamp, raw = entry
+        if now - stamp > _CACHE_TTL:
+            _cache.pop(url, None)
+            return None
+        return raw
+
+
+def _cache_put(url: str, raw: bytes) -> None:
+    now = time.monotonic()
+    with _cache_lock:
+        if len(_cache) >= _CACHE_LIMIT and url not in _cache:
+            oldest = sorted(_cache.items(), key=lambda item: item[1][0])
+            for key, _ in oldest[: max(1, len(oldest) // 2)]:
+                _cache.pop(key, None)
+        _cache[url] = (now, raw)
+
+
+def clear_cache() -> None:
+    with _cache_lock:
+        _cache.clear()
+
+
 def _get_json(url: str, timeout: int = 30) -> Any:
+    raw = _cache_get(url)
+    if raw is None:
+        try:
+            with _http_open(url, timeout=timeout) as resp:
+                raw = resp.read()
+        except Exception as exc:
+            raise ModrinthError(f"无法连接 Modrinth：{exc}") from exc
+        _cache_put(url, raw)
     try:
-        with _http_open(url, timeout=timeout) as resp:
-            raw = resp.read()
         return json.loads(raw.decode("utf-8"))
     except Exception as exc:
         raise ModrinthError(f"无法连接 Modrinth：{exc}") from exc
@@ -299,6 +345,35 @@ MODRINTH_CDN_SUFFIX = "modrinth.com"
 # Modrinth 的另一条 CDN 域名，官方被限速或重置时还能作为兜底。
 MODRINTH_MIRROR_HOSTS = ("mod.mcimirror.top", "cdn-raw.modrinth.com")
 
+# 本会话内的线路学习：官方 CDN 连续失败后，后面的文件直接先走镜像，
+# 不再让每个 Mod 都为同一条坏线路等一次超时。
+_OFFICIAL_FAILURE_LIMIT = 2
+_route_lock = threading.Lock()
+_official_failures = 0
+
+
+def reset_route_state() -> None:
+    global _official_failures
+    with _route_lock:
+        _official_failures = 0
+
+
+def _prefer_mirror() -> bool:
+    with _route_lock:
+        return _official_failures >= _OFFICIAL_FAILURE_LIMIT
+
+
+def _note_route(candidate: str, ok: bool) -> None:
+    global _official_failures
+    host = str(urllib.parse.urlsplit(candidate).hostname or "").lower()
+    if not host.endswith(MODRINTH_CDN_SUFFIX):
+        return
+    with _route_lock:
+        if ok:
+            _official_failures = 0
+        else:
+            _official_failures += 1
+
 
 def download_candidates(url: str) -> list[str]:
     """为 Modrinth 文件地址生成候选线路，官方地址始终排第一。
@@ -415,8 +490,13 @@ def download_mod_file(
 
     connections = _mod_connections(size, threads)
     candidates = download_candidates(str(file["url"]))
+    if _prefer_mirror() and len(candidates) > 1:
+        # 官方 CDN 在本会话已连续失败，先走镜像，省掉每个文件的坏线路等待。
+        candidates = candidates[1:] + candidates[:1]
     errors: list[str] = []
-    for index, candidate in enumerate(candidates):
+    for candidate in candidates:
+        host = urllib.parse.urlsplit(candidate).hostname or candidate
+        official = host.lower().endswith(MODRINTH_CDN_SUFFIX)
         try:
             download_to_file(
                 candidate,
@@ -426,22 +506,27 @@ def download_mod_file(
                 cancel_event=cancel_event,
                 progress_cb=on_bytes,
                 # 官方 CDN 允许分段加速；镜像线路单流更稳。
-                connections=connections if index == 0 else 1,
+                connections=connections if official else 1,
                 # 每条线路只尝试一次：官方失败立即换镜像，不在同一条
                 # 死线路上反复重试，单文件的等待时间因此有上界。
                 attempts=1,
-                # Modrinth CDN 会间歇性长时间不吐数据，默认 12s 超时会在
-                # 文件传完前反复放弃；放宽到 30s 并允许 60s 无数据，
-                # 弱网下宁可慢一点也要把文件下完整。
+                # Modrinth CDN 会间歇性长时间不吐数据；官方线路在正常
+                # 网络下 20 秒无数据即视为卡死，尽快切镜像；弱网镜像
+                # 仍按档位保持更长的耐心。
                 timeout=30,
-                stall_timeout=60,
+                stall_timeout=(
+                    min(net_tune.stall_timeout(), 20.0)
+                    if official
+                    else net_tune.stall_timeout()
+                ),
             )
         except DownloadCancelled:
             raise
         except Exception as exc:
-            host = urllib.parse.urlsplit(candidate).hostname or candidate
+            _note_route(candidate, False)
             errors.append(f"{host}：{exc}")
             continue
+        _note_route(candidate, True)
         progress(100, "下载完成")
         return dest
     raise ModrinthError(

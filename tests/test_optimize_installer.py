@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,7 +17,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from darkitten.game_context import LoaderContext  # noqa: E402
-from darkitten.optimize import _ModInstaller, _sibling_mod_dirs  # noqa: E402
+from darkitten.optimize import (  # noqa: E402
+    _ModInstaller,
+    _sibling_mod_dirs,
+    install_optimization_mods,
+)
 
 PROJECT = {
     "id": "AABBCC",
@@ -192,6 +198,157 @@ class OptimizeInstallerTests(unittest.TestCase):
         self.assertEqual(installer.installed[0].slug, "modernfix-mvus")
         self.assertEqual(installer.installed[0].project_id, "FF0011")
         self.assertEqual(installer.errors, [])
+
+
+class ParallelInstallTests(unittest.TestCase):
+    """并行安装：顶层 Mod 同时下载，共享前置只下载一次。"""
+
+    def setUp(self) -> None:
+        self._temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temp.cleanup)
+        root = Path(self._temp.name) / "versions" / "1.21.11"
+        (root / "mods").mkdir(parents=True)
+        self.context = LoaderContext(
+            version_id="1.21.11-Fabric 0.19.5",
+            launch_id="1.21.11-Fabric 0.19.5",
+            mc_version="1.21.11",
+            loader="Fabric",
+            loader_key="fabric",
+            game_dir=root,
+            mods_dir=root / "mods",
+            resourcepacks_dir=root / "resourcepacks",
+            shaderpacks_dir=root / "shaderpacks",
+            options_path=root / "options.txt",
+        )
+        self.projects = {
+            "sodium": {"id": "P-SODIUM", "slug": "sodium", "title": "Sodium"},
+            "lithium": {"id": "P-LITHIUM", "slug": "lithium", "title": "Lithium"},
+            "dep-lib": {"id": "P-DEP", "slug": "dep-lib", "title": "Dep Lib"},
+        }
+
+    def _start_network_patches(self):
+        projects = {
+            ident: dict(info) for ident, info in self.projects.items()
+        }
+        projects.update(
+            {
+                info["id"]: dict(info) for info in self.projects.values()
+            }
+        )
+        dep_ids = {"P-SODIUM", "P-LITHIUM"}
+
+        def fake_fetch(ident):
+            if ident in projects:
+                return dict(projects[ident])
+            raise RuntimeError(f"未知项目：{ident}")
+
+        def fake_versions(project_id, _loader, _mc, _content_type):
+            return [
+                {
+                    "id": f"{project_id}-v",
+                    "project_id": project_id,
+                    "files": [],
+                }
+            ]
+
+        def fake_deps(version):
+            if version.get("project_id") in dep_ids:
+                return [{"project_id": "P-DEP", "version_id": "P-DEP-v"}]
+            return []
+
+        def fake_download(version, target_dir, **kwargs):
+            # 用真实文件区分不同项目，并稍微拉长窗口放大并发重叠。
+            time.sleep(0.02)
+            path = Path(target_dir) / f"{version['project_id']}.jar"
+            path.write_bytes(JAR_BYTES)
+            return path
+
+        patches = [
+            mock.patch(
+                "darkitten.optimize.modrinth.fetch_project",
+                side_effect=fake_fetch,
+            ),
+            mock.patch(
+                "darkitten.optimize.modrinth.fetch_mod_versions",
+                side_effect=fake_versions,
+            ),
+            mock.patch(
+                "darkitten.optimize.modrinth.required_dependencies",
+                side_effect=fake_deps,
+            ),
+            mock.patch(
+                "darkitten.optimize.modrinth.download_mod_file",
+                side_effect=fake_download,
+            ),
+        ]
+        started = []
+        for patch in patches:
+            started.append(patch.start())
+            self.addCleanup(patch.stop)
+        return started[3]
+
+    def test_top_level_mods_install_in_parallel_and_share_dependency(self) -> None:
+        download = self._start_network_patches()
+        installer = _ModInstaller(self.context)
+        events: list[tuple[int, str]] = []
+        mods = [
+            SimpleNamespace(slug="sodium", title="Sodium"),
+            SimpleNamespace(slug="lithium", title="Lithium"),
+        ]
+        install_optimization_mods(
+            installer,
+            mods,
+            base=0,
+            progress=lambda percent, message: events.append(
+                (percent, message)
+            ),
+        )
+
+        filenames = sorted(item.filename for item in installer.installed)
+        self.assertEqual(
+            filenames,
+            ["P-DEP.jar", "P-LITHIUM.jar", "P-SODIUM.jar"],
+        )
+        self.assertEqual(installer.errors, [])
+        # 共享前置被两个线程同时发现，但只允许下载一次。
+        self.assertEqual(download.call_count, 3)
+        self.assertTrue(any("[1/2]" in text for _, text in events))
+        self.assertTrue(any("[2/2]" in text for _, text in events))
+        self.assertTrue(all(0 <= percent <= 100 for percent, _ in events))
+
+    def test_duplicate_top_level_entry_is_claimed_once(self) -> None:
+        download = self._start_network_patches()
+        installer = _ModInstaller(self.context)
+        mods = [
+            SimpleNamespace(slug="sodium", title="Sodium"),
+            SimpleNamespace(slug="sodium", title="Sodium"),
+        ]
+        install_optimization_mods(
+            installer,
+            mods,
+            base=0,
+            progress=lambda percent, message: None,
+        )
+        self.assertEqual(len(installer.installed), 2)
+        self.assertEqual(download.call_count, 2)
+
+    def test_per_call_progress_does_not_touch_shared_callback(self) -> None:
+        self._start_network_patches()
+        installer = _ModInstaller(self.context)
+        installer.progress = mock.Mock(
+            side_effect=AssertionError("并行安装不应改写共享进度回调")
+        )
+        events: list[tuple[int, str]] = []
+        path = installer.install_project(
+            "sodium",
+            title="Sodium",
+            progress_cb=lambda percent, message: events.append(
+                (percent, message)
+            ),
+        )
+        self.assertIsNotNone(path)
+        installer.progress.assert_not_called()
+        self.assertTrue(any("安装完成" in text for _, text in events))
 
 
 class ApplyOptimizationProgressTests(unittest.TestCase):

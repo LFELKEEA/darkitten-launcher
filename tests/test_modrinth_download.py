@@ -76,6 +76,8 @@ class ModConnectionsTests(unittest.TestCase):
 
 class DownloadModFileTests(unittest.TestCase):
     def setUp(self) -> None:
+        modrinth.reset_route_state()
+        self.addCleanup(modrinth.reset_route_state)
         self._temp = tempfile.TemporaryDirectory()
         self.addCleanup(self._temp.cleanup)
         self.mods_dir = Path(self._temp.name) / "mods"
@@ -171,6 +173,30 @@ class DownloadModFileTests(unittest.TestCase):
                 modrinth.download_mod_file(_version(), self.mods_dir)
         download.assert_called_once()
 
+    def test_repeated_official_failures_switch_to_mirror_first(self) -> None:
+        calls: list[str] = []
+
+        def fake_download(url, dest, **kwargs):
+            calls.append(url)
+            if "cdn.modrinth.com" in url:
+                raise TransferError("连接被重置")
+            Path(dest).write_bytes(PAYLOAD)
+            return len(PAYLOAD)
+
+        with mock.patch.object(
+            modrinth, "download_to_file", side_effect=fake_download
+        ):
+            for _ in range(2):
+                modrinth.download_mod_file(_version(), self.mods_dir)
+                self.dest.unlink()
+            calls.clear()
+            modrinth.download_mod_file(_version(), self.mods_dir)
+
+        self.assertTrue(calls)
+        # 官方连续失败两次后，本会话后续文件直接先走镜像。
+        self.assertIn("mod.mcimirror.top", calls[0])
+        self.assertNotIn("cdn.modrinth.com", calls[0])
+
     def test_reuses_matching_local_copy(self) -> None:
         source_dir = Path(self._temp.name) / "other-instance" / "mods"
         source_dir.mkdir(parents=True)
@@ -205,6 +231,58 @@ class DownloadModFileTests(unittest.TestCase):
             )
         download.assert_called_once()
         self.assertEqual(self.dest.read_bytes(), PAYLOAD)
+
+
+class MetadataCacheTests(unittest.TestCase):
+    """元数据短缓存：重复查询不再逐个项目等网络往返。"""
+
+    def setUp(self) -> None:
+        modrinth.clear_cache()
+        self.addCleanup(modrinth.clear_cache)
+
+    @staticmethod
+    def _response(payload: bytes):
+        class _FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+            def read(self):
+                return payload
+
+        return _FakeResponse()
+
+    def test_repeated_queries_hit_cache_and_return_fresh_objects(self) -> None:
+        url = "https://api.modrinth.com/v2/project/ferritecore"
+        payload = b'{"id": "AABBCC", "slug": "ferritecore"}'
+        with mock.patch.object(
+            modrinth,
+            "_http_open",
+            side_effect=lambda *_a, **_k: self._response(payload),
+        ) as opener:
+            first = modrinth._get_json(url)
+            second = modrinth._get_json(url)
+
+        self.assertEqual(opener.call_count, 1)
+        self.assertEqual(first, second)
+        self.assertIsNot(first, second)
+        first["slug"] = "changed"
+        self.assertEqual(modrinth._get_json(url)["slug"], "ferritecore")
+
+    def test_clear_cache_forces_refetch(self) -> None:
+        url = "https://api.modrinth.com/v2/project/ferritecore"
+        payload = b'{"id": "AABBCC"}'
+        with mock.patch.object(
+            modrinth,
+            "_http_open",
+            side_effect=lambda *_a, **_k: self._response(payload),
+        ) as opener:
+            modrinth._get_json(url)
+            modrinth.clear_cache()
+            modrinth._get_json(url)
+        self.assertEqual(opener.call_count, 2)
 
 
 class InstallVersionTests(unittest.TestCase):
