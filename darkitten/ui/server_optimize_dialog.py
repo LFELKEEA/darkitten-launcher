@@ -19,7 +19,7 @@ from ..server_optimize import (
     state_summary,
 )
 from ..servers import ServerInfo, load_server
-from ..workers import ServerOptimizeWorker
+from ..workers import PlanWorker, ServerOptimizeWorker
 from .dialogs import ConfirmDialog, StyledDialog
 from .widgets import badge, colors, repolish
 
@@ -55,6 +55,7 @@ class ServerOptimizeDialog(StyledDialog):
         self.info = info
         self.running = bool(running)
         self._worker: ServerOptimizeWorker | None = None
+        self._plan_worker: PlanWorker | None = None
         self._plan = None
         self._closing = False
 
@@ -176,6 +177,7 @@ class ServerOptimizeDialog(StyledDialog):
         self.restore_btn = self.add_button("撤销优化", "Secondary", self._restore)
         self.close_btn = self.add_button("关闭", "Secondary", self.reject)
 
+        self.optimize_btn.setEnabled(False)
         self._reload_plan(initial=True)
 
     # ------------------------------------------------------------------
@@ -196,16 +198,34 @@ class ServerOptimizeDialog(StyledDialog):
         return bool(self.running)
 
     def _reload_plan(self, initial: bool = False) -> None:
+        if self._plan_worker is not None:
+            return
         info = self._refresh_info()
-        try:
-            plan = build_server_plan(info, running=self._is_running())
-        except Exception as exc:
-            self.state_badge.setText("不可用")
-            self.state_badge.setProperty("badge", "red")
-            repolish(self.state_badge)
-            self.state_note.setText(str(exc))
-            self.performance_box.setVisible(False)
-            self.optimize_btn.setEnabled(False)
+        running = self._is_running()
+
+        def build():
+            # 服务端目录扫描和配置解析放在后台线程里做，避免开窗卡顿。
+            return build_server_plan(info, running=running)
+
+        worker = PlanWorker(build)
+        worker.finished.connect(
+            lambda payload: self._on_plan_ready(payload, initial)
+        )
+        worker.failed.connect(self._on_plan_failed)
+        self._plan_worker = worker
+        self.state_badge.setText("正在读取配置")
+        self.state_badge.setProperty("badge", "gray")
+        repolish(self.state_badge)
+        self.state_note.setText("正在读取服务端目录与配置…")
+        self.optimize_btn.setEnabled(False)
+        worker.start()
+
+    def _on_plan_ready(self, plan, initial: bool) -> None:
+        self._plan_worker = None
+        if self._closing:
+            return
+        if plan is None:
+            self._on_plan_failed("读取服务端方案失败。")
             return
         self._plan = plan
         self._update_hardware(plan)
@@ -214,7 +234,20 @@ class ServerOptimizeDialog(StyledDialog):
         self._update_state()
         if initial:
             self._sync_defaults(plan)
+        self.optimize_btn.setEnabled(True)
         self.adjustSize()
+
+    def _on_plan_failed(self, message: str) -> None:
+        self._plan_worker = None
+        if self._closing:
+            return
+        self.state_badge.setText("不可用")
+        self.state_badge.setProperty("badge", "red")
+        repolish(self.state_badge)
+        self.state_note.setText(message)
+        self.performance_box.setVisible(False)
+        self.optimize_btn.setEnabled(False)
+        return
 
     def _sync_defaults(self, plan) -> None:
         self.memory_box.setChecked(True)
@@ -376,8 +409,11 @@ class ServerOptimizeDialog(StyledDialog):
             parts.append(f"{len(installed)} 个优化 Mod")
         if getattr(result, "cancelled", False):
             parts.append("已取消")
+        cancelled = bool(getattr(result, "cancelled", False))
         errors = getattr(result, "errors", []) or []
-        text = "服务端优化完成" + (f"：{'、'.join(parts)}" if parts else "")
+        text = ("服务端优化已取消" if cancelled else "服务端优化完成") + (
+            f"：{'、'.join(parts)}" if parts else ""
+        )
         if errors:
             text += "\n" + "\n".join(f"· {item}" for item in errors)
         self._set_busy(False)
@@ -455,6 +491,9 @@ class ServerOptimizeDialog(StyledDialog):
             self._closing = True
             self._set_progress(-1, "正在取消并清理任务，请稍候…")
             return
+        if self._plan_worker is not None:
+            # 方案构建没有副作用，直接关窗，结果回来时会被忽略。
+            self._closing = True
         super().reject()
 
     def closeEvent(self, event) -> None:
@@ -462,4 +501,6 @@ class ServerOptimizeDialog(StyledDialog):
             event.ignore()
             self.reject()
             return
+        if self._plan_worker is not None:
+            self._closing = True
         super().closeEvent(event)

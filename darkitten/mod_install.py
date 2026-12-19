@@ -167,12 +167,16 @@ def install_version(
     *,
     progress_cb: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
+    threads: int = 8,
+    search_dirs: list[Path] | None = None,
 ) -> Path:
     return modrinth.download_mod_file(
         version,
         Path(target_dir),
         progress_cb=progress_cb,
         cancel_event=cancel_event,
+        threads=threads,
+        search_dirs=search_dirs,
     )
 
 

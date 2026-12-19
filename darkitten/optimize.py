@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from . import modrinth
+from . import mod_install, modrinth
 from .game_context import (
     LOADER_NAMES,
     LoaderContext,
@@ -941,7 +941,9 @@ class _ModInstaller:
             target_dir = self.context.resourcepacks_dir
         target_dir.mkdir(parents=True, exist_ok=True)
         try:
-            path = modrinth.download_mod_file(
+            # 与 Mod 页 / 插件页共用同一条安装入口，下载线路、
+            # 镜像回退和本地复用都由 mod_install 统一处理。
+            path = mod_install.install_version(
                 version,
                 target_dir,
                 progress_cb=self.progress,
@@ -1018,17 +1020,26 @@ def apply_optimization(
     state = _ensure_state(context.game_dir, context.version_id)
     result = OptimizationResult()
 
+    settings_applied = False
     if apply_memory or apply_jvm:
         _snapshot_settings(state, config, context.version_id)
     if apply_memory:
+        progress(
+            2,
+            f"正在写入推荐内存 {plan.recommended_memory_mb} MB…",
+        )
         config.version_memory[context.version_id] = int(plan.recommended_memory_mb)
         result.memory_mb = int(plan.recommended_memory_mb)
     if apply_jvm:
+        progress(5, "正在写入推荐 JVM 参数…")
         config.version_jvm_args[context.version_id] = plan.recommended_jvm_args
         result.jvm_args = plan.recommended_jvm_args
     if apply_memory or apply_jvm:
         config.save()
+        settings_applied = True
+        progress(8, "内存与 JVM 参数已写入，重启游戏后生效")
 
+    base = 8 if settings_applied else 0
     if install_mods and plan.has_loader and plan.missing:
         installer = _ModInstaller(
             context,
@@ -1045,14 +1056,20 @@ def apply_optimization(
             def on_file_progress(
                 percent: int, message: str, i: int = index
             ) -> None:
-                overall = int((i + max(0, min(100, int(percent))) / 100) / total * 100)
+                inner = max(0, min(100, int(percent)))
+                overall = base + int(
+                    (i + inner / 100) / total * (100 - base)
+                )
                 progress(
                     overall,
                     f"[{i + 1}/{total}] {message}",
                 )
 
             installer.progress = on_file_progress
-            progress(int(index / total * 100), f"正在准备 {mod.title}…")
+            progress(
+                base + int(index / total * (100 - base)),
+                f"正在准备 {mod.title}…",
+            )
             installer.install_project(mod.slug, title=mod.title, content_type="mod")
         result.installed = list(installer.installed)
         result.errors = list(installer.errors)
@@ -1072,7 +1089,7 @@ def apply_optimization(
             state["installed"] = _dedupe_installed(state["installed"])
     elif install_mods and not plan.has_loader:
         progress(100, "原版客户端无需安装优化 Mod")
-    else:
+    elif install_mods:
         progress(100, "优化 Mod 已经齐全")
 
     if not apply_memory and not apply_jvm and not result.installed:
@@ -1080,7 +1097,18 @@ def apply_optimization(
         return result
     state["updated_at"] = time.time()
     _save_state(context.game_dir, state)
-    progress(100, "性能优化完成" if not result.cancelled else "性能优化已取消")
+    if result.cancelled:
+        progress(100, "性能优化已取消")
+    elif result.installed:
+        progress(100, "性能优化完成")
+    elif apply_memory and apply_jvm:
+        progress(100, "内存与 JVM 参数已应用，重启游戏后生效")
+    elif apply_memory:
+        progress(100, "推荐内存已应用，重启游戏后生效")
+    elif apply_jvm:
+        progress(100, "推荐 JVM 参数已应用，重启游戏后生效")
+    else:
+        progress(100, "没有需要应用的优化")
     return result
 
 

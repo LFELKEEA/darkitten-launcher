@@ -4,7 +4,6 @@ import hashlib
 import json
 import shutil
 import threading
-import time
 import urllib.parse
 from pathlib import Path
 from typing import Any, Callable
@@ -295,6 +294,34 @@ def _mod_connections(size: int, threads: int) -> int:
     return budget
 
 
+MODRINTH_CDN_SUFFIX = "modrinth.com"
+# 官方 CDN 之外的两条线路：MCIM 镜像对国内网络通常更快，cdn-raw 是
+# Modrinth 的另一条 CDN 域名，官方被限速或重置时还能作为兜底。
+MODRINTH_MIRROR_HOSTS = ("mod.mcimirror.top", "cdn-raw.modrinth.com")
+
+
+def download_candidates(url: str) -> list[str]:
+    """为 Modrinth 文件地址生成候选线路，官方地址始终排第一。
+
+    镜像沿用同一路径与查询串；非 Modrinth 域名的地址原样返回，避免把
+    无关链接改写到镜像上。
+    """
+    text = str(url or "").strip()
+    if not text:
+        return []
+    parts = urllib.parse.urlsplit(text)
+    host = str(parts.hostname or "").lower()
+    if not host or not host.endswith(MODRINTH_CDN_SUFFIX):
+        return [text]
+    tail = parts.path + (f"?{parts.query}" if parts.query else "")
+    candidates = [text]
+    for mirror in MODRINTH_MIRROR_HOSTS:
+        candidate = f"{parts.scheme or 'https'}://{mirror}{tail}"
+        if candidate not in candidates:
+            candidates.append(candidate)
+    return candidates
+
+
 def _reuse_local_file(
     filename: str,
     sha1: str,
@@ -387,19 +414,22 @@ def download_mod_file(
             progress(50, f"正在下载 {filename}")
 
     connections = _mod_connections(size, threads)
-    last_error: Exception | None = None
-    for attempt in range(2):
+    candidates = download_candidates(str(file["url"]))
+    errors: list[str] = []
+    for index, candidate in enumerate(candidates):
         try:
             download_to_file(
-                str(file["url"]),
+                candidate,
                 dest,
                 sha1=sha1,
                 size=size,
                 cancel_event=cancel_event,
                 progress_cb=on_bytes,
-                # 第二次强制单流：分段线路全被 CDN 卡住时，整文件单连接
-                # 往往反而能传完。
-                connections=connections if attempt == 0 else 1,
+                # 官方 CDN 允许分段加速；镜像线路单流更稳。
+                connections=connections if index == 0 else 1,
+                # 每条线路只尝试一次：官方失败立即换镜像，不在同一条
+                # 死线路上反复重试，单文件的等待时间因此有上界。
+                attempts=1,
                 # Modrinth CDN 会间歇性长时间不吐数据，默认 12s 超时会在
                 # 文件传完前反复放弃；放宽到 30s 并允许 60s 无数据，
                 # 弱网下宁可慢一点也要把文件下完整。
@@ -409,10 +439,11 @@ def download_mod_file(
         except DownloadCancelled:
             raise
         except Exception as exc:
-            last_error = exc
-            if attempt == 0:
-                time.sleep(0.5)
+            host = urllib.parse.urlsplit(candidate).hostname or candidate
+            errors.append(f"{host}：{exc}")
             continue
         progress(100, "下载完成")
         return dest
-    raise ModrinthError(str(last_error or "下载失败")) from last_error
+    raise ModrinthError(
+        "下载失败（已尝试官方与镜像线路）：" + "；".join(errors[-3:])
+    )

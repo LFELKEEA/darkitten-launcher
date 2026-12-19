@@ -27,13 +27,36 @@ def _version(sha1: str = SHA1, size: int | None = None) -> dict:
         "files": [
             {
                 "primary": True,
-                "url": "https://cdn.example.invalid/example-mod-1.0.jar",
+                "url": (
+                    "https://cdn.modrinth.com/data/AABBCC/versions/version-1/"
+                    "example-mod-1.0.jar"
+                ),
                 "filename": FILENAME,
                 "size": len(PAYLOAD) if size is None else size,
                 "hashes": {"sha1": sha1},
             }
         ],
     }
+
+
+class DownloadCandidatesTests(unittest.TestCase):
+    def test_official_url_expands_to_mirrors(self) -> None:
+        url = "https://cdn.modrinth.com/data/AABBCC/versions/1/file.jar?v=1"
+        self.assertEqual(
+            modrinth.download_candidates(url),
+            [
+                url,
+                "https://mod.mcimirror.top/data/AABBCC/versions/1/file.jar?v=1",
+                "https://cdn-raw.modrinth.com/data/AABBCC/versions/1/file.jar?v=1",
+            ],
+        )
+
+    def test_other_hosts_are_untouched(self) -> None:
+        url = "https://example.com/a.jar"
+        self.assertEqual(modrinth.download_candidates(url), [url])
+
+    def test_empty_url(self) -> None:
+        self.assertEqual(modrinth.download_candidates(""), [])
 
 
 class ModConnectionsTests(unittest.TestCase):
@@ -101,7 +124,7 @@ class DownloadModFileTests(unittest.TestCase):
         calls: list[dict] = []
 
         def fake_download(url, dest, **kwargs):
-            calls.append(dict(kwargs))
+            calls.append({"url": url, **kwargs})
             if len(calls) == 1:
                 raise TransferError("连接被重置")
             Path(dest).write_bytes(PAYLOAD)
@@ -109,15 +132,34 @@ class DownloadModFileTests(unittest.TestCase):
 
         with mock.patch.object(
             modrinth, "download_to_file", side_effect=fake_download
-        ), mock.patch.object(modrinth.time, "sleep", lambda *_: None):
+        ):
             path = modrinth.download_mod_file(
                 _version(size=32 * 1024 * 1024), self.mods_dir
             )
         self.assertEqual(path, self.dest)
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0]["connections"], 4)
-        # 第二次强制单流，绕开被 CDN 限速的多连接分段。
+        # 官方失败后换镜像线路，镜像强制单流，绕开被 CDN 限速的多连接分段。
+        self.assertIn("mod.mcimirror.top", calls[1]["url"])
         self.assertEqual(calls[1]["connections"], 1)
+        # 每条线路只尝试一次，避免同一条死线路反复重试拖长时间。
+        self.assertEqual(calls[0]["attempts"], 1)
+        self.assertEqual(calls[1]["attempts"], 1)
+
+    def test_all_routes_failure_reports_hosts(self) -> None:
+        def fail_download(url, dest, **kwargs):
+            raise TransferError("连接超时")
+
+        with mock.patch.object(
+            modrinth, "download_to_file", side_effect=fail_download
+        ) as download:
+            with self.assertRaises(modrinth.ModrinthError) as ctx:
+                modrinth.download_mod_file(_version(), self.mods_dir)
+        self.assertEqual(download.call_count, 3)
+        message = str(ctx.exception)
+        self.assertIn("cdn.modrinth.com", message)
+        self.assertIn("mod.mcimirror.top", message)
+        self.assertIn("cdn-raw.modrinth.com", message)
 
     def test_cancel_is_not_retried(self) -> None:
         with mock.patch.object(
@@ -163,6 +205,27 @@ class DownloadModFileTests(unittest.TestCase):
             )
         download.assert_called_once()
         self.assertEqual(self.dest.read_bytes(), PAYLOAD)
+
+
+class InstallVersionTests(unittest.TestCase):
+    def test_passes_threads_and_search_dirs(self) -> None:
+        from darkitten import mod_install
+
+        with mock.patch.object(
+            mod_install.modrinth,
+            "download_mod_file",
+            return_value=Path("x.jar"),
+        ) as download:
+            mod_install.install_version(
+                {"id": "version-1"},
+                Path("mods"),
+                threads=4,
+                search_dirs=[Path("other-mods")],
+            )
+        download.assert_called_once()
+        kwargs = download.call_args.kwargs
+        self.assertEqual(kwargs["threads"], 4)
+        self.assertEqual(kwargs["search_dirs"], [Path("other-mods")])
 
 
 if __name__ == "__main__":

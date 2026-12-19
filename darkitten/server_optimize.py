@@ -379,17 +379,26 @@ def apply_server_optimization(
     state = _ensure_state(directory, info.folder)
     result = ServerOptimizeResult()
 
+    settings_applied = False
     if apply_memory or apply_jvm:
         _snapshot_settings(state, info)
     if apply_memory:
+        progress(
+            2,
+            f"正在写入推荐内存 {plan.recommended_memory_mb} MB…",
+        )
         info.memory_mb = int(plan.recommended_memory_mb)
         result.memory_mb = int(plan.recommended_memory_mb)
     if apply_jvm:
+        progress(5, "正在写入推荐服务端 JVM 参数…")
         info.jvm_args = plan.recommended_jvm_args
         result.jvm_args = plan.recommended_jvm_args
     if apply_memory or apply_jvm:
         save_server(info)
+        settings_applied = True
+        progress(8, "内存与 JVM 参数已写入，重启服务端后生效")
 
+    base = 8 if settings_applied else 0
     missing = list(plan.missing) if install_mods and not info.is_plugin_server else []
     if missing:
         context = server_context(info)
@@ -408,11 +417,17 @@ def apply_server_optimization(
             def on_file_progress(
                 percent: int, message: str, i: int = index
             ) -> None:
-                overall = int((i + max(0, min(100, int(percent))) / 100) / total * 100)
+                inner = max(0, min(100, int(percent)))
+                overall = base + int(
+                    (i + inner / 100) / total * (100 - base)
+                )
                 progress(overall, f"[{i + 1}/{total}] {message}")
 
             installer.progress = on_file_progress
-            progress(int(index / total * 100), f"正在准备 {mod.title}…")
+            progress(
+                base + int(index / total * (100 - base)),
+                f"正在准备 {mod.title}…",
+            )
             installer.install_project(mod.slug, title=mod.title, content_type="mod")
         result.installed = list(installer.installed)
         result.errors = list(installer.errors)
@@ -438,7 +453,18 @@ def apply_server_optimization(
         return result
     state["updated_at"] = time.time()
     _save_state(directory, state)
-    progress(100, "服务端优化完成" if not result.cancelled else "服务端优化已取消")
+    if result.cancelled:
+        progress(100, "服务端优化已取消")
+    elif result.installed:
+        progress(100, "服务端优化完成")
+    elif apply_memory and apply_jvm:
+        progress(100, "内存与 JVM 参数已应用，重启服务端后生效")
+    elif apply_memory:
+        progress(100, "推荐内存已应用，重启服务端后生效")
+    elif apply_jvm:
+        progress(100, "推荐 JVM 参数已应用，重启服务端后生效")
+    else:
+        progress(100, "没有需要应用的优化")
     return result
 
 

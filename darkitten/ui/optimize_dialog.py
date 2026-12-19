@@ -21,7 +21,7 @@ from ..optimize import (
     restore_optimization,
     state_summary,
 )
-from ..workers import GraphicsWorker, OptimizeWorker
+from ..workers import GraphicsWorker, OptimizeWorker, PlanWorker
 from .dialogs import ConfirmDialog, StyledDialog
 from .widgets import SegmentedControl, badge, colors, repolish
 
@@ -87,6 +87,7 @@ class OptimizeDialog(StyledDialog):
         self.summary = summary
         self._worker: OptimizeWorker | GraphicsWorker | None = None
         self._worker_kind = ""
+        self._plan_worker: PlanWorker | None = None
         self._opt_plan = None
         self._graphics_plan = None
         self._closing = False
@@ -258,6 +259,8 @@ class OptimizeDialog(StyledDialog):
         if summary is None:
             self._show_error("找不到这个游戏版本，可能已经被删除。")
             return
+        self.optimize_btn.setEnabled(False)
+        self.graphics_btn.setEnabled(False)
         self._reload_plans(initial=True)
 
     # ------------------------------------------------------------------
@@ -275,23 +278,50 @@ class OptimizeDialog(StyledDialog):
         self.restore_btn.setVisible(False)
 
     def _reload_plans(self, initial: bool = False) -> None:
+        if self.summary is None or self._plan_worker is not None:
+            return
         profile_key = ""
         if self._graphics_plan is not None:
             profile_key = self._graphics_plan.profile.key
-        try:
-            opt_plan = build_optimization_plan(
-                self.version_id, self.main.config, self.main.versions
-            )
-            gpus = opt_plan.gpus
+        version_id = self.version_id
+        config = self.main.config
+        versions = self.main.versions
+
+        def build():
+            # 硬件探测（PowerShell）和目录扫描都放在后台线程里做，
+            # 打开对话框和操作完成后刷新都不会再卡住界面。
+            opt_plan = build_optimization_plan(version_id, config, versions)
             graphics_plan = build_graphics_plan(
-                self.version_id,
-                self.main.config,
-                self.main.versions,
+                version_id,
+                config,
+                versions,
                 profile_key,
-                gpus=gpus,
+                gpus=opt_plan.gpus,
             )
-        except Exception as exc:
-            self._show_error(str(exc))
+            return opt_plan, graphics_plan
+
+        worker = PlanWorker(build)
+        worker.finished.connect(
+            lambda payload: self._on_plans_ready(payload, initial)
+        )
+        worker.failed.connect(self._on_plans_failed)
+        self._plan_worker = worker
+        self.state_badge.setText("正在读取配置")
+        self.state_badge.setProperty("badge", "gray")
+        repolish(self.state_badge)
+        self.state_note.setText("正在读取硬件与实例信息…")
+        self.optimize_btn.setEnabled(False)
+        self.graphics_btn.setEnabled(False)
+        worker.start()
+
+    def _on_plans_ready(self, payload, initial: bool) -> None:
+        self._plan_worker = None
+        if self._closing:
+            return
+        try:
+            opt_plan, graphics_plan = payload
+        except (TypeError, ValueError):
+            self._show_error("读取优化方案失败，请关闭后重试。")
             return
         self._opt_plan = opt_plan
         self._graphics_plan = graphics_plan
@@ -303,7 +333,15 @@ class OptimizeDialog(StyledDialog):
         self._update_state()
         if initial:
             self._sync_defaults(opt_plan, graphics_plan)
+        self.optimize_btn.setEnabled(True)
+        self.graphics_btn.setEnabled(True)
         self.adjustSize()
+
+    def _on_plans_failed(self, message: str) -> None:
+        self._plan_worker = None
+        if self._closing:
+            return
+        self._show_error(message or "读取优化方案失败。")
 
     def _sync_defaults(self, opt_plan, graphics_plan) -> None:
         self.install_mods_box.setChecked(
@@ -589,9 +627,12 @@ class OptimizeDialog(StyledDialog):
         if installed:
             parts.append(f"{len(installed)} 个优化 Mod")
         errors = getattr(result, "errors", []) or []
-        if getattr(result, "cancelled", False):
+        cancelled = bool(getattr(result, "cancelled", False))
+        if cancelled:
             parts.append("已取消")
-        text = "性能优化完成" + (f"：{'、'.join(parts)}" if parts else "")
+        text = ("性能优化已取消" if cancelled else "性能优化完成") + (
+            f"：{'、'.join(parts)}" if parts else ""
+        )
         if errors:
             text += "\n" + "\n".join(f"· {item}" for item in errors)
         self._finish_success(text, errors)
@@ -700,6 +741,9 @@ class OptimizeDialog(StyledDialog):
             self._closing = True
             self._set_progress(-1, "正在取消并清理任务，请稍候…")
             return
+        if self._plan_worker is not None:
+            # 方案构建没有副作用，直接关窗，结果回来时会被忽略。
+            self._closing = True
         super().reject()
 
     def closeEvent(self, event) -> None:
@@ -707,4 +751,6 @@ class OptimizeDialog(StyledDialog):
             event.ignore()
             self.reject()
             return
+        if self._plan_worker is not None:
+            self._closing = True
         super().closeEvent(event)

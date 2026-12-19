@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -191,6 +192,61 @@ class OptimizeInstallerTests(unittest.TestCase):
         self.assertEqual(installer.installed[0].slug, "modernfix-mvus")
         self.assertEqual(installer.installed[0].project_id, "FF0011")
         self.assertEqual(installer.errors, [])
+
+
+class ApplyOptimizationProgressTests(unittest.TestCase):
+    """只勾内存/JVM 时也要有中间进度和明确的完成提示。"""
+
+    def setUp(self) -> None:
+        self._temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temp.cleanup)
+        self.root = Path(self._temp.name) / "versions" / "1.21.11"
+        self.root.mkdir(parents=True)
+        self.context = LoaderContext(
+            version_id="1.21.11-Fabric 0.19.5",
+            launch_id="1.21.11-Fabric 0.19.5",
+            mc_version="1.21.11",
+            loader="Fabric",
+            loader_key="fabric",
+            game_dir=self.root,
+            mods_dir=self.root / "mods",
+            resourcepacks_dir=self.root / "resourcepacks",
+            shaderpacks_dir=self.root / "shaderpacks",
+            options_path=self.root / "options.txt",
+        )
+
+    def _config(self):
+        return SimpleNamespace(
+            version_memory={},
+            version_jvm_args={},
+            memory_mb=2048,
+            jvm_args="",
+            save=lambda: None,
+        )
+
+    def test_settings_only_reports_specific_completion(self) -> None:
+        from darkitten.optimize import apply_optimization
+
+        plan = SimpleNamespace(
+            context=self.context,
+            recommended_memory_mb=4096,
+            recommended_jvm_args="-Xmx4G -XX:+UseG1GC",
+            has_loader=True,
+            missing=[],
+        )
+        events: list[tuple[int, str]] = []
+        result = apply_optimization(
+            plan,
+            self._config(),
+            install_mods=False,
+            progress_cb=lambda p, m: events.append((p, m)),
+        )
+        messages = [message for _percent, message in events]
+        self.assertTrue(any("正在写入推荐内存" in item for item in messages))
+        self.assertIn("内存与 JVM 参数已写入，重启游戏后生效", messages)
+        self.assertEqual(messages[-1], "内存与 JVM 参数已应用，重启游戏后生效")
+        self.assertEqual(result.memory_mb, 4096)
+        self.assertEqual(result.jvm_args, "-Xmx4G -XX:+UseG1GC")
 
 
 if __name__ == "__main__":

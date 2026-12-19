@@ -210,7 +210,10 @@ class ServerApplyRestoreTests(unittest.TestCase):
         self._patch_network()
         plan = build_server_plan(self.info, total_ram_mb=16384)
         plan.missing = [mod for mod in plan.missing if mod.slug == "ferrite-core"]
-        result = apply_server_optimization(plan)
+        events: list[tuple[int, str]] = []
+        result = apply_server_optimization(
+            plan, progress_cb=lambda p, m: events.append((p, m))
+        )
 
         self.assertEqual(result.errors, [])
         self.assertEqual(len(result.installed), 1)
@@ -219,11 +222,30 @@ class ServerApplyRestoreTests(unittest.TestCase):
         self.assertEqual(result.memory_mb, plan.recommended_memory_mb)
         self.assertEqual(result.jvm_args, SERVER_JVM_ARGS)
 
+        messages = [message for _percent, message in events]
+        self.assertTrue(any("正在写入推荐内存" in item for item in messages))
+        self.assertTrue(
+            any("正在写入推荐服务端 JVM 参数" in item for item in messages)
+        )
+        self.assertEqual(messages[-1], "服务端优化完成")
+
         saved = load_server("test-server")
         self.assertIsNotNone(saved)
         self.assertEqual(saved.memory_mb, plan.recommended_memory_mb)
         self.assertEqual(saved.jvm_args, SERVER_JVM_ARGS)
         self.assertTrue(state_summary(saved))
+
+    def test_apply_settings_only_reports_specific_completion(self) -> None:
+        plan = build_server_plan(self.info, total_ram_mb=16384)
+        events: list[tuple[int, str]] = []
+        apply_server_optimization(
+            plan,
+            install_mods=False,
+            progress_cb=lambda p, m: events.append((p, m)),
+        )
+        messages = [message for _percent, message in events]
+        self.assertIn("内存与 JVM 参数已写入，重启服务端后生效", messages)
+        self.assertEqual(messages[-1], "内存与 JVM 参数已应用，重启服务端后生效")
 
     def test_restore_brings_back_settings_and_moves_jar(self) -> None:
         self._patch_network()

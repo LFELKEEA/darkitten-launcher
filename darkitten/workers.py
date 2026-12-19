@@ -3069,6 +3069,28 @@ class SakuraRoomWorker(QObject):
             self.failed.emit(str(exc))
 
 
+class PlanWorker(QObject):
+    """在后台构建优化方案，硬件探测和目录扫描不阻塞对话框。"""
+
+    finished = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, builder, parent=None) -> None:
+        super().__init__(parent)
+        self._builder = builder
+
+    def start(self) -> None:
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self) -> None:
+        try:
+            payload = self._builder()
+        except Exception as exc:
+            self.failed.emit(str(exc))
+            return
+        self.finished.emit(payload)
+
+
 class OptimizeWorker(QObject):
     """一键性能优化：写入版本级内存参数并安装优化 Mod。"""
 

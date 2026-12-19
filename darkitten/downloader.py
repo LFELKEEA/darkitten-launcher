@@ -907,6 +907,7 @@ def _run_dynamic_segments(
     timeout: float,
     meta_cb: Callable[[dict[int, list[int]]], None],
     threads: int,
+    attempts: int = 0,
 ) -> dict[int, list[int]]:
     """动态分片调度：空闲线程从剩余量最大的分片尾部切走 40%。
 
@@ -1006,6 +1007,7 @@ def _run_dynamic_segments(
                     task.end,
                     ended,
                     make_on_bytes(task),
+                    attempts=attempts,
                     guard=guard,
                     timeout=timeout,
                     preferred=task.index,
@@ -1174,6 +1176,7 @@ def _download_to_file_impl(
     probe: bool | None = None,
     timeout: float | None = None,
     guard: _DownloadGuard | None = None,
+    attempts: int | None = None,
 ) -> int:
     """下载到目标文件，支持多连接分段、跨会话续传、取消与 SHA1 校验。
 
@@ -1336,6 +1339,7 @@ def _download_to_file_impl(
                         # 断点恢复时区间可能达到 MAX_SEGMENTS，工作线程与
                         # 分段上限保持一致，用户选了 64 线程就真给 64。
                         threads=min(len(ranges), MAX_SEGMENTS),
+                        attempts=attempts or 0,
                     )
                     ranges = [
                         (index, pair[0], pair[1])
@@ -1354,6 +1358,7 @@ def _download_to_file_impl(
                                 end,
                                 cancel_event,
                                 report,
+                                attempts=attempts or 0,
                                 guard=guard,
                                 timeout=timeout,
                                 preferred=index,
@@ -1439,6 +1444,7 @@ def _download_to_file_impl(
                 total,
                 cancel_event,
                 report,
+                attempts=attempts or 0,
                 guard=guard,
                 timeout=timeout,
             )
@@ -1480,12 +1486,16 @@ def download_to_file(
     probe: bool | None = None,
     timeout: float | None = None,
     stall_timeout: float | None = None,
+    attempts: int | None = None,
 ) -> int:
     """下载到目标文件，带取消看门狗与长时间无数据保护。
 
     urls 传入同一文件的镜像线路列表时，分段线程会在各线路之间轮转，
     相当于 PCL2 的「同一文件多下载源」；url 作为断点续传的身份标识
     保持不变。
+
+    attempts 限定每条候选线路的重试次数；调用方在外部按线路逐个尝试
+    时传 1，避免同一条死线路被反复重试拖长时间。
     """
     cancel_event = cancel_event or threading.Event()
     # 首次下载前确认一次网络档位；后续调用直接用缓存结果，不会反复测速。
@@ -1507,6 +1517,7 @@ def download_to_file(
             probe=probe,
             timeout=timeout,
             guard=guard,
+            attempts=attempts,
         )
     finally:
         guard.stop()
