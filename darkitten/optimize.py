@@ -674,6 +674,38 @@ class _ModInstaller:
                 return exact + [item for item in versions if item not in exact]
         return versions
 
+    def _search_fallback(
+        self, title: str
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
+        """官方 slug 没有适配版本时，复用模组页的按名称搜索找兼容项目。
+
+        Modrinth 上有些项目在新版本由分支维护（例如 ModernFix 与
+        ModernFix-mVUS）。优化目录只写官方 slug 时，直接查 project/version
+        会得到空列表；这里走 mod_install 的同一套搜索逻辑，让优化安装和
+        模组页搜索结果保持一致。
+        """
+        title = str(title or "").strip()
+        if not title:
+            return None
+        from .mod_install import resolve_mod_project
+
+        found = resolve_mod_project(
+            title,
+            game_version=self.context.mc_version,
+            loader=self.context.loader,
+        )
+        if found is None:
+            return None
+        version, slug = found
+        project_id = str(version.get("project_id") or slug or "").strip()
+        if not project_id:
+            return None
+        try:
+            project = modrinth.fetch_project(project_id)
+        except Exception:
+            return None
+        return project, [version]
+
     def install_project(
         self,
         ident: str,
@@ -691,32 +723,60 @@ class _ModInstaller:
         if self._count >= self._limit:
             self._error("依赖数量超过上限，已停止继续安装前置 Mod")
             return None
+        project: dict[str, Any] | None = None
+        lookup_error: Exception | None = None
         try:
             project = modrinth.fetch_project(ident)
         except Exception as exc:
-            self._error(f"{title or ident} 查询失败：{exc}")
+            lookup_error = exc
+
+        searched_versions: list[dict[str, Any]] | None = None
+        if project is None and title:
+            fallback = self._search_fallback(title)
+            if fallback is not None:
+                project, searched_versions = fallback
+
+        if project is None:
+            self._error(f"{title or ident} 查询失败：{lookup_error}")
             return None
+
         slug = str(project.get("slug") or ident)
         name = str(title or project.get("title") or slug)
         # 先查重再登记：_mark 会把项目写进 known，写在前面会让每次安装都误判为“已安装”。
         if content_type == "mod" and self._project_known(project):
             self.progress(100, f"{name} 已安装")
             return None
-        self._mark(project)
 
-        try:
-            versions = self._pick_versions(
-                project, content_type, preferred_version_id
-            )
-        except Exception as exc:
-            self._error(f"{name} 版本列表读取失败：{exc}")
-            return None
+        if searched_versions is not None:
+            versions = searched_versions
+        else:
+            try:
+                versions = self._pick_versions(
+                    project, content_type, preferred_version_id
+                )
+            except Exception as exc:
+                self._error(f"{name} 版本列表读取失败：{exc}")
+                return None
+
+        if not versions and title and searched_versions is None:
+            # 官方项目没有当前加载器/版本的构建时，退回模组页同款按名称搜索。
+            fallback = self._search_fallback(title)
+            if fallback is not None:
+                project, versions = fallback
+                slug = str(project.get("slug") or ident)
+                name = str(title or project.get("title") or slug)
+                if content_type == "mod" and self._project_known(project):
+                    self.progress(100, f"{name} 已安装")
+                    return None
+
         if not versions:
             self._error(
                 f"{name} 没有适配 {self.context.loader_label} "
                 f"{self.context.mc_version} 的文件，已跳过"
             )
             return None
+
+        self._mark(project)
         version = versions[0]
         version_id = str(version.get("id") or "")
 

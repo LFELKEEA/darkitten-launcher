@@ -21,6 +21,16 @@ PROJECT = {
     "slug": "ferritecore",
     "title": "FerriteCore",
 }
+FORK_PROJECT = {
+    "id": "FF0011",
+    "slug": "modernfix-mvus",
+    "title": "ModernFix-mVUS",
+}
+FORK_VERSION = {
+    "id": "fork-version-1",
+    "project_id": "FF0011",
+    "files": [],
+}
 JAR_NAME = "ferritecore-8.2.0-fabric.jar"
 JAR_BYTES = b"fake-jar-content"
 JAR_SHA1 = hashlib.sha1(JAR_BYTES).hexdigest()
@@ -111,6 +121,12 @@ class OptimizeInstallerTests(unittest.TestCase):
     def test_missing_version_reports_skip(self) -> None:
         installer = _ModInstaller(self.context)
         patches = self._patch([])
+        patches.append(
+            mock.patch(
+                "darkitten.mod_install.resolve_mod_project",
+                return_value=None,
+            )
+        )
         for patch in patches:
             patch.start()
             self.addCleanup(patch.stop)
@@ -120,6 +136,61 @@ class OptimizeInstallerTests(unittest.TestCase):
         self.assertTrue(
             any("没有适配" in item and "ModernFix" in item for item in installer.errors)
         )
+
+    def test_official_project_without_version_falls_back_to_search(self) -> None:
+        installer = _ModInstaller(self.context)
+
+        def fake_fetch(ident):
+            if ident in ("modernfix", "AABBCC"):
+                return dict(PROJECT)
+            if ident in ("FF0011", "modernfix-mvus"):
+                return dict(FORK_PROJECT)
+            raise RuntimeError(f"未知项目：{ident}")
+
+        def fake_download(version, target_dir, **kwargs):
+            path = Path(target_dir) / JAR_NAME
+            path.write_bytes(JAR_BYTES)
+            return path
+
+        patches = [
+            mock.patch(
+                "darkitten.optimize.modrinth.fetch_project",
+                side_effect=fake_fetch,
+            ),
+            mock.patch(
+                "darkitten.optimize.modrinth.fetch_mod_versions",
+                return_value=[],
+            ),
+            mock.patch(
+                "darkitten.mod_install.resolve_mod_project",
+                return_value=(dict(FORK_VERSION), "modernfix-mvus"),
+            ),
+            mock.patch(
+                "darkitten.optimize.modrinth.download_mod_file",
+                side_effect=fake_download,
+            ),
+            mock.patch(
+                "darkitten.optimize.modrinth.primary_file",
+                return_value={
+                    "filename": JAR_NAME,
+                    "hashes": {"sha1": JAR_SHA1},
+                },
+            ),
+            mock.patch(
+                "darkitten.optimize.modrinth.required_dependencies",
+                return_value=[],
+            ),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+        path = installer.install_project("modernfix", title="ModernFix")
+        self.assertIsNotNone(path)
+        self.assertEqual(len(installer.installed), 1)
+        self.assertEqual(installer.installed[0].slug, "modernfix-mvus")
+        self.assertEqual(installer.installed[0].project_id, "FF0011")
+        self.assertEqual(installer.errors, [])
 
 
 if __name__ == "__main__":
