@@ -1,4 +1,13 @@
 {
+  "1.27.18": [
+    "修复 NeoForge 1.21.1 的游戏优化把 Canary 当成缺失 Mod：Canary 只有 Forge 构建，且只发布到 1.20.4，NeoForge 目录里已经移除；不会再出现「提示缺失但安装不了、搜索也搜不到」的条目。",
+    "Forge 与 NeoForge 的优化目录拆成两张表，并按 Modrinth 实际发布记录标注可用版本区间：Embeddium、FerriteCore、ModernFix 的 Forge 上限，ImmediatelyFast 的 1.21.4 上限，Radium / Saturn / Canary 的区间等，目录只列出真正能下载的项。",
+    "同一时间只计划一个渲染优化：OptiFine、Sodium、Embeddium 三选一，已经装有其中任意一个时不会再装另一个；检测到 OptiFine 会跳过 Sodium / Embeddium 并给出提示，避免渲染冲突。",
+    "新增服务端一键性能优化：服务端详情页工具栏的闪电按钮会推荐内存与 Aikar G1 JVM 参数，并按加载器安装服务端专用优化 Mod（Lithium、FerriteCore、ModernFix、Radium、Saturn、Ksyxis、Clumps 等）。Paper / Spigot 只调整内存与 JVM 参数，不会往 plugins 里塞 Mod。",
+    "服务端优化支持撤销：恢复优化前保存的内存与 JVM 参数，并把启动器安装的优化 Mod 移到服务端目录下的优化备份文件夹；手动改过内容的文件会被保留，不会覆盖或删除。",
+    "服务端启动命令支持自定义 JVM 参数，优化参数会在下次启动服务端时生效；服务端内置 Aikar G1 参数与客户端参数分开，不复用客户端的长停顿配置。",
+    "已逐项核对 Fabric / Forge / NeoForge 优化目录在对应 MC 版本的 Modrinth 版本与下载文件，并新增 21 项回归测试（目录版本过滤、渲染器互斥、服务端内存推荐、JVM 参数拼装、服务端应用与撤销），全量 740 项测试通过。版本号更新到 1.27.18。"
+  ],
   "1.27.17": [
     "游戏优化安装改为复用模组页同款按名称搜索：先查目录里的官方项目，官方项目没有当前加载器/游戏版本的构建时，自动用搜索找一个真正适配的兼容项目。像 ModernFix 在 1.21.11 由 ModernFix-mVUS 分支维护的情况，不会再误报「没有适配」而跳过。",
     "搜索回退与模组页共用 mod_install.resolve_mod_project：同样的加载器、游戏版本过滤和标题匹配规则，不会凭猜测装一个名字相近但无关的 Mod。",

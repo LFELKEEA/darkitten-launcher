@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -111,6 +112,7 @@ class ServerInfo:
     loader_version: str = ""
     java_path: str = ""
     memory_mb: int = 4096
+    jvm_args: str = ""
     port: int = 25565
     online_mode: bool = False
     seed: str = ""
@@ -225,6 +227,7 @@ def load_server(folder: str) -> ServerInfo | None:
         info.memory_mb = max(512, min(65536, int(info.memory_mb or 4096)))
     except Exception:
         info.memory_mb = 4096
+    info.jvm_args = str(info.jvm_args or "").strip()[:2000]
     try:
         info.port = max(1, min(65535, int(info.port or 25565)))
     except Exception:
@@ -2186,9 +2189,14 @@ def build_server_command(info: ServerInfo, java_path: str = "") -> list[str]:
         java,
         f"-Xms{initial}M",
         f"-Xmx{memory}M",
-        "-Dfile.encoding=UTF-8",
-        "-Dterminal.jline=false",
     ]
+    extra = str(info.jvm_args or "").strip()
+    if extra:
+        try:
+            command.extend(shlex.split(extra))
+        except ValueError:
+            command.extend(extra.split())
+    command.extend(["-Dfile.encoding=UTF-8", "-Dterminal.jline=false"])
     if info.launch_kind == "args":
         target = info.launch_target
         if not target or not (info.path / target).exists():

@@ -227,6 +227,9 @@ class OptimizationMod:
     note: str
     group: str = ""
     tokens: tuple[str, ...] = ()
+    # 按 Modrinth 实际发布记录标注的可用区间；空表示不设限制。
+    mc_min: str = ""
+    mc_max: str = ""
 
     @property
     def is_renderer(self) -> bool:
@@ -272,9 +275,90 @@ _FORGE_MODS = (
     OptimizationMod(
         "embeddium",
         "Embeddium",
-        "Forge / NeoForge 端的 Sodium 移植，重写渲染管线提升帧率。",
+        "Forge 端的 Sodium 移植，重写渲染管线提升帧率。",
         group="renderer",
         tokens=("embeddium",),
+        mc_max="1.20.2",
+    ),
+    OptimizationMod(
+        "ferrite-core",
+        "FerriteCore",
+        "降低模型与方块状态的内存占用。",
+        tokens=("ferrite",),
+        mc_max="1.20.1",
+    ),
+    OptimizationMod(
+        "modernfix",
+        "ModernFix",
+        "加快启动并处理部分内存泄漏。",
+        tokens=("modernfix",),
+        mc_max="1.20.2",
+    ),
+    OptimizationMod(
+        "immediatelyfast",
+        "ImmediatelyFast",
+        "优化界面与实体渲染提交路径。",
+        tokens=("immediatelyfast",),
+        mc_max="1.21.4",
+    ),
+    OptimizationMod(
+        "entityculling",
+        "Entity Culling",
+        "跳过视野外实体的渲染计算。",
+        tokens=("entityculling", "entitycull"),
+    ),
+    OptimizationMod(
+        "canary",
+        "Canary",
+        "Forge 端的逻辑刻优化，减少不必要的方块与实体更新。",
+        tokens=("canary",),
+        mc_max="1.20.4",
+    ),
+    OptimizationMod(
+        "radium",
+        "Radium",
+        "Lithium 的 Forge 移植，优化游戏逻辑刻。",
+        tokens=("radium",),
+        mc_min="1.20",
+        mc_max="1.20.1",
+    ),
+    OptimizationMod(
+        "saturn",
+        "Saturn",
+        "降低内存占用与分配压力。",
+        tokens=("saturn",),
+        mc_max="1.20.6",
+    ),
+    OptimizationMod(
+        "ksyxis",
+        "Ksyxis",
+        "加速世界加载，减少启动时的区块开销。",
+        tokens=("ksyxis",),
+    ),
+    OptimizationMod(
+        "clumps",
+        "Clumps",
+        "合并经验球，降低大量掉落物时的实体开销。",
+        tokens=("clumps",),
+    ),
+)
+
+_NEOFORGE_MODS = (
+    OptimizationMod(
+        "embeddium",
+        "Embeddium",
+        "NeoForge 端的 Sodium 移植，重写渲染管线提升帧率。",
+        group="renderer",
+        tokens=("embeddium",),
+        mc_max="1.21.4",
+    ),
+    OptimizationMod(
+        "sodium",
+        "Sodium",
+        "NeoForge 新版由 Sodium 官方接续渲染优化，大幅提升帧率。",
+        group="renderer",
+        tokens=("sodium",),
+        mc_min="1.21.1",
     ),
     OptimizationMod(
         "ferrite-core",
@@ -285,7 +369,7 @@ _FORGE_MODS = (
     OptimizationMod(
         "modernfix",
         "ModernFix",
-        "加快启动并处理部分内存泄漏。",
+        "加快启动并处理部分内存泄漏；新版由社区分支接续。",
         tokens=("modernfix",),
     ),
     OptimizationMod(
@@ -301,26 +385,76 @@ _FORGE_MODS = (
         tokens=("entityculling", "entitycull"),
     ),
     OptimizationMod(
-        "canary",
-        "Canary",
-        "Forge / NeoForge 端的逻辑刻优化，减少不必要的方块与实体更新。",
-        tokens=("canary",),
+        "radium",
+        "Radium",
+        "Lithium 的 NeoForge 移植，优化游戏逻辑刻。",
+        tokens=("radium",),
+        mc_max="1.21.1",
+    ),
+    OptimizationMod(
+        "saturn",
+        "Saturn",
+        "降低内存占用与分配压力。",
+        tokens=("saturn",),
+        mc_min="1.21.1",
+        mc_max="1.21.1",
+    ),
+    OptimizationMod(
+        "ksyxis",
+        "Ksyxis",
+        "加速世界加载，减少启动时的区块开销。",
+        tokens=("ksyxis",),
+    ),
+    OptimizationMod(
+        "clumps",
+        "Clumps",
+        "合并经验球，降低大量掉落物时的实体开销。",
+        tokens=("clumps",),
     ),
 )
 
 CATALOG: dict[str, tuple[OptimizationMod, ...]] = {
     "fabric": _FABRIC_MODS,
     "quilt": _FABRIC_MODS,
-    "neoforge": _FORGE_MODS,
+    "neoforge": _NEOFORGE_MODS,
     "forge": _FORGE_MODS,
     "": (),
 }
 
 
-def catalog_for(loader: str) -> tuple[OptimizationMod, ...]:
+def _mc_tuple(value: str) -> tuple[int, ...] | None:
+    """把 1.21.1 / 26.1 这类版本号转成可比较的元组；快照返回 None。"""
+    match = re.match(r"^\s*(\d+(?:\.\d+)+)", str(value or ""))
+    if not match:
+        return None
+    try:
+        return tuple(int(part) for part in match.group(1).split("."))
+    except ValueError:
+        return None
+
+
+def mc_in_range(mc_version: str, mod: OptimizationMod) -> bool:
+    current = _mc_tuple(mc_version)
+    if current is None:
+        return True
+    if mod.mc_min:
+        low = _mc_tuple(mod.mc_min)
+        if low is not None and current < low:
+            return False
+    if mod.mc_max:
+        high = _mc_tuple(mod.mc_max)
+        if high is not None and current > high:
+            return False
+    return True
+
+
+def catalog_for(loader: str, mc_version: str = "") -> tuple[OptimizationMod, ...]:
     from .game_context import loader_key
 
-    return CATALOG.get(loader_key(loader), ())
+    mods = CATALOG.get(loader_key(loader), ())
+    if not mc_version:
+        return mods
+    return tuple(mod for mod in mods if mc_in_range(mc_version, mod))
 
 
 def is_optifine_installed(mods_dir: Path) -> bool:
@@ -418,7 +552,7 @@ def build_optimization_plan(
     context = resolve_context(version_id, versions, config)
     mods = enabled_mod_files(context.mods_dir)
     optifine = is_optifine_installed(context.mods_dir)
-    catalog = catalog_for(context.loader)
+    catalog = catalog_for(context.loader, context.mc_version)
     present, _files = _present_mods(context.mods_dir, catalog)
 
     warnings: list[str] = []
@@ -428,18 +562,37 @@ def build_optimization_plan(
         warnings.append(f"{context.loader_label} 暂未提供自动优化 Mod。")
 
     missing: list[OptimizationMod] = []
+    # 同一时间只装一个渲染优化：OptiFine、Sodium、Embeddium 三选一。
+    renderer_present = any(item.is_renderer for item in present)
+    renderer_planned = False
+    optifine_warned = False
     for mod in catalog:
         if mod in present:
             continue
-        if mod.is_renderer and optifine:
-            warnings.append("检测到 OptiFine，已跳过 Sodium/Embeddium 渲染优化，避免冲突。")
-            continue
+        if mod.is_renderer:
+            if optifine:
+                if not optifine_warned:
+                    warnings.append(
+                        "检测到 OptiFine，已跳过 Sodium/Embeddium 渲染优化，避免冲突。"
+                    )
+                    optifine_warned = True
+                continue
+            if renderer_present or renderer_planned:
+                continue
+            renderer_planned = True
         missing.append(mod)
 
     if optifine:
         warnings.append("OptiFine 与部分优化 Mod 可能冲突；启动器不会卸载或改动 OptiFine。")
     if context.loader_key == "forge" and missing:
-        warnings.append("Forge 的优化 Mod 适配版本较少，安装时会自动跳过不兼容项。")
+        current = _mc_tuple(context.mc_version)
+        if current is not None and current >= (1, 21):
+            warnings.append(
+                "Forge 1.21 之后可用的优化 Mod 很少，已按实际适配版本过滤；"
+                "如果追求完整优化，建议改用 NeoForge。"
+            )
+        else:
+            warnings.append("Forge 的优化 Mod 适配版本较少，安装时会自动跳过不兼容项。")
 
     total = int(total_ram_mb or system_memory_mb())
     gpu_list = list(gpus if gpus is not None else detect_gpus())

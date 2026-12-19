@@ -777,6 +777,15 @@ class ServerPage(QWidget):
         titles.addWidget(self.path_label)
         header.addLayout(titles, 1)
 
+        self.optimize_btn = icon_button(
+            "bolt",
+            "服务端性能优化：推荐内存、Aikar G1 JVM 参数与优化插件/Mod",
+            size=32,
+            icon_size=16,
+        )
+        self.optimize_btn.clicked.connect(self.open_server_optimize)
+        header.addWidget(self.optimize_btn)
+
         self.folder_btn = icon_button("folder", "打开服务端文件夹", size=32, icon_size=16)
         self.folder_btn.clicked.connect(self._open_server_folder)
         header.addWidget(self.folder_btn)
@@ -3414,6 +3423,26 @@ class ServerPage(QWidget):
         info = self._current_info()
         if info is not None:
             self.main.open_path(info.path)
+
+    # ------------------------------------------------------------------
+    # 服务端性能优化
+
+    def is_server_running(self, folder: str) -> bool:
+        return bool(folder) and folder in self._processes
+
+    def open_server_optimize(self) -> None:
+        from ..server_optimize_dialog import ServerOptimizeDialog
+
+        info = self._current_info()
+        if info is None:
+            self.toast("请先选择一个服务端", "info")
+            return
+        dialog = ServerOptimizeDialog(
+            self.main,
+            info,
+            running=self.is_server_running(info.folder),
+        )
+        dialog.exec()
 
     # ------------------------------------------------------------------
     # 重新安装

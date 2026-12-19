@@ -3175,6 +3175,56 @@ class GraphicsWorker(QObject):
         self.finished.emit(True, message, result)
 
 
+class ServerOptimizeWorker(QObject):
+    """服务端一键优化：推荐内存、JVM 参数与服务端优化 Mod。"""
+
+    progress = Signal(int, str)
+    finished = Signal(bool, str, object)
+
+    def __init__(
+        self,
+        plan,
+        *,
+        install_mods: bool = True,
+        apply_memory: bool = True,
+        apply_jvm: bool = True,
+        threads: int = 8,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.plan = plan
+        self.install_mods = install_mods
+        self.apply_memory = apply_memory
+        self.apply_jvm = apply_jvm
+        self.threads = threads
+        self.cancel_event = threading.Event()
+
+    def start(self) -> None:
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+
+    def _run(self) -> None:
+        try:
+            from .server_optimize import apply_server_optimization
+
+            result = apply_server_optimization(
+                self.plan,
+                install_mods=self.install_mods,
+                apply_memory=self.apply_memory,
+                apply_jvm=self.apply_jvm,
+                threads=self.threads,
+                progress_cb=lambda p, m: self.progress.emit(p, m),
+                cancel_event=self.cancel_event,
+            )
+        except Exception as exc:
+            self.finished.emit(False, str(exc), None)
+            return
+        message = "服务端优化已取消" if result.cancelled else "服务端优化完成"
+        self.finished.emit(True, message, result)
+
+
 class RoomInviteWorker(QObject):
     """在后台整理房主 Mod 清单，避免复制邀请卡时卡住界面。"""
 
