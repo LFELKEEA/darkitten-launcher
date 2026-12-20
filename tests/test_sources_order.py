@@ -82,6 +82,29 @@ class OrderTests(unittest.TestCase):
             sources.order_sources("official"), ["official", "bmclapi"]
         )
 
+    def test_429_uses_short_backoff_without_circuit_break(self) -> None:
+        self._write(400, 80)
+        before = time.time()
+        sources.report_failure(
+            "https://bmclapi2.bangbang93.com/assets/aa/aa",
+            "HTTP Error 429: Too Many Requests",
+        )
+        state = json.loads(self.path.read_text(encoding="utf-8"))
+        entry = state["sources"]["bmclapi"]
+        # 429 只退避一分钟：不累加失败次数，也不把源判成不可用。
+        self.assertEqual(entry.get("failures"), 0)
+        self.assertIsNot(entry.get("ok"), False)
+        blocked_until = float(entry.get("blocked_until") or 0)
+        self.assertGreater(blocked_until, before)
+        self.assertLessEqual(
+            blocked_until,
+            before + sources.RATE_LIMIT_COOLDOWN + 5,
+        )
+        # 临时退避期内排在官方后面兜底，而不是 5 分钟熔断。
+        self.assertEqual(
+            sources.order_sources("auto"), ["official", "bmclapi"]
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

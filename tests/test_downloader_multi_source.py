@@ -262,5 +262,53 @@ class MultiSourceTests(unittest.TestCase):
         )
 
 
+class _FakeSocket:
+    def __init__(self) -> None:
+        self.shutdown_calls: list[int] = []
+        self.closed = False
+
+    def shutdown(self, how: int) -> None:
+        self.shutdown_calls.append(how)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeFp:
+    def __init__(self, sock: _FakeSocket) -> None:
+        self._sock = sock
+
+
+class _ProxyResponse:
+    """模拟走系统代理时的 urllib 原生响应：没有 abort()。"""
+
+    def __init__(self, sock: _FakeSocket) -> None:
+        self.fp = _FakeFp(sock)
+        self.close_called = False
+
+    def close(self) -> None:
+        self.close_called = True
+
+
+class ProxyAbortTests(unittest.TestCase):
+    def test_abort_shuts_down_socket_for_proxy_response(self) -> None:
+        sock = _FakeSocket()
+        response = _ProxyResponse(sock)
+        guard = downloader._DownloadGuard(threading.Event(), stall_timeout=60)
+        self.addCleanup(guard.stop)
+        guarded = downloader._GuardedResponse(response, guard)
+
+        guarded.abort()
+
+        self.assertEqual(sock.shutdown_calls, [socket.SHUT_RDWR])
+        self.assertTrue(sock.closed)
+        # 先断 socket 才能打断阻塞中的 recv；不能只调 close。
+        self.assertFalse(response.close_called)
+
+    def test_response_socket_returns_none_when_not_found(self) -> None:
+        self.assertIsNone(downloader._response_socket(object()))
+        self.assertIsNone(downloader._response_socket(None))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -29,6 +29,9 @@ HEALTH_TTL = 10 * 60
 PROBE_TIMEOUT = 2.5
 FAILURE_THRESHOLD = 2
 FAILURE_COOLDOWN = 5 * 60
+# 429 表示线路可达但被限流，只短暂退避；若按普通失败熔断 5 分钟，
+# BMCLAPI 一次并发高峰就会把镜像整段时间排除掉。
+RATE_LIMIT_COOLDOWN = 60
 USER_AGENT = f"DarkittenLauncher/{APP_VERSION} (sources)"
 
 _lock = threading.RLock()
@@ -282,12 +285,30 @@ def report_failure(url: str, error: object = "") -> None:
     message = str(error or "")
     # 校验失败、取消、磁盘空间不足不是线路问题，不能误熔断。
     ignored = ("SHA1", "校验", "取消", "cancel", "空间", "No space")
-    if any(token.lower() in message.lower() for token in ignored):
+    lowered = message.lower()
+    if any(token.lower() in lowered for token in ignored):
         return
     now = time.time()
+    rate_limited = (
+        "too many requests" in lowered
+        or "http error 429" in lowered
+        or "请求过于频繁" in message
+        or "限流" in message
+    )
     with _lock:
         state = _read_state()
         entry = _entry(state, source)
+        if rate_limited:
+            # 不累加失败计数，也不把源标记为不可用：退避一分钟后
+            # 仍可正常参与排序与逐文件选择。
+            entry["checked_at"] = now
+            entry["last_error"] = message[:200]
+            entry["blocked_until"] = max(
+                float(entry.get("blocked_until") or 0),
+                now + RATE_LIMIT_COOLDOWN,
+            )
+            _write_state(state)
+            return
         failures = int(entry.get("failures") or 0) + 1
         entry["failures"] = failures
         entry["checked_at"] = now

@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .config import APP_DIR
+from .config import APP_DIR, APP_VERSION
 from .game_ids import Entry
 
 CACHE_DIR = APP_DIR / "cache" / "game_catalog"
@@ -41,7 +41,10 @@ _REGISTRY_FILES = (
     ("biomes", "biomes.json"),
 )
 
-_USER_AGENT = "DarkittenLauncher/1.14 (+https://lfelkeea.github.io/darkitten-launcher/)"
+_USER_AGENT = (
+    f"DarkittenLauncher/{APP_VERSION} "
+    "(+https://lfelkeea.github.io/darkitten-launcher/)"
+)
 
 
 @dataclass(frozen=True)

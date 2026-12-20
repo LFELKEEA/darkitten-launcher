@@ -248,10 +248,12 @@ def install_hits(
     progress_cb: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
 ) -> InstallReport:
-    """安装搜索结果里勾选的项目；每个项目自动带一层必需前置。
+    """安装搜索结果里勾选的项目；Mod 会自动带一层必需前置。
 
-    多个项目并行安装（并发数随网络档位变化），共享前置只下载一次；
-    进度按完成个数聚合，且只前进不后退。报告内容仍按勾选顺序排列。
+    插件不自动装前置：服务端插件的前置通常由服主按服务端情况统一
+    管理，自动下载反而容易放错目录。Mod 的共享前置只下载一次。
+    多个项目并行安装（并发数随网络档位变化），进度按完成个数聚合，
+    且只前进不后退。报告内容仍按勾选顺序排列。
     """
     progress = progress_cb or (lambda percent, message: None)
     report = InstallReport()

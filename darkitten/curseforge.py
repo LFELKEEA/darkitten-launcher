@@ -23,6 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 
+from .config import APP_VERSION
 from .downloader import DownloadCancelled, download_to_file, http_open
 
 CURSEFORGE_API = "https://api.curseforge.com/v1"
@@ -207,7 +208,7 @@ def _request_json(
             "Accept": "application/json",
             # MCIM 镜像的带宽有限，gzip 能把搜索结果从十几秒压到两秒左右。
             "Accept-Encoding": "gzip, deflate",
-            "User-Agent": "DarkittenLauncher CurseForge/1.9",
+            "User-Agent": f"DarkittenLauncher/{APP_VERSION} CurseForge",
         }
         request_headers.update(headers)
         for attempt in range(2):

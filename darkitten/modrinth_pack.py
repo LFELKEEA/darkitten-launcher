@@ -858,6 +858,9 @@ def import_modrinth_pack(
                 size=item.size,
                 label=item.path,
                 fallback=fallback,
+                # 官方 CDN 与镜像线路交给下载器轮转：某条线路中断时
+                # 已下载的分段仍可复用，不必整文件从头再来。
+                parallel_urls=True,
             )
         )
 

@@ -122,13 +122,14 @@ class DownloadModFileTests(unittest.TestCase):
             modrinth.download_mod_file(_version(), self.mods_dir)
         self.assertEqual(self.dest.read_bytes(), PAYLOAD)
 
-    def test_first_failure_retries_with_single_connection(self) -> None:
+    def test_definitive_failure_switches_to_mirror_single_stream(self) -> None:
         calls: list[dict] = []
 
         def fake_download(url, dest, **kwargs):
             calls.append({"url": url, **kwargs})
-            if len(calls) == 1:
-                raise TransferError("连接被重置")
+            if "cdn.modrinth.com" in url:
+                # 403 是确定性错误，原路重试没有意义。
+                raise TransferError("HTTP Error 403: Forbidden")
             Path(dest).write_bytes(PAYLOAD)
             return len(PAYLOAD)
 
@@ -148,16 +149,44 @@ class DownloadModFileTests(unittest.TestCase):
         self.assertEqual(calls[0]["attempts"], 1)
         self.assertEqual(calls[1]["attempts"], 1)
 
+    def test_official_transient_failure_retries_same_url_once(self) -> None:
+        calls: list[dict] = []
+
+        def fake_download(url, dest, **kwargs):
+            calls.append({"url": url, **kwargs})
+            if len(calls) == 1:
+                raise TransferError("连接被重置")
+            Path(dest).write_bytes(PAYLOAD)
+            return len(PAYLOAD)
+
+        with mock.patch.object(
+            modrinth, "_TRANSIENT_RETRY_DELAY", 0
+        ), mock.patch.object(
+            modrinth, "download_to_file", side_effect=fake_download
+        ):
+            path = modrinth.download_mod_file(
+                _version(size=32 * 1024 * 1024), self.mods_dir
+            )
+        self.assertEqual(path, self.dest)
+        self.assertEqual(len(calls), 2)
+        # 官方的瞬时错误先原路重试一次，不急着换镜像。
+        self.assertEqual(calls[0]["url"], calls[1]["url"])
+        self.assertIn("cdn.modrinth.com", calls[1]["url"])
+        self.assertEqual(calls[1]["connections"], 4)
+
     def test_all_routes_failure_reports_hosts(self) -> None:
         def fail_download(url, dest, **kwargs):
             raise TransferError("连接超时")
 
         with mock.patch.object(
+            modrinth, "_TRANSIENT_RETRY_DELAY", 0
+        ), mock.patch.object(
             modrinth, "download_to_file", side_effect=fail_download
         ) as download:
             with self.assertRaises(modrinth.ModrinthError) as ctx:
                 modrinth.download_mod_file(_version(), self.mods_dir)
-        self.assertEqual(download.call_count, 3)
+        # 两个官方 CDN 各原路重试一次，镜像只试一次。
+        self.assertEqual(download.call_count, 5)
         message = str(ctx.exception)
         self.assertIn("cdn.modrinth.com", message)
         self.assertIn("mod.mcimirror.top", message)
@@ -184,6 +213,8 @@ class DownloadModFileTests(unittest.TestCase):
             return len(PAYLOAD)
 
         with mock.patch.object(
+            modrinth, "_TRANSIENT_RETRY_DELAY", 0
+        ), mock.patch.object(
             modrinth, "download_to_file", side_effect=fake_download
         ):
             for _ in range(2):

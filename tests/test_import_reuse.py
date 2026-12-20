@@ -10,15 +10,17 @@ import time
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from darkitten import net_tune  # noqa: E402
+from darkitten import downloader, net_tune  # noqa: E402
 from darkitten.downloader import (  # noqa: E402
     BatchDownload,
     DownloadCancelled,
+    TransferError,
     download_batch,
 )
 from darkitten.modrinth_pack import (  # noqa: E402
@@ -317,6 +319,141 @@ class BatchStallTests(unittest.TestCase):
         self.assertEqual(downloaded, 3)
         self.assertEqual(failures, [])
         self.assertEqual(started, ["known-big.bin", "unknown-a.bin", "unknown-c.bin"])
+
+
+class BatchRetryTests(unittest.TestCase):
+    """首轮少量失败自动再试一轮，失败过多则直接返回。"""
+
+    def setUp(self) -> None:
+        _reset_net()
+        self._temp = tempfile.TemporaryDirectory()
+        self.root = Path(self._temp.name)
+
+    def tearDown(self) -> None:
+        self._temp.cleanup()
+
+    def test_failed_task_is_retried_once(self) -> None:
+        calls: list[str] = []
+
+        def fake_download(url, dest, **kwargs):
+            calls.append(url)
+            if len(calls) == 1:
+                raise RuntimeError("瞬时连接失败")
+            Path(dest).write_bytes(b"ok")
+            return 2
+
+        task = BatchDownload(
+            dest=self.root / "a.bin",
+            urls=["https://example/a.bin"],
+            size=2,
+            label="a.bin",
+        )
+        downloaded, failures = download_batch(
+            [task],
+            max_workers=1,
+            download_func=fake_download,
+            retry_delay=0,
+        )
+        self.assertEqual(downloaded, 1)
+        self.assertEqual(failures, [])
+        self.assertEqual(len(calls), 2)
+
+    def test_too_many_failures_skip_retry(self) -> None:
+        calls: list[str] = []
+
+        def always_fail(url, dest, **kwargs):
+            calls.append(url)
+            raise RuntimeError("连接失败")
+
+        tasks = [
+            BatchDownload(
+                dest=self.root / f"{index}.bin",
+                urls=[f"https://example/{index}.bin"],
+                size=2,
+                label=f"{index}.bin",
+            )
+            for index in range(5)
+        ]
+        downloaded, failures = download_batch(
+            tasks,
+            max_workers=5,
+            download_func=always_fail,
+            retry_delay=0,
+        )
+        self.assertEqual(downloaded, 0)
+        self.assertEqual(len(failures), 5)
+        # 失败数超过上限，不应再消耗一整轮重试。
+        self.assertEqual(len(calls), 5)
+
+    def test_parallel_urls_hands_mirrors_to_downloader(self) -> None:
+        calls: list[dict] = []
+
+        def fake_download(url, dest, **kwargs):
+            calls.append({"url": url, **kwargs})
+            Path(dest).write_bytes(b"ok")
+            return 2
+
+        task = BatchDownload(
+            dest=self.root / "a.bin",
+            urls=[
+                "https://official.example/a.bin",
+                "https://mirror.example/a.bin",
+            ],
+            size=2,
+            label="a.bin",
+            parallel_urls=True,
+        )
+        with mock.patch.object(
+            downloader, "download_to_file", side_effect=fake_download
+        ):
+            downloaded, failures = download_batch(
+                [task], max_workers=1, retry_delay=0
+            )
+        self.assertEqual(downloaded, 1)
+        self.assertEqual(failures, [])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["url"], "https://official.example/a.bin")
+        # 镜像作为 urls 交给下载器内部分段轮转，主 URL 保持断点身份。
+        self.assertEqual(
+            calls[0]["urls"], ["https://mirror.example/a.bin"]
+        )
+        self.assertFalse(calls[0]["record_failure"])
+
+
+class RecordFailureFlagTests(unittest.TestCase):
+    """批量下载失败不应把整体网络档位降级。"""
+
+    def setUp(self) -> None:
+        _reset_net()
+        self._temp = tempfile.TemporaryDirectory()
+        self.root = Path(self._temp.name)
+
+    def tearDown(self) -> None:
+        self._temp.cleanup()
+
+    def _failure_calls(self, record_failure: bool):
+        dest = self.root / f"flag-{record_failure}.bin"
+        with mock.patch.object(
+            downloader,
+            "_download_single",
+            side_effect=TransferError("模拟失败"),
+        ), mock.patch.object(
+            downloader.net_tune, "note_failure"
+        ) as note:
+            with self.assertRaises(TransferError):
+                downloader._download_to_file_impl(
+                    "https://example.invalid/a.bin",
+                    dest,
+                    connections=1,
+                    record_failure=record_failure,
+                )
+        return note
+
+    def test_default_records_failure(self) -> None:
+        self._failure_calls(True).assert_called_once()
+
+    def test_disabled_skips_profile_degrade(self) -> None:
+        self._failure_calls(False).assert_not_called()
 
 
 if __name__ == "__main__":

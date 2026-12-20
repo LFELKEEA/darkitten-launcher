@@ -375,6 +375,50 @@ def _note_route(candidate: str, ok: bool) -> None:
             _official_failures += 1
 
 
+_TRANSIENT_RETRY_DELAY = 0.8
+_TRANSIENT_MARKERS = (
+    "timed out",
+    "timeout",
+    "connection reset",
+    "connection aborted",
+    "connection refused",
+    "remote end closed",
+    "incompleteread",
+    "temporarily unavailable",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+    "too many requests",
+    "http error 429",
+    "http error 500",
+    "http error 502",
+    "http error 503",
+    "http error 504",
+    "连接超时",
+    "连接被重置",
+    "连接被中止",
+    "连接速度过低",
+    "部分数据",
+    "大小不一致",
+)
+
+
+def _transient_failure(exc: BaseException) -> bool:
+    """判断官方线路的错误是否值得原路重试一次。
+
+    只覆盖瞬时网络问题与 5xx/429；403/404、不支持 Range、SHA1 校验
+    失败这类确定性错误重试没有意义，直接换镜像更省时间。
+    """
+    text = str(exc).lower()
+    if any(marker in text for marker in _TRANSIENT_MARKERS):
+        return True
+    for attr in ("code", "status"):
+        code = getattr(exc, attr, None)
+        if isinstance(code, int) and (code == 429 or code >= 500):
+            return True
+    return False
+
+
 def download_candidates(url: str) -> list[str]:
     """为 Modrinth 文件地址生成候选线路，官方地址始终排第一。
 
@@ -497,38 +541,52 @@ def download_mod_file(
     for candidate in candidates:
         host = urllib.parse.urlsplit(candidate).hostname or candidate
         official = host.lower().endswith(MODRINTH_CDN_SUFFIX)
-        try:
-            download_to_file(
-                candidate,
-                dest,
-                sha1=sha1,
-                size=size,
-                cancel_event=cancel_event,
-                progress_cb=on_bytes,
-                # 官方 CDN 允许分段加速；镜像线路单流更稳。
-                connections=connections if official else 1,
-                # 每条线路只尝试一次：官方失败立即换镜像，不在同一条
-                # 死线路上反复重试，单文件的等待时间因此有上界。
-                attempts=1,
-                # Modrinth CDN 会间歇性长时间不吐数据；官方线路在正常
-                # 网络下 20 秒无数据即视为卡死，尽快切镜像；弱网镜像
-                # 仍按档位保持更长的耐心。
-                timeout=30,
-                stall_timeout=(
-                    min(net_tune.stall_timeout(), 20.0)
-                    if official
-                    else net_tune.stall_timeout()
-                ),
-            )
-        except DownloadCancelled:
-            raise
-        except Exception as exc:
-            _note_route(candidate, False)
-            errors.append(f"{host}：{exc}")
-            continue
-        _note_route(candidate, True)
-        progress(100, "下载完成")
-        return dest
+        # 官方 CDN 偶发 5xx / 连接重置，原路重试一次通常就能成功；
+        # 镜像线路只试一次，避免在死线路上反复等待。
+        max_tries = 2 if official else 1
+        for try_index in range(max_tries):
+            try:
+                download_to_file(
+                    candidate,
+                    dest,
+                    sha1=sha1,
+                    size=size,
+                    cancel_event=cancel_event,
+                    progress_cb=on_bytes,
+                    # 官方 CDN 允许分段加速；镜像线路单流更稳。
+                    connections=connections if official else 1,
+                    # 每条线路内最多两次（仅官方瞬时错误）；跨线路仍
+                    # 只走一轮，单文件的等待时间有上界。
+                    attempts=1,
+                    # Modrinth CDN 会间歇性长时间不吐数据；官方线路在
+                    # 正常网络下 20 秒无数据即视为卡死，尽快切镜像；
+                    # 弱网镜像仍按档位保持更长的耐心。
+                    timeout=30,
+                    stall_timeout=(
+                        min(net_tune.stall_timeout(), 20.0)
+                        if official
+                        else net_tune.stall_timeout()
+                    ),
+                )
+            except DownloadCancelled:
+                raise
+            except Exception as exc:
+                if (
+                    official
+                    and try_index + 1 < max_tries
+                    and _transient_failure(exc)
+                ):
+                    if cancel_event is not None:
+                        cancel_event.wait(_TRANSIENT_RETRY_DELAY)
+                    else:
+                        time.sleep(_TRANSIENT_RETRY_DELAY)
+                    continue
+                _note_route(candidate, False)
+                errors.append(f"{host}：{exc}")
+                break
+            _note_route(candidate, True)
+            progress(100, "下载完成")
+            return dest
     raise ModrinthError(
         "下载失败（已尝试官方与镜像线路）：" + "；".join(errors[-3:])
     )

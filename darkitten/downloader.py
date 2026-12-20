@@ -281,6 +281,29 @@ class _DownloadGuard:
                 pass
 
 
+def _response_socket(response, depth: int = 0):
+    """从 urllib / http.client 响应里找出底层 socket。
+
+    走系统代理时响应是 urllib 的原生对象，没有 abort()；看门狗只能
+    通过 shutdown 底层 socket 才能真正打断阻塞中的 recv。这里按
+    fp / raw / _sock 逐层查找，找不到就返回 None 交给上层回退。
+    """
+    if response is None or depth > 5:
+        return None
+    for name in ("_sock", "sock"):
+        sock = getattr(response, name, None)
+        if sock is not None and hasattr(sock, "shutdown"):
+            return sock
+    for name in ("fp", "_fp", "raw"):
+        child = getattr(response, name, None)
+        if child is None or child is response:
+            continue
+        found = _response_socket(child, depth + 1)
+        if found is not None:
+            return found
+    return None
+
+
 class _GuardedResponse:
     """给下载响应加一层代理，关闭时自动从看门狗注销。"""
 
@@ -344,6 +367,19 @@ class _GuardedResponse:
         abort = getattr(self._response, "abort", None)
         if callable(abort):
             abort()
+            return
+        # 系统代理走 urllib 原生响应，没有 abort()。先关底层 socket，
+        # 否则 close() 会等缓冲读锁，打断不了阻塞在 recv 上的工作线程。
+        sock = _response_socket(self._response)
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
             return
         try:
             self._response.close()
@@ -1177,6 +1213,7 @@ def _download_to_file_impl(
     timeout: float | None = None,
     guard: _DownloadGuard | None = None,
     attempts: int | None = None,
+    record_failure: bool = True,
 ) -> int:
     """下载到目标文件，支持多连接分段、跨会话续传、取消与 SHA1 校验。
 
@@ -1466,7 +1503,10 @@ def _download_to_file_impl(
     except DownloadCancelled:
         raise
     except Exception as exc:
-        net_tune.note_failure()
+        # 批量下载里单个文件失败很常见，由 batch 层统一重试；若每个失败
+        # 都记进网络档位，导入到一半就可能被误判成弱网把并发压到 1。
+        if record_failure:
+            net_tune.note_failure()
         if isinstance(exc, TransferError) and "SHA1" in str(exc):
             # 校验失败说明断点数据已损坏，不能继续复用。
             _remove_partial_state(part)
@@ -1487,6 +1527,7 @@ def download_to_file(
     timeout: float | None = None,
     stall_timeout: float | None = None,
     attempts: int | None = None,
+    record_failure: bool = True,
 ) -> int:
     """下载到目标文件，带取消看门狗与长时间无数据保护。
 
@@ -1496,6 +1537,9 @@ def download_to_file(
 
     attempts 限定每条候选线路的重试次数；调用方在外部按线路逐个尝试
     时传 1，避免同一条死线路被反复重试拖长时间。
+
+    record_failure=False 时失败不计入全局网络档位，供批量下载等会自行
+    重试的场景使用，避免个别文件把整体并发降到弱网档位。
     """
     cancel_event = cancel_event or threading.Event()
     # 首次下载前确认一次网络档位；后续调用直接用缓存结果，不会反复测速。
@@ -1518,6 +1562,7 @@ def download_to_file(
             timeout=timeout,
             guard=guard,
             attempts=attempts,
+            record_failure=record_failure,
         )
     finally:
         guard.stop()
@@ -1603,6 +1648,9 @@ class BatchDownload:
     size: int = 0
     label: str = ""
     fallback: Callable[[], list[str]] | None = None
+    # 为 True 时，urls 里的镜像线路交给下载器内部分段轮转，而不是
+    # 一条条串行尝试：切换线路不必整文件重来，断点也能保留。
+    parallel_urls: bool = False
 
 
 def download_batch(
@@ -1617,11 +1665,18 @@ def download_batch(
     label: str = "下载",
     download_func: Callable[..., int] | None = None,
     stall_idle: float | None = None,
+    retry_delay: float = 1.5,
+    max_retry_tasks: int | None = None,
 ) -> tuple[int, list[str]]:
     """并发下载多个文件，返回 (成功数量, 失败信息)。
 
     每个任务内部仍可使用多连接分段；多个任务之间共享同一个并发池，
     适合整合包这类包含几十上百个中小文件的场景。
+
+    首轮结束后，少量失败的任务会自动再试一轮（默认不超过总数的
+    四分之一，且至少放开 2 个；retry_delay 可调，测试传 0）。失败数
+    太多时通常说明网络整体不可用，直接返回失败信息，避免把等待时间
+    翻倍。
     """
     cancel_event = cancel_event or threading.Event()
     task_list = list(tasks)
@@ -1654,7 +1709,8 @@ def download_batch(
         "max_percent": start_pct,
         "slow_note": "",
     }
-    failures: list[str] = []
+    # 以任务下标为键：重试成功时可以直接移除，不会重复计数。
+    failures: dict[int, str] = {}
 
     def percent_for(fraction: float) -> int:
         fraction = max(0.0, min(1.0, fraction))
@@ -1702,7 +1758,12 @@ def download_batch(
             previous = per_task_done.pop(index, 0)
             state["bytes"] -= previous
 
-    def attempt(url: str, task: BatchDownload, index: int) -> bool:
+    def attempt(
+        url: str,
+        task: BatchDownload,
+        index: int,
+        extra_urls: list[str] | None = None,
+    ) -> bool:
         local_cancel = threading.Event()
         stop_watch = threading.Event()
         last_data = [time.monotonic()]
@@ -1724,8 +1785,16 @@ def download_batch(
             target=watch, name="dkl-batch-stall", daemon=True
         )
         watcher.start()
+        func = download_func or download_to_file
+        extra: dict[str, object] = {}
+        if func is download_to_file:
+            # 批量层会自行重试，失败不再计入全局网络档位，避免导入到
+            # 一半时被个别文件误判成弱网。
+            extra["record_failure"] = False
+            if extra_urls:
+                extra["urls"] = extra_urls
         try:
-            (download_func or download_to_file)(
+            func(
                 url,
                 task.dest,
                 sha1=task.sha1,
@@ -1733,6 +1802,7 @@ def download_batch(
                 cancel_event=local_cancel,
                 progress_cb=on_bytes,
                 connections=connections,
+                **extra,
             )
         except DownloadCancelled:
             if cancel_event.is_set():
@@ -1765,19 +1835,30 @@ def download_batch(
                 candidates.append(url)
 
         succeeded = False
-        for position, url in enumerate(candidates):
-            if cancel_event.is_set():
-                raise DownloadCancelled()
-            if position:
-                reset_file(index)
+        if task.parallel_urls and len(candidates) > 1:
+            # 同一文件的镜像线路交给下载器内部分段轮转：主 URL 作为
+            # 断点身份保持不变，切换线路时已下载的分段不会作废。
             try:
-                attempt(url, task, index)
+                attempt(candidates[0], task, index, extra_urls=candidates[1:])
                 succeeded = True
-                break
             except DownloadCancelled:
                 raise
             except Exception as exc:
                 errors.append(str(exc))
+        else:
+            for position, url in enumerate(candidates):
+                if cancel_event.is_set():
+                    raise DownloadCancelled()
+                if position:
+                    reset_file(index)
+                try:
+                    attempt(url, task, index)
+                    succeeded = True
+                    break
+                except DownloadCancelled:
+                    raise
+                except Exception as exc:
+                    errors.append(str(exc))
 
         if not succeeded and task.fallback is not None:
             try:
@@ -1811,7 +1892,7 @@ def download_batch(
             return True
 
         with lock:
-            failures.append(
+            failures[index] = (
                 f"{task.label or task.dest.name}："
                 f"{errors[-1] if errors else '没有可用的下载地址'}"
             )
@@ -1875,12 +1956,47 @@ def download_batch(
                 for future in futures:
                     future.cancel()
                 raise
+
+            # 首轮失败往往只是线路瞬时抖动。失败文件很少时统一再试
+            # 一轮，用户不必为几个文件重跑整个导入；失败太多说明网络
+            # 整体不可用，此时重试只会把等待时间翻倍。
+            retry_limit = (
+                max(2, total_tasks // 4)
+                if max_retry_tasks is None
+                else max(0, int(max_retry_tasks))
+            )
+            retry_indexes = sorted(failures)
+            if (
+                retry_indexes
+                and len(retry_indexes) <= retry_limit
+                and not cancel_event.is_set()
+            ):
+                with lock:
+                    for index in retry_indexes:
+                        failures.pop(index, None)
+                    state["tasks"] = max(
+                        0, state["tasks"] - len(retry_indexes)
+                    )
+                if log_cb is not None:
+                    log_cb(
+                        f"{label}：{len(retry_indexes)} 个文件失败，"
+                        "正在自动重试…"
+                    )
+                emit(force=True)
+                if retry_delay > 0:
+                    time.sleep(min(10.0, float(retry_delay)))
+                for index in retry_indexes:
+                    if cancel_event.is_set():
+                        raise DownloadCancelled()
+                    reset_file(index)
+                    if run_task(index, task_list[index]):
+                        successes += 1
     finally:
         monitor_stop.set()
         with lock:
             state["slow_note"] = ""
 
-    return successes, failures
+    return successes, list(failures.values())
 
 
 def _looks_like_partial(path: Path) -> bool:

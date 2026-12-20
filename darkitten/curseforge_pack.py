@@ -663,6 +663,9 @@ def import_curseforge_pack(
                 sha1=sha1,
                 size=size,
                 label=f"mods/{filename}",
+                # 镜像与官方 CDN 由下载器内部分段轮转，切换线路时
+                # 不会把已经下载的分段作废。
+                parallel_urls=True,
             )
         )
 
