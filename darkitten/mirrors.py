@@ -25,6 +25,10 @@ FAILURE_THRESHOLD = 2
 FAILURE_COOLDOWN = 10 * 60
 THROUGHPUT_MIN_SAMPLE = 512 * 1024
 THROUGHPUT_ALPHA = 0.35
+# prefer_mirror 只在直连没有实测样本、直连实测明显偏慢，或镜像实测
+# 明显更快时才把镜像整体提前；直连本来就快时不要被慢镜像拖回去。
+PREFER_MIRROR_DIRECT_FLOOR = 1.0
+PREFER_MIRROR_MIN_GAIN = 1.2
 
 PAGES_HOST = "lfelkeea.github.io"
 PAGES_PATH_PREFIX = "/darkitten-launcher/"
@@ -170,8 +174,23 @@ def candidates(url: str, *, prefer_mirror: bool = False) -> list[str]:
         (key, candidate) for _mbps, key, candidate in measured
     ] + untested
     if prefer_mirror:
-        # 稳定排序：镜像线路整体提到原地址之前，内部仍按实测吞吐。
-        front.sort(key=lambda item: item[0] == "direct")
+        # 直连没有一手样本、直连实测低于可用下限，或镜像实测快出 20%
+        # 以上时才优先镜像；直连已经跑得比镜像快时保持吞吐排序。
+        direct_mbps = next(
+            (mbps for mbps, key, _candidate in measured if key == "direct"),
+            0.0,
+        )
+        mirror_mbps = max(
+            (mbps for mbps, key, _candidate in measured if key != "direct"),
+            default=0.0,
+        )
+        if (
+            direct_mbps <= 0
+            or direct_mbps < PREFER_MIRROR_DIRECT_FLOOR
+            or mirror_mbps > direct_mbps * PREFER_MIRROR_MIN_GAIN
+        ):
+            # 稳定排序：镜像线路整体提到原地址之前，内部仍按实测吞吐。
+            front.sort(key=lambda item: item[0] == "direct")
     order = front + troubled + blocked
     return [candidate for _key, candidate in order]
 

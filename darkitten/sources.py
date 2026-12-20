@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from .config import APP_DIR
+from .config import APP_DIR, APP_VERSION
 
 OFFICIAL = "official"
 BMCLAPI = "bmclapi"
@@ -29,7 +29,7 @@ HEALTH_TTL = 10 * 60
 PROBE_TIMEOUT = 2.5
 FAILURE_THRESHOLD = 2
 FAILURE_COOLDOWN = 5 * 60
-USER_AGENT = "DarkittenLauncher/1.9"
+USER_AGENT = f"DarkittenLauncher/{APP_VERSION} (sources)"
 
 _lock = threading.RLock()
 # 源状态在同进程内读写都在本模块完成，缓存到内存即可。安装原版时要为

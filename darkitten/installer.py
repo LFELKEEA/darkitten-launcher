@@ -10,6 +10,7 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from .config import APP_DIR
 from . import net_tune
@@ -109,6 +110,15 @@ def mirror_urls(url: str, source: str) -> list[str]:
             "http://resources.download.minecraft.net/", 1
         )[1]
         is_mojang = True
+    elif url.startswith("https://piston-data.mojang.com/"):
+        # 客户端 jar 等对象文件走 BMCLAPI 的镜像对象存储：路径与文件名
+        # 保持不变（/v1/objects/<hash>/client.jar），实测大小与 SHA-1 与
+        # Mojang 清单一致。官方对象 CDN 被限速时，客户端下载会按候选
+        # 顺序回退到镜像（镜像单连接，避免触发它的请求频率限制）。
+        mirrored = "https://bmclapi2.bangbang93.com/" + url.split(
+            "https://piston-data.mojang.com/", 1
+        )[1]
+        is_mojang = True
 
     if not mirrored:
         for base in THIRD_PARTY_MAVENS:
@@ -146,6 +156,21 @@ def mirror_urls(url: str, source: str) -> list[str]:
         if candidate and candidate not in urls:
             urls.append(candidate)
     return urls
+
+
+def is_mirror_url(url: str) -> bool:
+    """判断地址是否走 BMCLAPI 镜像。
+
+    镜像的下载对象接口有每分钟请求数限制，客户端 jar 这类大文件
+    走镜像时使用单连接，避免多分段同时请求触发限流。
+    """
+    try:
+        host = (urlsplit(str(url or "")).hostname or "").lower()
+    except Exception:
+        return False
+    return bool(host) and (
+        host.endswith("bangbang93.com") or "bmclapi" in host
+    )
 
 
 def fetch_json(url: str, timeout: float | None = None) -> dict[str, Any]:
@@ -358,6 +383,8 @@ class Installer:
         label: str = "",
         skipped_bytes: list[int] | None = None,
         connections: int | None = None,
+        attempts: int | None = None,
+        use_mirrors: bool = True,
     ) -> bool:
         """下载单个文件。返回是否真正执行了下载。"""
         self._check_cancel()
@@ -398,7 +425,7 @@ class Installer:
         # 线路单独重试，兜底并记入熔断统计。
         # 用用户偏好（auto 时传到 order_sources 里按实测吞吐动态排序），
         # 不固化到启动时测速选出的线路——清单延迟低不代表资源传得快。
-        candidates = mirror_urls(url, self.source)
+        candidates = mirror_urls(url, self.source) if use_mirrors else [url]
         if len(candidates) > 1:
             self._check_cancel()
             try:
@@ -411,6 +438,7 @@ class Installer:
                     cancel_event=self.cancel_event,
                     progress_cb=make_progress(),
                     connections=file_connections,
+                    attempts=attempts,
                 )
                 return True
             except DownloadCancelled:
@@ -430,6 +458,7 @@ class Installer:
                     cancel_event=self.cancel_event,
                     progress_cb=make_progress(),
                     connections=file_connections,
+                    attempts=attempts,
                 )
                 report_success(candidate)
                 return True
@@ -579,6 +608,7 @@ class Installer:
         )
         last_error: Exception | None = None
         for candidate in dict.fromkeys(urls):
+            mirror = is_mirror_url(candidate)
             try:
                 self._download_file(
                     candidate,
@@ -587,7 +617,13 @@ class Installer:
                     size=int(info.get("size") or 0),
                     verify=verify,
                     label="客户端 jar",
-                    connections=self.big_file_connections,
+                    # 镜像对象接口有每分钟请求数限制：大文件走镜像时
+                    # 用单连接且只尝试一次，避免多分段触发 429。
+                    connections=1 if mirror else self.big_file_connections,
+                    attempts=1 if mirror else None,
+                    # 线路顺序与并发策略由这里控制，不再让下载器
+                    # 把镜像混进官方线路的分段轮转。
+                    use_mirrors=False,
                 )
                 self._set_progress(self.STAGE_CLIENT[1], "客户端文件就绪")
                 return

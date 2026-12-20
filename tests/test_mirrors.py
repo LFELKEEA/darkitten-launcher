@@ -73,6 +73,24 @@ class MirrorCandidateTests(unittest.TestCase):
         routes = mirrors.candidates(RELEASE_URL)
         self.assertTrue(routes[0].startswith("https://ghfast.top/"))
 
+    def test_prefer_mirror_keeps_fast_direct_first(self) -> None:
+        # 直连实测 4 MB/s，镜像只有 0.25 MB/s：不应为了“优先镜像”把直连降级。
+        mirrors.note_result(RELEASE_URL, True, 4 * 1024 * 1024, 1.0)
+        mirrors.note_result(
+            "https://ghfast.top/" + RELEASE_URL, True, 512 * 1024, 2.0
+        )
+        routes = mirrors.candidates(RELEASE_URL, prefer_mirror=True)
+        self.assertEqual(routes[0], RELEASE_URL)
+
+    def test_prefer_mirror_switches_when_direct_is_slow(self) -> None:
+        # 直连实测只有 0.125 MB/s，镜像 4 MB/s：镜像应排到前面。
+        mirrors.note_result(RELEASE_URL, True, 512 * 1024, 4.0)
+        mirrors.note_result(
+            "https://ghfast.top/" + RELEASE_URL, True, 4 * 1024 * 1024, 1.0
+        )
+        routes = mirrors.candidates(RELEASE_URL, prefer_mirror=True)
+        self.assertTrue(routes[0].startswith("https://ghfast.top/"))
+
     def test_two_failures_block_route(self) -> None:
         mirror_url = "https://ghfast.top/" + RELEASE_URL
         mirrors.note_result(mirror_url, False)
