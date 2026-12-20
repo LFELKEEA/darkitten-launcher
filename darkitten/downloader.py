@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import http.client
 import io
@@ -601,6 +602,29 @@ def http_open(
     return response
 
 
+@contextlib.contextmanager
+def _limited_http_open(
+    url: str,
+    *,
+    limiter: threading.BoundedSemaphore | None = None,
+    **kwargs,
+):
+    """按批次预算申请一个连接名额，响应关闭后再释放。
+
+    整合包会把多个文件同时交给下载器，单个文件又可能开分段连接；
+    没有总预算时，24 个工作线程 × 每个 8 条连接会瞬间打出上百个
+    socket，反而让每条连接都变慢。
+    """
+    if limiter is not None:
+        limiter.acquire()
+    try:
+        with http_open(url, **kwargs) as response:
+            yield response
+    finally:
+        if limiter is not None:
+            limiter.release()
+
+
 def _check_cancel(cancel_event: threading.Event | None) -> None:
     if cancel_event is not None and cancel_event.is_set():
         raise DownloadCancelled()
@@ -627,6 +651,7 @@ def _probe(
     urls: str | list[str],
     cancel_event: threading.Event | None,
     guard: _DownloadGuard | None = None,
+    limiter: threading.BoundedSemaphore | None = None,
 ) -> tuple[int, bool]:
     """探测文件大小与是否支持 Range；失败时返回未知大小。
 
@@ -637,8 +662,9 @@ def _probe(
         for attempt in range(2):
             _check_cancel(cancel_event)
             try:
-                with http_open(
+                with _limited_http_open(
                     url,
+                    limiter=limiter,
                     timeout=net_tune.manifest_timeout(),
                     headers={"Range": "bytes=0-0"},
                     guard=guard,
@@ -786,6 +812,7 @@ def _download_segment(
     timeout: float | None = None,
     preferred: int = 0,
     end_ref: list[int] | None = None,
+    limiter: threading.BoundedSemaphore | None = None,
 ) -> None:
     # end_ref 是动态分片共享的单元素列表：别的线程切走尾部后会把终点
     # 改小，这里每读一块都重新取当前终点，绝不重复下载已切走的字节。
@@ -822,8 +849,9 @@ def _download_segment(
             return
         try:
             request_start = start + written
-            with http_open(
+            with _limited_http_open(
                 url,
+                limiter=limiter,
                 timeout=timeout,
                 headers={"Range": f"bytes={request_start}-{target_end()}"},
                 guard=guard,
@@ -944,6 +972,7 @@ def _run_dynamic_segments(
     meta_cb: Callable[[dict[int, list[int]]], None],
     threads: int,
     attempts: int = 0,
+    limiter: threading.BoundedSemaphore | None = None,
 ) -> dict[int, list[int]]:
     """动态分片调度：空闲线程从剩余量最大的分片尾部切走 40%。
 
@@ -1048,6 +1077,7 @@ def _run_dynamic_segments(
                     timeout=timeout,
                     preferred=task.index,
                     end_ref=task.end_ref,
+                    limiter=limiter,
                 )
             except DownloadCancelled:
                 # 用户取消或别的线程已判失败；主线程统一收尾。
@@ -1091,6 +1121,7 @@ def _download_single(
     attempts: int = 0,
     guard: _DownloadGuard | None = None,
     timeout: float | None = None,
+    limiter: threading.BoundedSemaphore | None = None,
 ) -> tuple[str, int]:
     attempts = max(1, int(attempts or net_tune.attempts()))
     timeout = float(timeout or net_tune.timeout())
@@ -1130,8 +1161,12 @@ def _download_single(
         headers = {"Range": f"bytes={written}-"} if written else None
         mode = "ab" if written else "wb"
         try:
-            with http_open(
-                url, timeout=timeout, headers=headers, guard=guard
+            with _limited_http_open(
+                url,
+                limiter=limiter,
+                timeout=timeout,
+                headers=headers,
+                guard=guard,
             ) as resp:
                 status = int(getattr(resp, "status", 200) or 200)
                 if written and status == 200:
@@ -1214,6 +1249,7 @@ def _download_to_file_impl(
     guard: _DownloadGuard | None = None,
     attempts: int | None = None,
     record_failure: bool = True,
+    connection_limiter: threading.BoundedSemaphore | None = None,
 ) -> int:
     """下载到目标文件，支持多连接分段、跨会话续传、取消与 SHA1 校验。
 
@@ -1269,7 +1305,9 @@ def _download_to_file_impl(
         ) and connections > 1 and (not total or total >= MIN_SEGMENT_SIZE)
 
         if should_probe:
-            probed, supports_range = _probe(candidates, cancel_event, guard)
+            probed, supports_range = _probe(
+                candidates, cancel_event, guard, connection_limiter
+            )
             total = total or probed
             if not probed:
                 supports_range = False
@@ -1377,6 +1415,7 @@ def _download_to_file_impl(
                         # 分段上限保持一致，用户选了 64 线程就真给 64。
                         threads=min(len(ranges), MAX_SEGMENTS),
                         attempts=attempts or 0,
+                        limiter=connection_limiter,
                     )
                     ranges = [
                         (index, pair[0], pair[1])
@@ -1399,6 +1438,7 @@ def _download_to_file_impl(
                                 guard=guard,
                                 timeout=timeout,
                                 preferred=index,
+                                limiter=connection_limiter,
                             )
                             for index, start, end in ranges
                         ]
@@ -1484,6 +1524,7 @@ def _download_to_file_impl(
                 attempts=attempts or 0,
                 guard=guard,
                 timeout=timeout,
+                limiter=connection_limiter,
             )
 
         _check_cancel(cancel_event)
@@ -1528,6 +1569,7 @@ def download_to_file(
     stall_timeout: float | None = None,
     attempts: int | None = None,
     record_failure: bool = True,
+    connection_limiter: threading.BoundedSemaphore | None = None,
 ) -> int:
     """下载到目标文件，带取消看门狗与长时间无数据保护。
 
@@ -1563,6 +1605,7 @@ def download_to_file(
             guard=guard,
             attempts=attempts,
             record_failure=record_failure,
+            connection_limiter=connection_limiter,
         )
     finally:
         guard.stop()
@@ -1653,6 +1696,15 @@ class BatchDownload:
     parallel_urls: bool = False
 
 
+def batch_stall_idle() -> float:
+    """批量任务里单个文件多久没有新数据就换线路。
+
+    批次内固定 20–25 秒：弱网档位把 stall 抬到 60 秒会让后半段每个
+    卡住的文件都多等一倍，限流型卡顿反而应该更快踢掉重来。
+    """
+    return max(20.0, min(25.0, net_tune.stall_timeout() + 5.0))
+
+
 def download_batch(
     tasks: list[BatchDownload],
     *,
@@ -1667,11 +1719,14 @@ def download_batch(
     stall_idle: float | None = None,
     retry_delay: float = 1.5,
     max_retry_tasks: int | None = None,
+    connection_budget: int | None = None,
 ) -> tuple[int, list[str]]:
     """并发下载多个文件，返回 (成功数量, 失败信息)。
 
     每个任务内部仍可使用多连接分段；多个任务之间共享同一个并发池，
-    适合整合包这类包含几十上百个中小文件的场景。
+    适合整合包这类包含几十上百个中小文件的场景。不同大小的文件会
+    分别给 1/2/8 条分段连接，connection_budget 再用信号量限制整批
+    同时在跑的连接总数，避免大文件一多就把出口打爆。
 
     首轮结束后，少量失败的任务会自动再试一轮（默认不超过总数的
     四分之一，且至少放开 2 个；retry_delay 可调，测试传 0）。失败数
@@ -1689,12 +1744,15 @@ def download_batch(
     net_tune.ensure_profile()
     connections = net_tune.connections(connections)
     max_workers = net_tune.workers(max_workers)
-    # 单个地址连续这么久没有任何新数据就换下一个，不要在一个卡死的
-    # 线路上把重试次数耗光，否则界面会长时间停在同一个进度。
+    if connection_budget is None:
+        connection_budget = max(4, min(32, int(connections) * 4))
+    limiter = (
+        threading.BoundedSemaphore(max(1, int(connection_budget)))
+        if connection_budget
+        else None
+    )
     if stall_idle is None:
-        stall_idle = max(
-            20.0, min(45.0, net_tune.stall_timeout() + 5.0)
-        )
+        stall_idle = batch_stall_idle()
 
     start_pct, end_pct = percent_range
     total_bytes = sum(max(0, int(task.size or 0)) for task in task_list)
@@ -1758,6 +1816,17 @@ def download_batch(
             previous = per_task_done.pop(index, 0)
             state["bytes"] -= previous
 
+    def task_connections(task: BatchDownload) -> int:
+        """按文件大小给分段连接：小文件单流，大文件才多连接。"""
+        size = max(0, int(task.size or 0))
+        if size and size < 1024 * 1024:
+            return 1
+        if size and size < 8 * 1024 * 1024:
+            return min(2, connections)
+        if size and size < 32 * 1024 * 1024:
+            return min(8, connections)
+        return connections
+
     def attempt(
         url: str,
         task: BatchDownload,
@@ -1791,6 +1860,8 @@ def download_batch(
             # 批量层会自行重试，失败不再计入全局网络档位，避免导入到
             # 一半时被个别文件误判成弱网。
             extra["record_failure"] = False
+            if limiter is not None:
+                extra["connection_limiter"] = limiter
             if extra_urls:
                 extra["urls"] = extra_urls
         try:
@@ -1801,7 +1872,7 @@ def download_batch(
                 size=task.size,
                 cancel_event=local_cancel,
                 progress_cb=on_bytes,
-                connections=connections,
+                connections=task_connections(task),
                 **extra,
             )
         except DownloadCancelled:
@@ -1888,6 +1959,9 @@ def download_batch(
                 state["tasks"] += 1
             if log_cb is not None:
                 log_cb(f"下载完成：{task.label or task.dest.name}")
+            # 成功也按文件计入窗口：一批文件里只有个别失败时，整体
+            # 成功率仍然很高，不该让失败样本在窗口里越积越多。
+            net_tune.note_success()
             emit(force=True)
             return True
 
@@ -1897,6 +1971,9 @@ def download_batch(
                 f"{errors[-1] if errors else '没有可用的下载地址'}"
             )
             state["tasks"] += 1
+        # 一个文件的多条候选已在 attempt 里试完，这里只记一次失败；
+        # 档位窗口按文件而不是候选计数，单个坏文件不会独自压垮并发。
+        net_tune.note_failure()
         emit(force=True)
         return False
 

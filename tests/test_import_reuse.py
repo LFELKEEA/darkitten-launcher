@@ -6,6 +6,7 @@ import hashlib
 import json
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import zipfile
@@ -33,6 +34,7 @@ def _reset_net(level: str = "normal") -> None:
     net_tune._profile = net_tune.NetProfile(level=level, updated=time.time())
     net_tune._profiled_at = time.time()
     net_tune._disk_loaded = True
+    net_tune._outcomes.clear()
 
 
 def _build_pack(
@@ -454,6 +456,190 @@ class RecordFailureFlagTests(unittest.TestCase):
 
     def test_disabled_skips_profile_degrade(self) -> None:
         self._failure_calls(False).assert_not_called()
+
+
+class BatchConnectionBudgetTests(unittest.TestCase):
+    """批量下载按文件大小分连接，并用信号量限制整批连接总数。"""
+
+    def setUp(self) -> None:
+        _reset_net()
+        self._temp = tempfile.TemporaryDirectory()
+        self.root = Path(self._temp.name)
+
+    def tearDown(self) -> None:
+        self._temp.cleanup()
+
+    def _task(self, name: str, size: int) -> BatchDownload:
+        return BatchDownload(
+            dest=self.root / name,
+            urls=[f"https://example/{name}"],
+            sha1="",
+            size=size,
+            label=name,
+        )
+
+    def test_connections_follow_file_size(self) -> None:
+        seen: dict[str, int] = {}
+
+        def fake_download(url, dest, **kwargs):
+            seen[Path(dest).name] = kwargs["connections"]
+            Path(dest).write_bytes(b"ok")
+            return 2
+
+        tasks = [
+            self._task("small.bin", 512 * 1024),
+            self._task("medium.bin", 2 * 1024 * 1024),
+            self._task("large.bin", 16 * 1024 * 1024),
+            self._task("huge.bin", 40 * 1024 * 1024),
+        ]
+        downloaded, failures = download_batch(
+            tasks,
+            connections=12,
+            max_workers=1,
+            connection_budget=0,
+            download_func=fake_download,
+        )
+        self.assertEqual(downloaded, 4)
+        self.assertEqual(failures, [])
+        self.assertEqual(seen["small.bin"], 1)
+        self.assertEqual(seen["medium.bin"], 2)
+        self.assertEqual(seen["large.bin"], 8)
+        self.assertEqual(seen["huge.bin"], 12)
+
+    def test_shared_budget_limits_concurrent_connections(self) -> None:
+        active = 0
+        peak = 0
+        limiter_ids: set[int] = set()
+        lock = threading.Lock()
+
+        def fake_download(url, dest, **kwargs):
+            nonlocal active, peak
+            limiter = kwargs.get("connection_limiter")
+            self.assertIsNotNone(limiter)
+            with lock:
+                limiter_ids.add(id(limiter))
+            limiter.acquire()
+            try:
+                with lock:
+                    active += 1
+                    peak = max(peak, active)
+                time.sleep(0.03)
+                Path(dest).write_bytes(b"ok")
+            finally:
+                with lock:
+                    active -= 1
+                limiter.release()
+            return 2
+
+        tasks = [
+            self._task(f"big-{index}.bin", 40 * 1024 * 1024)
+            for index in range(6)
+        ]
+        with mock.patch.object(
+            downloader, "download_to_file", side_effect=fake_download
+        ):
+            downloaded, failures = download_batch(
+                tasks,
+                connections=6,
+                max_workers=6,
+                connection_budget=2,
+            )
+        self.assertEqual(downloaded, 6)
+        self.assertEqual(failures, [])
+        self.assertEqual(len(limiter_ids), 1)
+        self.assertLessEqual(peak, 2)
+
+    def test_default_budget_scales_with_connections(self) -> None:
+        captured: list[int] = []
+
+        def fake_download(url, dest, **kwargs):
+            limiter = kwargs["connection_limiter"]
+            captured.append(limiter._value)
+            Path(dest).write_bytes(b"ok")
+            return 2
+
+        task = self._task("one.bin", 40 * 1024 * 1024)
+        with mock.patch.object(
+            downloader, "download_to_file", side_effect=fake_download
+        ):
+            downloaded, _ = download_batch(
+                [task], connections=4, max_workers=1
+            )
+        self.assertEqual(downloaded, 1)
+        # connections=4 → 预算 16，且所有任务共用同一个信号量。
+        self.assertEqual(captured, [16])
+
+    def test_batch_stall_is_capped(self) -> None:
+        with mock.patch.object(net_tune, "stall_timeout", return_value=12.0):
+            self.assertEqual(downloader.batch_stall_idle(), 20.0)
+        with mock.patch.object(net_tune, "stall_timeout", return_value=20.0):
+            self.assertEqual(downloader.batch_stall_idle(), 25.0)
+        # 弱网档位 stall 是 60 秒，批量里不能照搬。
+        with mock.patch.object(net_tune, "stall_timeout", return_value=60.0):
+            self.assertEqual(downloader.batch_stall_idle(), 25.0)
+
+
+class BatchOutcomeAccountingTests(unittest.TestCase):
+    """档位窗口按文件计数：多候选失败只记一次，成功也计入。"""
+
+    def setUp(self) -> None:
+        _reset_net()
+        self._temp = tempfile.TemporaryDirectory()
+        self.root = Path(self._temp.name)
+
+    def tearDown(self) -> None:
+        self._temp.cleanup()
+
+    def test_multi_candidate_failure_counts_once(self) -> None:
+        def always_fail(url, dest, **kwargs):
+            raise TransferError("模拟失败")
+
+        tasks = [
+            BatchDownload(
+                dest=self.root / f"fail-{index}.bin",
+                urls=[
+                    f"https://a.example/{index}",
+                    f"https://b.example/{index}",
+                ],
+                sha1="",
+                size=2,
+                label=f"fail-{index}.bin",
+            )
+            for index in range(5)
+        ]
+        with mock.patch.object(net_tune, "note_failure") as failure:
+            downloaded, failures = download_batch(
+                tasks,
+                max_workers=2,
+                max_retry_tasks=0,
+                download_func=always_fail,
+            )
+        self.assertEqual(downloaded, 0)
+        self.assertEqual(len(failures), 5)
+        self.assertEqual(failure.call_count, 5)
+
+    def test_success_counts_per_file(self) -> None:
+        def ok(url, dest, **kwargs):
+            Path(dest).write_bytes(b"ok")
+            return 2
+
+        tasks = [
+            BatchDownload(
+                dest=self.root / f"ok-{index}.bin",
+                urls=[f"https://example/{index}"],
+                sha1="",
+                size=2,
+                label=f"ok-{index}.bin",
+            )
+            for index in range(4)
+        ]
+        with mock.patch.object(net_tune, "note_success") as success:
+            downloaded, failures = download_batch(
+                tasks, max_workers=2, download_func=ok
+            )
+        self.assertEqual(downloaded, 4)
+        self.assertEqual(failures, [])
+        self.assertEqual(success.call_count, 4)
 
 
 if __name__ == "__main__":

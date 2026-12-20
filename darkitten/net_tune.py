@@ -17,19 +17,26 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 import urllib.request
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from .config import APP_DIR, APP_VERSION
 
+_log = logging.getLogger(__name__)
+
 CACHE_PATH = APP_DIR / "cache" / "net_profile.json"
 PROFILE_TTL = 600.0
 # 探测失败时网络可能只是短暂抖动，缓存短一点，恢复后尽快回到正常并发。
 OFFLINE_TTL = 120.0
+# 运行中自动调整出来的档位只短期有效：一次坏导入不应该污染接下来
+# 十分钟的所有下载，重启或重新导入时尽快回到实测档位。
+AUTO_TTL = 60.0
 PROBE_TIMEOUT = 2.5
 
 PROBE_URLS = (
@@ -61,8 +68,10 @@ _TUNING = {
         "workers": 32,
     },
     "weak": {
-        "timeout": 20.0,
-        "attempts": 5,
+        # 弱网只降并发，不再把「超时 × 重试」同时放大：5 次 × 20 秒
+        # 会让一条死线路独占近两分钟，用户看到的是越下越慢。
+        "timeout": 15.0,
+        "attempts": 3,
         "connections": 2,
         "stall": 60.0,
         "workers": 3,
@@ -76,8 +85,13 @@ _TUNING = {
     },
 }
 
-_FAILURES_TO_DEGRADE = 3
-_SUCCESSES_TO_RECOVER = 6
+# 按最近结果窗口判断，而不是连续计数：并发下载时成功和失败会交错，
+# 单个文件的多条候选全部失败也不该独自把整体降一档。
+_WINDOW_SIZE = 20
+_DEGRADE_MIN_SAMPLES = 8
+_DEGRADE_FAILURE_RATE = 0.6
+_RECOVER_MIN_SAMPLES = 8
+_RECOVER_SUCCESS_RATE = 0.8
 
 _memo_lock = threading.Lock()
 _probe_lock = threading.Lock()
@@ -85,8 +99,7 @@ _state_lock = threading.Lock()
 _profile: "NetProfile | None" = None
 _profiled_at = 0.0
 _disk_loaded = False
-_consecutive_failures = 0
-_consecutive_successes = 0
+_outcomes: deque[bool] = deque(maxlen=_WINDOW_SIZE)
 
 
 @dataclass
@@ -97,6 +110,7 @@ class NetProfile:
     bmclapi_ok: bool = True
     updated: float = 0.0
     reason: str = ""
+    auto: bool = False
 
     def describe(self) -> str:
         labels = {
@@ -113,6 +127,12 @@ class NetProfile:
 
 def _clamp_level(level: str) -> str:
     return level if level in LEVELS else "normal"
+
+
+def _profile_ttl(profile: "NetProfile") -> float:
+    if profile.auto:
+        return AUTO_TTL
+    return OFFLINE_TTL if profile.level == "offline" else PROFILE_TTL
 
 
 def _read_disk() -> "NetProfile | None":
@@ -132,11 +152,11 @@ def _read_disk() -> "NetProfile | None":
             bmclapi_ok=bool(data.get("bmclapi_ok", True)),
             updated=float(data.get("updated") or 0.0),
             reason=str(data.get("reason") or ""),
+            auto=bool(data.get("auto", False)),
         )
     except Exception:
         return None
-    ttl = OFFLINE_TTL if profile.level == "offline" else PROFILE_TTL
-    if profile.updated and time.time() - profile.updated < ttl:
+    if profile.updated and time.time() - profile.updated < _profile_ttl(profile):
         return profile
     return None
 
@@ -198,8 +218,7 @@ def _probe(url: str) -> tuple[bool, int]:
 def _fresh_enough(profile: "NetProfile | None", now: float) -> bool:
     if profile is None:
         return False
-    ttl = OFFLINE_TTL if profile.level == "offline" else PROFILE_TTL
-    return now - _profiled_at < ttl
+    return now - _profiled_at < _profile_ttl(profile)
 
 
 def ensure_profile(force: bool = False) -> NetProfile:
@@ -253,6 +272,8 @@ def ensure_profile(force: bool = False) -> NetProfile:
                 reason=reason,
             )
         _set_profile(profile)
+        # 新探测结果覆盖旧档位时，之前的下载结果窗口不再有参考价值。
+        _clear_outcomes()
         return profile
 
 
@@ -308,16 +329,21 @@ def prefer_cache() -> bool:
     return current().level == "offline"
 
 
-def _step(delta: int) -> None:
+def _step(delta: int, floor: str | None = None) -> None:
     profile = current()
     try:
         index = LEVELS.index(profile.level)
     except ValueError:
         index = 2
     index = max(0, min(len(LEVELS) - 1, index + delta))
+    if floor in LEVELS:
+        # 下载失败只能把档位压到 weak；offline 应该由探测结果判定，
+        # 几个文件失败不足以说明整个网络不可用。
+        index = max(index, LEVELS.index(floor))
     level = LEVELS[index]
     if level == profile.level:
         return
+    _log.info("网络档位自动调整：%s → %s", profile.level, level)
     _set_profile(
         NetProfile(
             level=level,
@@ -326,34 +352,50 @@ def _step(delta: int) -> None:
             bmclapi_ok=profile.bmclapi_ok,
             updated=time.time(),
             reason="根据下载情况自动调整",
+            auto=True,
         )
     )
 
 
+def _clear_outcomes() -> None:
+    with _state_lock:
+        _outcomes.clear()
+
+
 def note_success() -> None:
-    """一次完整下载成功后调用；连续成功会慢慢恢复并发。"""
-    global _consecutive_failures, _consecutive_successes
+    """一次完整下载成功后调用；最近成功率达到门槛就慢慢恢复并发。"""
     # 探测失败过一次并不代表真的离线：只要还能下载成功，直接跳回
     # normal，不要让整个会话都卡在单连接上。
     was_offline = current().level == "offline"
     with _state_lock:
-        _consecutive_failures = 0
-        _consecutive_successes += 1
-        recover = _consecutive_successes >= _SUCCESSES_TO_RECOVER
-        if recover:
-            _consecutive_successes = 0
+        _outcomes.append(True)
+        sample = len(_outcomes)
+        successes = sum(_outcomes)
     if was_offline:
+        _clear_outcomes()
         _step(2)
-    elif recover:
+        return
+    if (
+        sample >= _RECOVER_MIN_SAMPLES
+        and successes / sample >= _RECOVER_SUCCESS_RATE
+    ):
+        _clear_outcomes()
         _step(1)
 
 
 def note_failure() -> None:
-    """一次下载失败后调用；连续失败会降档，减少并发、放宽超时。"""
-    global _consecutive_failures, _consecutive_successes
+    """一次完整下载失败后调用；最近失败率过高才降档。
+
+    这里按「文件」而不是「候选线路」计数：一个文件的多条镜像全部失败
+    只应该记一次失败，避免单文件失败就把整体并发压到弱网档位。
+    """
     with _state_lock:
-        _consecutive_successes = 0
-        _consecutive_failures += 1
-        if _consecutive_failures >= _FAILURES_TO_DEGRADE:
-            _consecutive_failures = 0
-            _step(-1)
+        _outcomes.append(False)
+        sample = len(_outcomes)
+        failures = sample - sum(_outcomes)
+    if (
+        sample >= _DEGRADE_MIN_SAMPLES
+        and failures / sample >= _DEGRADE_FAILURE_RATE
+    ):
+        _clear_outcomes()
+        _step(-1, floor="weak")

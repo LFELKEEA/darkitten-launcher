@@ -20,8 +20,8 @@ def _reset(level: str | None = None) -> None:
     )
     net_tune._profiled_at = 0.0
     net_tune._disk_loaded = True
-    net_tune._consecutive_failures = 0
-    net_tune._consecutive_successes = 0
+    with net_tune._state_lock:
+        net_tune._outcomes.clear()
 
 
 class ProbeTests(unittest.TestCase):
@@ -94,8 +94,8 @@ class TuningTests(unittest.TestCase):
         self.assertEqual(net_tune.connections(8), 2)
         self.assertEqual(net_tune.connections(64), 2)
         self.assertEqual(net_tune.workers(8), 3)
-        self.assertEqual(net_tune.attempts(), 5)
-        self.assertGreaterEqual(net_tune.timeout(), 20.0)
+        self.assertEqual(net_tune.attempts(), 3)
+        self.assertGreaterEqual(net_tune.timeout(), 15.0)
 
         _reset("offline")
         self.assertEqual(net_tune.connections(8), 1)
@@ -119,39 +119,56 @@ class AdaptTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(mock.patch.stopall)
 
-    def test_three_failures_degrade_one_step(self) -> None:
+    def test_single_file_candidates_do_not_degrade(self) -> None:
+        # 一个文件的 3 条候选全部失败，只是 3 个样本，不足以降档。
         for _ in range(3):
+            net_tune.note_failure()
+        self.assertEqual(net_tune.current().level, "fast")
+
+    def test_failure_window_degrades_one_step(self) -> None:
+        # 8 个样本里 5 次失败（62.5%）才降一档。
+        for _ in range(3):
+            net_tune.note_success()
+        for _ in range(5):
             net_tune.note_failure()
         self.assertEqual(net_tune.current().level, "normal")
-        for _ in range(3):
+
+    def test_failures_stop_at_weak(self) -> None:
+        _reset("normal")
+        for _ in range(8):
             net_tune.note_failure()
         self.assertEqual(net_tune.current().level, "weak")
-
-    def test_failures_stop_at_offline(self) -> None:
-        _reset("offline")
-        for _ in range(9):
+        # 下载失败不能把档位压到 offline，offline 只由探测判定。
+        for _ in range(16):
             net_tune.note_failure()
-        self.assertEqual(net_tune.current().level, "offline")
+        self.assertEqual(net_tune.current().level, "weak")
 
     def test_successes_recover(self) -> None:
         _reset("weak")
-        for _ in range(6):
+        for _ in range(8):
             net_tune.note_success()
         self.assertEqual(net_tune.current().level, "normal")
 
-    def test_failure_resets_success_streak(self) -> None:
-        _reset("weak")
+    def test_mixed_results_do_not_degrade(self) -> None:
+        _reset("fast")
         for _ in range(5):
             net_tune.note_success()
-        net_tune.note_failure()
-        for _ in range(5):
-            net_tune.note_success()
-        self.assertEqual(net_tune.current().level, "weak")
+        for _ in range(3):
+            net_tune.note_failure()
+        self.assertEqual(net_tune.current().level, "fast")
 
     def test_success_after_offline_jumps_to_normal(self) -> None:
         _reset("offline")
         net_tune.note_success()
         self.assertEqual(net_tune.current().level, "normal")
+
+    def test_auto_profile_uses_short_ttl(self) -> None:
+        _reset("fast")
+        for _ in range(8):
+            net_tune.note_failure()
+        profile = net_tune.current()
+        self.assertTrue(profile.auto)
+        self.assertEqual(net_tune._profile_ttl(profile), net_tune.AUTO_TTL)
 
 
 if __name__ == "__main__":

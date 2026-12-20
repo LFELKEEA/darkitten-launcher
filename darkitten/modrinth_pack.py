@@ -626,7 +626,7 @@ def import_modrinth_pack(
     cancel = cancel_event or threading.Event()
     loader_installer = loader_installer or install_loader
     download_func = download_func or download_to_file
-    connections = min(4, max(2, max(1, int(threads)) // 2))
+    connections = min(8, max(2, max(1, int(threads)) // 2))
 
     def check_cancel() -> None:
         if cancel.is_set():
