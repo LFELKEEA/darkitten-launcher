@@ -87,8 +87,9 @@ def mirror_urls(url: str, source: str) -> list[str]:
 
     auto / official 保持官方地址优先，但保留 BMCLAPI 作为兜底，避免官方源
     缓慢或临时不可用时直接失败；bmclapi 会优先使用国内镜像。
-    Forge、NeoForge、Fabric 的 Maven 在国内经常无法直连，
-    因此始终优先尝试 BMCLAPI 镜像。
+    Forge、NeoForge、Fabric 的 Maven 同样官方优先：BMCLAPI 的 maven
+    端点近期常见 429，302 目标节点还会解析失败；官方线路若只是慢，
+    下载器的低速早断会在一个窗口内把分段切到镜像。
     """
     urls: list[str] = []
     mirrored = ""
@@ -127,7 +128,14 @@ def mirror_urls(url: str, source: str) -> list[str]:
                 mirrored = BMCL_MAVEN + relative
                 break
 
-    central = CENTRAL_MAVEN + relative if relative else ""
+    # Maven Central 只在确定托管了该构件的命名空间里才有意义。
+    # Forge/NeoForge/Fabric 自己的构件（net/minecraftforge/、net/neoforged/、
+    # net/fabricmc/…）在 Central 上必然 404，把它放进候选只会让每条
+    # 线路失败后多等一个往返（实测能把 Forge 安装拖慢近一倍）。
+    central_first = bool(relative) and any(
+        relative.startswith(prefix) for prefix in CENTRAL_FIRST_PREFIXES
+    )
+    central = CENTRAL_MAVEN + relative if relative and central_first else ""
     candidates: list[str] = []
     if mirrored and is_mojang:
         # auto 按测速结果排序；显式选择时尊重用户指定的线路。
@@ -135,20 +143,26 @@ def mirror_urls(url: str, source: str) -> list[str]:
         by_source = {OFFICIAL: url, BMCLAPI: mirrored}
         candidates.extend(by_source[item] for item in urls_order)
     elif mirrored:
-        # Forge / NeoForge / Fabric 的官方 Maven 在部分网络下会接受连接
-        # 却几乎不传数据。这里默认先走 BMCLAPI 镜像，只看熔断状态，
-        # 不再被清单测速结果（只测 Mojang 清单）误判拖回官方线路。
+        # Forge / NeoForge / Fabric 的官方 Maven 默认先试。BMCLAPI 的
+        # maven 端点近期常见 429，302 目标节点还会解析失败；官方线路
+        # 若“连上却不传数据”，新的低速早断会在一个窗口内把分段切到
+        # 镜像，不必一开始就把所有构件都押在 BMCL 上。
+        # 用户显式选择 BMCL 时仍然尊重其偏好；BMCL 被熔断时直接跳过。
         bmcl_ready = is_source_usable(BMCLAPI)
-        if central and any(
-            relative.startswith(prefix) for prefix in CENTRAL_FIRST_PREFIXES
-        ):
-            candidates.extend(
-                [central, mirrored, url] if bmcl_ready else [central, url, mirrored]
-            )
+        explicit_bmcl = source == BMCLAPI
+        if central_first:
+            if explicit_bmcl and bmcl_ready:
+                candidates.extend([central, mirrored, url])
+            elif bmcl_ready:
+                candidates.extend([central, url, mirrored])
+            else:
+                candidates.extend([central, url])
+        elif explicit_bmcl and bmcl_ready:
+            candidates.extend([mirrored, url])
         elif bmcl_ready:
-            candidates.extend([mirrored, central, url])
+            candidates.extend([url, mirrored])
         else:
-            candidates.extend([url, central, mirrored])
+            candidates.append(url)
     else:
         candidates.append(url)
 

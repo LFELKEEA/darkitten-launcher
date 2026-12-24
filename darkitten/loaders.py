@@ -15,8 +15,10 @@ from typing import Any, Callable
 
 from .config import APP_DIR
 from . import net_tune
+from .downloader import DownloadCancelled, download_to_file
 from .installer import (
     BMCL_MAVEN,
+    CENTRAL_FIRST_PREFIXES,
     InstallCancelled,
     Installer,
     _http_open,
@@ -201,7 +203,11 @@ def _download(
     label: str = "",
     cancel_event: threading.Event | None = None,
 ) -> bool:
-    """按顺序尝试多个地址下载文件；返回是否真正下载。"""
+    """按顺序尝试多个地址下载文件；返回是否真正下载。
+
+    直接复用启动器的统一下载器：16 KiB 读块、低速早断、Range 断点续传
+    都和其他链路一致，加载器依赖不会退回到“256 KiB 死等慢线路”的老路。
+    """
     _check_cancel(cancel_event)
     dest.parent.mkdir(parents=True, exist_ok=True)
 
@@ -213,75 +219,38 @@ def _download(
         except OSError:
             pass
 
-    part = dest.with_name(dest.name + ".part")
+    candidates = [url for url in dict.fromkeys(urls) if url]
+    if not candidates:
+        raise LoaderError(f"{label or dest.name} 没有可用的下载地址")
     errors: list[str] = []
-    for url in dict.fromkeys(urls):
-        # 同一地址重试一次，利用 .part 断点续传，慢速镜像中途断开也能续上。
-        for _attempt in range(2):
+    # 第一轮每条线路只试一次，坏线路尽快让位给镜像；全部失败后再整体
+    # 扫第二轮，借助 .part 断点把偶发中断的文件续上。
+    last_index = len(candidates) - 1
+    for round_index in range(2):
+        for index, url in enumerate(candidates):
             _check_cancel(cancel_event)
-            offset = part.stat().st_size if part.exists() else 0
-            headers = {"Range": f"bytes={offset}-"} if offset else None
             try:
-                with _http_open(url, timeout=45, headers=headers) as resp:
-                    status = getattr(resp, "status", 200)
-                    if offset and status != 206:
-                        offset = 0
-                    if status == 206:
-                        match = re.search(
-                            r"/(\d+)\s*$", resp.headers.get("Content-Range", "")
-                        )
-                        total = int(match.group(1)) if match else 0
-                    else:
-                        total = int(resp.headers.get("Content-Length") or 0)
-                    expected = size or total
-                    if expected and offset > expected:
-                        offset = 0
-                    digest = hashlib.sha1()
-                    if offset:
-                        with part.open("rb") as fp:
-                            while True:
-                                chunk = fp.read(1024 * 1024)
-                                if not chunk:
-                                    break
-                                digest.update(chunk)
-                    written = offset
-                    with part.open("ab" if offset else "wb") as fp:
-                        while True:
-                            _check_cancel(cancel_event)
-                            chunk = resp.read(256 * 1024)
-                            if not chunk:
-                                break
-                            fp.write(chunk)
-                            digest.update(chunk)
-                            written += len(chunk)
-                    if expected and written != expected:
-                        raise LoaderError(
-                            f"文件大小不一致（期望 {expected}，实际 {written}）"
-                        )
-                    if sha1 and digest.hexdigest().lower() != sha1.lower():
-                        raise LoaderError("SHA1 校验失败")
-                os.replace(part, dest)
+                download_to_file(
+                    url,
+                    dest,
+                    sha1=sha1,
+                    size=size,
+                    cancel_event=cancel_event,
+                    attempts=1,
+                    record_failure=False,
+                    # 最后一条线路没有备选，允许它慢速跑完；前面的
+                    # 线路确认滴流后立刻让位给镜像。
+                    switch_on_slow=index < last_index,
+                    patient=index == last_index,
+                )
                 return True
-            except InstallCancelled:
-                try:
-                    part.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                raise
+            except DownloadCancelled:
+                raise InstallCancelled() from None
             except Exception as exc:
                 errors.append(str(exc))
-                text = str(exc)
-                if "SHA1" in text or "大小不一致" in text:
-                    try:
-                        part.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                time.sleep(0.15)
-
-    try:
-        part.unlink(missing_ok=True)
-    except OSError:
-        pass
+                _check_cancel(cancel_event)
+        if round_index == 0 and len(candidates) > 1:
+            time.sleep(0.15)
     raise LoaderError(f"{label or dest.name} 下载失败：{errors[-1] if errors else '未知错误'}")
 
 
@@ -488,11 +457,14 @@ def _installer_urls(kind: str, mc_version: str, loader_version: str) -> tuple[li
             loader_version = loader_version[len(mc_version) + 1 :]
         name = f"forge-{mc_version}-{loader_version}-installer.jar"
         rel = f"net/minecraftforge/forge/{mc_version}-{loader_version}/{name}"
+        # 官方 Maven 优先：BMCLAPI 的 maven 端点近期常见 429，302 的
+        # 目标节点还会 DNS 失败。官方线路若只是慢，下载器会在一个低速
+        # 窗口内切到 Creeper/BMCL，不必一开始就把安装器押在坏线路上。
         return (
             [
-                BMCL_MAVEN + rel,
-                CREEPER_MAVEN + rel,
                 f"{FORGE_OFFICIAL_MAVEN}/{rel}",
+                CREEPER_MAVEN + rel,
+                BMCL_MAVEN + rel,
             ],
             name,
         )
@@ -505,9 +477,9 @@ def _installer_urls(kind: str, mc_version: str, loader_version: str) -> tuple[li
         name = f"neoforge-{loader_version}-installer.jar"
         rel = f"net/neoforged/neoforge/{loader_version}/{name}"
     urls = [
-        BMCL_MAVEN + rel,
-        CREEPER_MAVEN + rel,
         f"{NEOFORGE_OFFICIAL_MAVEN}/{rel}",
+        CREEPER_MAVEN + rel,
+        BMCL_MAVEN + rel,
         f"https://bmclapi2.bangbang93.com/neoforge/version/{loader_version}/download/installer.jar",
     ]
     return urls, name
@@ -599,10 +571,42 @@ def _installer_libraries(jar: Path) -> list[dict[str, Any]]:
     return list(entries.values())
 
 
+def _library_urls(path: str, url: str, source: str) -> list[str]:
+    """为安装器依赖生成 Maven 候选：官方优先，Creeper/BMCL 兜底。
+
+    安装器补丁会把 Forge/NeoForge 官方 Maven 改写成 BMCLAPI，所以不能
+    直接信任 lib["url"]；要按构件路径把官方地址重建出来，否则候选里
+    只剩镜像，官方优先就成了一句空话。
+    """
+    urls: list[str] = []
+    if url.startswith("https://libraries.minecraft.net/"):
+        # Mojang 官方库没有 Forge maven 的 429 问题，沿用测速/熔断排序。
+        urls.extend(mirror_urls(url, source))
+    else:
+        if path.startswith("net/minecraftforge/"):
+            urls.append(f"{FORGE_OFFICIAL_MAVEN}/{path}")
+        elif path.startswith("net/neoforged/"):
+            urls.append(f"{NEOFORGE_OFFICIAL_MAVEN}/{path}")
+        elif path.startswith("net/fabricmc/"):
+            urls.append(f"https://maven.fabricmc.net/{path}")
+        elif not url.startswith(BMCL_MAVEN):
+            # 没被安装器补丁改写的第三方地址保持原样优先。
+            urls.append(url)
+        urls.append(CREEPER_MAVEN + path)
+        # 只有确定托管在 Maven Central 的命名空间才把 Central 放进候选；
+        # Forge/NeoForge 自有构件在 Central 上必然 404，白等一个往返。
+        if path.startswith(CENTRAL_FIRST_PREFIXES):
+            urls.append(CENTRAL_MAVEN + path)
+        urls.append(BMCL_MAVEN + path)
+    seen: set[str] = set()
+    return [u for u in urls if not (u in seen or seen.add(u))]
+
+
 def _preseed_libraries(
     game_dir: Path,
     jar: Path,
     *,
+    source: str = "auto",
     progress_cb: ProgressCallback,
     log_cb: LogCallback,
     cancel_event: threading.Event | None,
@@ -620,25 +624,7 @@ def _preseed_libraries(
     def task(lib: dict[str, Any]) -> bool:
         path = str(lib["path"])
         dest = game_dir / "libraries" / path
-        bmcl_url = BMCL_MAVEN + path
-        creeper_url = CREEPER_MAVEN + path
-        central_url = CENTRAL_MAVEN + path
-        # Forge/NeoForge 自有构件在 Central 上没有，先走 BMCL；
-        # 其余第三方库优先 Central，速度通常更快。
-        if path.startswith(
-            ("net/minecraftforge/", "net/neoforged/", "de/oceanlabs/",
-             "com/nothome/", "trove/")
-        ):
-            urls = [bmcl_url, creeper_url]
-        else:
-            urls = [central_url, bmcl_url, creeper_url]
-        urls += mirror_urls(str(lib["url"]), "bmclapi")
-        urls.append(central_url)
-        if not str(lib["url"]).startswith("https://libraries.minecraft.net/"):
-            urls.append(FORGE_OFFICIAL_MAVEN + "/" + path)
-            urls.append(f"{NEOFORGE_OFFICIAL_MAVEN}/{path}")
-        seen: set[str] = set()
-        urls = [u for u in urls if not (u in seen or seen.add(u))]
+        urls = _library_urls(path, str(lib["url"]), source)
         try:
             _download(
                 urls,
@@ -915,6 +901,7 @@ def _install_forge_family(
     _preseed_libraries(
         game_dir,
         run_path,
+        source=source,
         progress_cb=progress_cb,
         log_cb=log_cb,
         cancel_event=cancel_event,

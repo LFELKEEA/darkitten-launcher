@@ -421,6 +421,42 @@ class BatchRetryTests(unittest.TestCase):
         )
         self.assertFalse(calls[0]["record_failure"])
 
+    def test_last_candidate_uses_patient_mode(self) -> None:
+        """单线路/最后一条候选没有备选可换，滴流也要让它跑完。"""
+        calls: list[tuple[str, object]] = []
+
+        def fake_download(url, dest, **kwargs):
+            calls.append((url, kwargs.get("patient")))
+            if "first" in url:
+                raise RuntimeError("模拟线路失败")
+            Path(dest).write_bytes(b"ok")
+            return 2
+
+        task = BatchDownload(
+            dest=self.root / "a.bin",
+            urls=[
+                "https://first.example/a.bin",
+                "https://second.example/a.bin",
+            ],
+            size=2,
+            label="a.bin",
+        )
+        with mock.patch.object(
+            downloader, "download_to_file", side_effect=fake_download
+        ):
+            downloaded, failures = download_batch(
+                [task], max_workers=1, retry_delay=0
+            )
+        self.assertEqual(downloaded, 1)
+        self.assertEqual(failures, [])
+        self.assertEqual(
+            calls,
+            [
+                ("https://first.example/a.bin", False),
+                ("https://second.example/a.bin", True),
+            ],
+        )
+
 
 class RecordFailureFlagTests(unittest.TestCase):
     """批量下载失败不应把整体网络档位降级。"""

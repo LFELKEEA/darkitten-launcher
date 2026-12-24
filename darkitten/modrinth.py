@@ -10,7 +10,12 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import net_tune
-from .downloader import DownloadCancelled, download_to_file, http_open as _http_open
+from .downloader import (
+    DownloadCancelled,
+    RouteTooSlow,
+    download_to_file,
+    http_open as _http_open,
+)
 
 MODRINTH_API = "https://api.modrinth.com/v2"
 ProgressCallback = Callable[[int, str], None]
@@ -409,6 +414,9 @@ def _transient_failure(exc: BaseException) -> bool:
     只覆盖瞬时网络问题与 5xx/429；403/404、不支持 Range、SHA1 校验
     失败这类确定性错误重试没有意义，直接换镜像更省时间。
     """
+    # 滴流是线路本身的持续状态，原路重试只会再等两个窗口。
+    if isinstance(exc, RouteTooSlow):
+        return False
     text = str(exc).lower()
     if any(marker in text for marker in _TRANSIENT_MARKERS):
         return True
@@ -538,9 +546,13 @@ def download_mod_file(
         # 官方 CDN 在本会话已连续失败，先走镜像，省掉每个文件的坏线路等待。
         candidates = candidates[1:] + candidates[:1]
     errors: list[str] = []
-    for candidate in candidates:
+    last_index = len(candidates) - 1
+    for index, candidate in enumerate(candidates):
         host = urllib.parse.urlsplit(candidate).hostname or candidate
         official = host.lower().endswith(MODRINTH_CDN_SUFFIX)
+        # 前几条线路确认滴流就立刻换线；最后一条已经没有备选，
+        # 改为耐心跑完，避免“所有线路都慢”时把本可完成的文件判失败。
+        switch_on_slow = index < last_index
         # 官方 CDN 偶发 5xx / 连接重置，原路重试一次通常就能成功；
         # 镜像线路只试一次，避免在死线路上反复等待。
         max_tries = 2 if official else 1
@@ -567,6 +579,10 @@ def download_mod_file(
                         if official
                         else net_tune.stall_timeout()
                     ),
+                    # 外层马上会试下一条线路；确认滴流后立即返回，
+                    # 不要在同一条慢线路上反复重连把时间耗光。
+                    switch_on_slow=switch_on_slow,
+                    patient=not switch_on_slow,
                 )
             except DownloadCancelled:
                 raise

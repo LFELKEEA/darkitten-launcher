@@ -23,6 +23,20 @@ BMCL_OBJECT_URL = (
     "https://bmclapi2.bangbang93.com/v1/objects/"
     "0123456789abcdef0123456789abcdef01234567/client.jar"
 )
+FORGE_URL = (
+    "https://maven.minecraftforge.net/net/minecraftforge/forge/"
+    "1.20.1-47.4.0/forge-1.20.1-47.4.0-installer.jar"
+)
+FORGE_BMCL_URL = (
+    "https://bmclapi2.bangbang93.com/maven/net/minecraftforge/forge/"
+    "1.20.1-47.4.0/forge-1.20.1-47.4.0-installer.jar"
+)
+FORGE_CENTRAL_PREFIX_URL = (
+    "https://maven.minecraftforge.net/org/ow2/asm/asm/9.5/asm-9.5.jar"
+)
+FORGE_CENTRAL_URL = (
+    "https://repo1.maven.org/maven2/org/ow2/asm/asm/9.5/asm-9.5.jar"
+)
 
 
 class InstallerMirrorTests(unittest.TestCase):
@@ -66,6 +80,28 @@ class InstallerMirrorTests(unittest.TestCase):
             )
         )
         self.assertFalse(installer.is_mirror_url(OBJECT_URL))
+
+    def test_forge_artifact_skips_maven_central(self) -> None:
+        # Forge 自己的构件在 Central 上必然 404，不该浪费一个往返。
+        routes = installer.mirror_urls(FORGE_URL, "official")
+        self.assertEqual(routes[0], FORGE_URL)
+        self.assertIn(FORGE_BMCL_URL, routes)
+        self.assertFalse(any("repo1.maven.org" in item for item in routes))
+
+    def test_central_namespace_keeps_central_first(self) -> None:
+        routes = installer.mirror_urls(FORGE_CENTRAL_PREFIX_URL, "official")
+        self.assertEqual(routes[0], FORGE_CENTRAL_URL)
+        self.assertIn(FORGE_CENTRAL_PREFIX_URL, routes)
+        self.assertIn(
+            "https://bmclapi2.bangbang93.com/maven/"
+            "org/ow2/asm/asm/9.5/asm-9.5.jar",
+            routes,
+        )
+
+    def test_explicit_bmclapi_prefers_mirror_for_forge(self) -> None:
+        routes = installer.mirror_urls(FORGE_URL, "bmclapi")
+        self.assertEqual(routes[0], FORGE_BMCL_URL)
+        self.assertIn(FORGE_URL, routes)
 
 
 class InstallClientTests(unittest.TestCase):

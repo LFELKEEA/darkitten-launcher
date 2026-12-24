@@ -23,9 +23,12 @@ from .config import APP_VERSION
 from . import mirrors, net_tune, sources
 
 USER_AGENT = f"DarkittenLauncher/{APP_VERSION} (Minecraft Launcher)"
-# 256 KiB 一块：既能保持吞吐，又能让“长时间无数据”看门狗及时拿到
-# 进度心跳。1 MiB 块在慢速链路上可能十几秒都读不满，会被误判为卡死。
-CHUNK_SIZE = 256 * 1024
+# 16 KiB 一块：HTTPResponse.read(n) 必须攒满 n 字节才返回，读块越大，
+# 慢速连接上“按窗口统计速率”的粒度就越粗。256 KiB 在 20 KB/s 的滴流
+# 线路上要 12.8 秒才返回第一块，低速判定会被拖到十几秒之后。16 KiB
+# 在同样速度下 0.8 秒就能拿到一块，既不影响快速线路的吞吐（底层仍是
+# 缓冲读），又能让看门狗和低速窗口及时工作。
+CHUNK_SIZE = 16 * 1024
 MIN_SEGMENT_SIZE = 1024 * 1024
 MIN_CONNECTION_SIZE = 512 * 1024
 # 小于该大小的单流文件不写 .part.json：断点信息对几百 KB 的文件价值很低，
@@ -79,6 +82,19 @@ class DownloadCancelled(Exception):
 
 class TransferError(Exception):
     """网络传输或校验失败。"""
+
+
+class RouteTooSlow(TransferError):
+    """当前线路慢到不值得等待，调用方应尽快换下一条线路。
+
+    dead=True 表示一个窗口内几乎没有数据（死线路）；否则是连续两个
+    低速窗口后的主动换线。调用方在外层按线路逐个尝试时捕获它即可
+    立刻换路，不必把 8 次滴流预算全耗在同一条坏线路上。
+    """
+
+    def __init__(self, message: str, *, dead: bool = False) -> None:
+        super().__init__(message)
+        self.dead = dead
 
 
 class RangeUnsupported(Exception):
@@ -798,6 +814,44 @@ def _resume_plan(
 # 基本可以断定这条连接已经卡死，干等 stall 超时只会白耗时间。
 SLOW_WINDOW_SECONDS = 5.0
 SLOW_WINDOW_BYTES = 5 * 1024
+# 滴流早断：有些线路并没有死，只是以几十 KB/s 挤数据，看门狗永远
+# 等不到“无数据”，用户却会卡在最后一个文件上几十秒。这里按窗口
+# 均速估算“按当前速度还要下多久”：剩余量越大，越值得断开换线；
+# 快下完时（≤2 MiB）只拦真正的滴流，避免反复重连把收尾拖长。
+SLOW_REMAINING_SECONDS = 45.0
+SLOW_REMAINING_MIN_BYTES = 2 * 1024 * 1024
+# 整文件总速率低于该值才认为线路明显偏慢；多分段下载按连接数摊薄，
+# 4/8 个分段时单段门槛自动降低，正常波动不会被当成滴流。
+SLOW_RATE_TOTAL = 384 * 1024
+SLOW_RATE_FLOOR = 12 * 1024
+# 小文件（剩余 ≤2 MiB）没有“剩余时间”可算，用绝对下限兜底。
+SLOW_SMALL_RATE = 24 * 1024
+# 同一次下载里最多主动断开这么多次。全部线路都慢时，反复换线只会
+# 增加握手和退避开销；用满后本次下载不再做滴流早断，靠断点续传跑完。
+SLOW_MAX_ABORTS = 8
+# 外层已经准备好备用线路时（switch_on_slow），连续两个低速窗口就
+# 放弃当前线路；一个窗口可能只是网络抖动，两个窗口足够确认滴流。
+SWITCH_SLOW_ABORTS = 2
+
+
+def _slow_rate_for(connections: int) -> float:
+    """按连接数摊薄的低速门槛（字节/秒）。"""
+    count = max(1, int(connections or 1))
+    return max(float(SLOW_RATE_FLOOR), float(SLOW_RATE_TOTAL) / count)
+
+
+def _connection_too_slow(
+    rate: float, remaining: int, slow_rate: float
+) -> bool:
+    """窗口均速是否慢到值得断开换线。"""
+    if rate <= 0 or remaining <= 0:
+        return False
+    if remaining <= SLOW_REMAINING_MIN_BYTES:
+        return rate < SLOW_SMALL_RATE
+    return (
+        rate < slow_rate
+        and remaining / rate > SLOW_REMAINING_SECONDS
+    )
 
 
 def _download_segment(
@@ -813,17 +867,27 @@ def _download_segment(
     preferred: int = 0,
     end_ref: list[int] | None = None,
     limiter: threading.BoundedSemaphore | None = None,
+    slow_rate: float = 0.0,
+    switch_on_slow: bool = False,
+    patient: bool = False,
 ) -> None:
     # end_ref 是动态分片共享的单元素列表：别的线程切走尾部后会把终点
     # 改小，这里每读一块都重新取当前终点，绝不重复下载已切走的字节。
     attempts = max(1, int(attempts or net_tune.attempts()))
     timeout = float(timeout or net_tune.timeout())
+    slow_rate = float(slow_rate) or float(SLOW_RATE_TOTAL)
     candidates = _url_candidates(urls)
     if not candidates:
         raise TransferError("没有可用的下载地址")
     failed_sources: set[int] = set()
     uses = 0
-    max_uses = attempts * len(candidates)
+    # 滴流早断不消耗正常的线路重试预算，否则几条慢线路就能把
+    # attempts 用完，最后报“分段下载失败”而不是让文件继续续传。
+    max_uses = attempts * len(candidates) + SLOW_MAX_ABORTS
+    slow_aborts = 0
+    # patient=True 用于“已经没有备选线路”的最后一条：只放弃完全不动
+    # 的死连接，滴流不管多慢都让它跑完，避免把本可成功的下载判失败。
+    adaptive_slow = not patient
     last_error: Exception | None = None
 
     def target_end() -> int:
@@ -891,9 +955,26 @@ def _download_segment(
                             guard.touch()
                         on_bytes(len(chunk))
                         now = time.monotonic()
-                        if now - window_start >= SLOW_WINDOW_SECONDS:
+                        elapsed = now - window_start
+                        if elapsed >= SLOW_WINDOW_SECONDS:
                             if window_bytes < SLOW_WINDOW_BYTES:
-                                raise TransferError(
+                                raise RouteTooSlow(
+                                    "连接速度过低，正在切换线路",
+                                    dead=True,
+                                )
+                            remaining_now = target_end() - (
+                                start + written
+                            ) + 1
+                            rate = window_bytes / max(0.001, elapsed)
+                            if adaptive_slow and _connection_too_slow(
+                                rate, remaining_now, slow_rate
+                            ):
+                                slow_aborts += 1
+                                if slow_aborts >= SLOW_MAX_ABORTS:
+                                    # 所有线路都慢：再换下去只是反复
+                                    # 握手，关掉早断让当前线路跑完。
+                                    adaptive_slow = False
+                                raise RouteTooSlow(
                                     "连接速度过低，正在切换线路"
                                 )
                             window_start = now
@@ -913,12 +994,25 @@ def _download_segment(
             last_error = RangeUnsupported()
             continue
         except TransferError as exc:
+            # 外层按线路逐个尝试时，确认滴流后立刻抛回去换线路，
+            # 不要把 8 次早断预算全耗在同一条慢线路上。
+            if (
+                switch_on_slow
+                and isinstance(exc, RouteTooSlow)
+                and (exc.dead or slow_aborts >= SWITCH_SLOW_ABORTS)
+            ):
+                raise
             # 范围异常时不要沿用可能已经损坏的分段，下一轮从头开始。
             if "错误的分段范围" in str(exc):
                 _remove_quietly(path)
             last_error = exc
             if uses < max_uses:
-                time.sleep(0.4 * min(3, uses))
+                # 低速早断是主动换线，不需要长退避；普通传输错误
+                # 才逐次拉长等待，避免对故障线路猛敲。
+                if "速度过低" in str(exc):
+                    time.sleep(0.15)
+                else:
+                    time.sleep(0.4 * min(3, uses))
         except Exception as exc:
             if cancel_event is not None and cancel_event.is_set():
                 raise DownloadCancelled() from None
@@ -973,6 +1067,9 @@ def _run_dynamic_segments(
     threads: int,
     attempts: int = 0,
     limiter: threading.BoundedSemaphore | None = None,
+    slow_rate: float = 0.0,
+    switch_on_slow: bool = False,
+    patient: bool = False,
 ) -> dict[int, list[int]]:
     """动态分片调度：空闲线程从剩余量最大的分片尾部切走 40%。
 
@@ -1078,6 +1175,9 @@ def _run_dynamic_segments(
                     preferred=task.index,
                     end_ref=task.end_ref,
                     limiter=limiter,
+                    slow_rate=slow_rate,
+                    switch_on_slow=switch_on_slow,
+                    patient=patient,
                 )
             except DownloadCancelled:
                 # 用户取消或别的线程已判失败；主线程统一收尾。
@@ -1122,15 +1222,22 @@ def _download_single(
     guard: _DownloadGuard | None = None,
     timeout: float | None = None,
     limiter: threading.BoundedSemaphore | None = None,
+    slow_rate: float = 0.0,
+    switch_on_slow: bool = False,
+    patient: bool = False,
 ) -> tuple[str, int]:
     attempts = max(1, int(attempts or net_tune.attempts()))
     timeout = float(timeout or net_tune.timeout())
+    slow_rate = float(slow_rate) or float(SLOW_RATE_TOTAL)
     candidates = _url_candidates(urls)
     if not candidates:
         raise TransferError("没有可用的下载地址")
     last_error: Exception | None = None
     uses = 0
-    max_uses = attempts * len(candidates)
+    max_uses = attempts * len(candidates) + SLOW_MAX_ABORTS
+    slow_aborts = 0
+    # patient=True：最后一条线路只放弃完全不动，不因滴流反复重连。
+    adaptive_slow = not patient
     while uses < max_uses:
         _check_cancel(cancel_event)
         url = candidates[uses % len(candidates)]
@@ -1210,9 +1317,24 @@ def _download_single(
                         if expected and written > expected:
                             raise TransferError("服务器返回了超出预期大小的数据")
                         now = time.monotonic()
-                        if now - window_start >= SLOW_WINDOW_SECONDS:
+                        elapsed = now - window_start
+                        if elapsed >= SLOW_WINDOW_SECONDS:
                             if window_bytes < SLOW_WINDOW_BYTES:
-                                raise TransferError(
+                                raise RouteTooSlow(
+                                    "连接速度过低，正在切换线路",
+                                    dead=True,
+                                )
+                            remaining_now = (
+                                max(0, expected - written) if expected else 0
+                            )
+                            rate = window_bytes / max(0.001, elapsed)
+                            if adaptive_slow and _connection_too_slow(
+                                rate, remaining_now, slow_rate
+                            ):
+                                slow_aborts += 1
+                                if slow_aborts >= SLOW_MAX_ABORTS:
+                                    adaptive_slow = False
+                                raise RouteTooSlow(
                                     "连接速度过低，正在切换线路"
                                 )
                             window_start = now
@@ -1228,9 +1350,19 @@ def _download_single(
         except Exception as exc:
             if cancel_event is not None and cancel_event.is_set():
                 raise DownloadCancelled() from None
+            # 外层按线路逐个尝试时，确认滴流后立刻抛回去换线路。
+            if (
+                switch_on_slow
+                and isinstance(exc, RouteTooSlow)
+                and (exc.dead or slow_aborts >= SWITCH_SLOW_ABORTS)
+            ):
+                raise
             last_error = exc
             if uses < max_uses:
-                time.sleep(0.4 * min(3, uses))
+                if "速度过低" in str(exc):
+                    time.sleep(0.15)
+                else:
+                    time.sleep(0.4 * min(3, uses))
     raise TransferError(f"下载失败：{last_error}")
 
 
@@ -1250,6 +1382,8 @@ def _download_to_file_impl(
     attempts: int | None = None,
     record_failure: bool = True,
     connection_limiter: threading.BoundedSemaphore | None = None,
+    switch_on_slow: bool = False,
+    patient: bool = False,
 ) -> int:
     """下载到目标文件，支持多连接分段、跨会话续传、取消与 SHA1 校验。
 
@@ -1270,6 +1404,8 @@ def _download_to_file_impl(
     # 参数没显式指定时按当前网络档位取：弱网少并发、长超时、多重试。
     timeout = float(timeout or net_tune.timeout())
     connections = net_tune.connections(6 if connections is None else connections)
+    # 低速门槛按连接数摊薄：4 段下载时每段跑到总量的 1/4 就不算滴流。
+    slow_rate = _slow_rate_for(connections)
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")
@@ -1416,6 +1552,9 @@ def _download_to_file_impl(
                         threads=min(len(ranges), MAX_SEGMENTS),
                         attempts=attempts or 0,
                         limiter=connection_limiter,
+                        slow_rate=slow_rate,
+                        switch_on_slow=switch_on_slow,
+                        patient=patient,
                     )
                     ranges = [
                         (index, pair[0], pair[1])
@@ -1439,6 +1578,9 @@ def _download_to_file_impl(
                                 timeout=timeout,
                                 preferred=index,
                                 limiter=connection_limiter,
+                                slow_rate=slow_rate,
+                                switch_on_slow=switch_on_slow,
+                                patient=patient,
                             )
                             for index, start, end in ranges
                         ]
@@ -1525,6 +1667,10 @@ def _download_to_file_impl(
                 guard=guard,
                 timeout=timeout,
                 limiter=connection_limiter,
+                # 单流只有一条连接，按整文件门槛判定。
+                slow_rate=SLOW_RATE_TOTAL,
+                switch_on_slow=switch_on_slow,
+                patient=patient,
             )
 
         _check_cancel(cancel_event)
@@ -1570,6 +1716,8 @@ def download_to_file(
     attempts: int | None = None,
     record_failure: bool = True,
     connection_limiter: threading.BoundedSemaphore | None = None,
+    switch_on_slow: bool = False,
+    patient: bool = False,
 ) -> int:
     """下载到目标文件，带取消看门狗与长时间无数据保护。
 
@@ -1582,6 +1730,13 @@ def download_to_file(
 
     record_failure=False 时失败不计入全局网络档位，供批量下载等会自行
     重试的场景使用，避免个别文件把整体并发降到弱网档位。
+
+    switch_on_slow=True 时，连续两个低速窗口就抛出 RouteTooSlow，
+    让外层按候选线路逐个尝试的调用方立刻换线；urls 已包含备用线路
+    时保持默认 False，由分段线程自己轮转。
+
+    patient=True 用于外层已无备选线路的最后一条：只放弃完全无数据的
+    死线，慢但仍在传输的线路会一直下完，不因滴流反复重连。
     """
     cancel_event = cancel_event or threading.Event()
     # 首次下载前确认一次网络档位；后续调用直接用缓存结果，不会反复测速。
@@ -1606,6 +1761,8 @@ def download_to_file(
             attempts=attempts,
             record_failure=record_failure,
             connection_limiter=connection_limiter,
+            switch_on_slow=switch_on_slow,
+            patient=patient,
         )
     finally:
         guard.stop()
@@ -1766,6 +1923,11 @@ def download_batch(
         "last_activity": time.time(),
         "max_percent": start_pct,
         "slow_note": "",
+        # 短窗口速率，收尾阶段显示“当前 xx KB/s”。只是提示，不参与
+        # 任何调度；用指数滑动平均避免界面数字来回跳。
+        "rate": 0.0,
+        "rate_bytes": 0,
+        "rate_time": time.time(),
     }
     # 以任务下标为键：重试成功时可以直接移除，不会重复计数。
     failures: dict[int, str] = {}
@@ -1790,7 +1952,34 @@ def download_batch(
             done_bytes = state["bytes"]
             done_tasks = state["tasks"]
             note = state["slow_note"]
+            rate_elapsed = now - state["rate_time"]
+            if rate_elapsed >= 0.5:
+                delta = max(0, done_bytes - state["rate_bytes"])
+                instant = delta / rate_elapsed
+                previous = state["rate"]
+                state["rate"] = (
+                    instant if previous <= 0 else previous * 0.4 + instant * 0.6
+                )
+                state["rate_bytes"] = done_bytes
+                state["rate_time"] = now
+            rate = state["rate"]
         if progress_cb is None:
+            return
+        remaining_tasks = total_tasks - done_tasks
+        if 0 < remaining_tasks <= 2:
+            # 收尾阶段不再显示“42/43”，改为用户真正关心的信息：
+            # 还剩几个文件、多大、现在跑多快。尾文件卡住时能一眼看出
+            # 是在慢慢传还是完全没数据。
+            message = f"{label} 剩余 {remaining_tasks} 个文件"
+            if total_bytes:
+                remaining_bytes = max(0, total_bytes - done_bytes)
+                message += f" {remaining_bytes / 1024 / 1024:.1f} MB"
+            if rate > 0:
+                if rate >= 1024 * 1024:
+                    message += f" · 当前 {rate / 1024 / 1024:.1f} MB/s"
+                else:
+                    message += f" · 当前 {rate / 1024:.0f} KB/s"
+            progress_cb(percent, message + note)
             return
         message = f"{label} {done_tasks}/{total_tasks}"
         if total_bytes:
@@ -1816,26 +2005,44 @@ def download_batch(
             previous = per_task_done.pop(index, 0)
             state["bytes"] -= previous
 
-    def task_connections(task: BatchDownload) -> int:
-        """按文件大小给分段连接：小文件单流，大文件才多连接。"""
+    def task_connections(task: BatchDownload, tail: bool = False) -> int:
+        """按文件大小给分段连接：小文件单流，大文件才多连接。
+
+        tail 为 True 时批次里只剩一两个文件，其它连接早已空闲，
+        给 >8 MiB 的尾文件临时翻倍分段，避免最后一条连接拖尾。
+        """
         size = max(0, int(task.size or 0))
         if size and size < 1024 * 1024:
             return 1
         if size and size < 8 * 1024 * 1024:
             return min(2, connections)
         if size and size < 32 * 1024 * 1024:
-            return min(8, connections)
-        return connections
+            count = min(8, connections)
+        else:
+            count = connections
+        if tail and connections >= 2:
+            count = max(count, min(8, int(connections) * 2))
+        return count
 
     def attempt(
         url: str,
         task: BatchDownload,
         index: int,
         extra_urls: list[str] | None = None,
+        patient: bool = False,
     ) -> bool:
         local_cancel = threading.Event()
         stop_watch = threading.Event()
         last_data = [time.monotonic()]
+        func = download_func or download_to_file
+        # 内置下载器自己带 socket 超时和 stall 看门狗，批次看门狗只是
+        # “整条链路真的不动了”的最后防线。窗口必须覆盖一次 16 KiB
+        # 读块在滴流线路上的耗时，否则 0.6 KB/s 级别的连接会在读到
+        # 一半时被批次层取消。自定义下载函数没有这层保护，仍按
+        # stall_idle 兜底。
+        watch_idle = float(stall_idle)
+        if func is download_to_file:
+            watch_idle = max(watch_idle, net_tune.stall_timeout() + 30.0)
 
         def on_bytes(done: int, _total: int) -> None:
             last_data[0] = time.monotonic()
@@ -1846,7 +2053,7 @@ def download_batch(
                 if cancel_event.is_set():
                     local_cancel.set()
                     return
-                if time.monotonic() - last_data[0] >= float(stall_idle):
+                if time.monotonic() - last_data[0] >= watch_idle:
                     local_cancel.set()
                     return
 
@@ -1854,16 +2061,18 @@ def download_batch(
             target=watch, name="dkl-batch-stall", daemon=True
         )
         watcher.start()
-        func = download_func or download_to_file
         extra: dict[str, object] = {}
         if func is download_to_file:
             # 批量层会自行重试，失败不再计入全局网络档位，避免导入到
             # 一半时被个别文件误判成弱网。
             extra["record_failure"] = False
+            extra["patient"] = bool(patient)
             if limiter is not None:
                 extra["connection_limiter"] = limiter
             if extra_urls:
                 extra["urls"] = extra_urls
+        with lock:
+            tail = total_tasks - state["tasks"] <= 2
         try:
             func(
                 url,
@@ -1872,14 +2081,14 @@ def download_batch(
                 size=task.size,
                 cancel_event=local_cancel,
                 progress_cb=on_bytes,
-                connections=task_connections(task),
+                connections=task_connections(task, tail),
                 **extra,
             )
         except DownloadCancelled:
             if cancel_event.is_set():
                 raise
             raise TransferError(
-                f"连续 {float(stall_idle):.0f} 秒没有新数据，已切换线路"
+                f"连续 {watch_idle:.0f} 秒没有新数据，已切换线路"
             )
         finally:
             stop_watch.set()
@@ -1909,21 +2118,36 @@ def download_batch(
         if task.parallel_urls and len(candidates) > 1:
             # 同一文件的镜像线路交给下载器内部分段轮转：主 URL 作为
             # 断点身份保持不变，切换线路时已下载的分段不会作废。
-            try:
-                attempt(candidates[0], task, index, extra_urls=candidates[1:])
-                succeeded = True
-            except DownloadCancelled:
-                raise
-            except Exception as exc:
-                errors.append(str(exc))
+            # 批次看门狗只说明“这次连接卡住了”，不代表线路不可用；
+            # 同一个线路列表再续传一次，20 秒抖动不会直接毁掉整个导入。
+            for retry_index in range(2):
+                try:
+                    attempt(
+                        candidates[0], task, index, extra_urls=candidates[1:]
+                    )
+                    succeeded = True
+                    break
+                except DownloadCancelled:
+                    raise
+                except Exception as exc:
+                    errors.append(str(exc))
+                    if cancel_event.is_set():
+                        raise
+                    if retry_index == 0:
+                        reset_file(index)
+                        time.sleep(0.3)
         else:
             for position, url in enumerate(candidates):
                 if cancel_event.is_set():
                     raise DownloadCancelled()
                 if position:
                     reset_file(index)
+                # 最后一条候选且没有后续回退时才用 patient：滴流线路
+                # 换无可换，慢也比整文件判失败强；前面还有备选线路时
+                # 仍让低速早断尽快换线。
+                patient = position == len(candidates) - 1 and task.fallback is None
                 try:
-                    attempt(url, task, index)
+                    attempt(url, task, index, patient=patient)
                     succeeded = True
                     break
                 except DownloadCancelled:
@@ -1943,8 +2167,9 @@ def download_batch(
                 if cancel_event.is_set():
                     raise DownloadCancelled()
                 reset_file(index)
+                # 回退线路是最后手段，滴流也让它跑完。
                 try:
-                    attempt(url, task, index)
+                    attempt(url, task, index, patient=True)
                     succeeded = True
                     break
                 except DownloadCancelled:

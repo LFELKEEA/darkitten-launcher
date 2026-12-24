@@ -21,6 +21,7 @@ from .downloader import (
 )
 from .installer import Installer
 from .loaders import install_loader
+from .modrinth import download_candidates
 from .paths import version_game_dir
 from .packs import loader_stage_percent, normalize_version_id
 from .versions import version_json_path
@@ -557,6 +558,19 @@ def _modrinth_fallback_urls(sha1: str) -> list[str]:
     return list(dict.fromkeys(result))
 
 
+def _with_mirrors(urls: list[str]) -> list[str]:
+    """给每个 Modrinth 地址补上 MCIM / cdn-raw 镜像线路。
+
+    国内网络下官方 CDN 经常被限到 1 KB/s 以下，而 MCIM 镜像同文件
+    能跑到十几 KB/s。整合包以前只走官方地址，几十个文件里总有几
+    个卡在滴流上；补上镜像后下载器可以在分段线程里轮转。
+    """
+    expanded: list[str] = []
+    for url in urls:
+        expanded.extend(download_candidates(url))
+    return list(dict.fromkeys(expanded))
+
+
 def _preferred_urls(item: ModrinthFile) -> list[str]:
     """ForgeCDN 在部分网络下不可达时，优先换成 Modrinth CDN。"""
     cdn = [
@@ -565,8 +579,8 @@ def _preferred_urls(item: ModrinthFile) -> list[str]:
         if (urlparse(url).hostname or "").lower() == "cdn.modrinth.com"
     ]
     if cdn:
-        return list(dict.fromkeys(cdn + item.urls))
-    return list(dict.fromkeys(_modrinth_fallback_urls(item.sha1) + item.urls))
+        return _with_mirrors(cdn + item.urls)
+    return _with_mirrors(_modrinth_fallback_urls(item.sha1) + item.urls)
 
 
 def _inside(root: Path, path: Path) -> Path:
@@ -848,7 +862,7 @@ def import_modrinth_pack(
                 for url in item_urls
             ):
                 return []
-            return _modrinth_fallback_urls(item.sha1)
+            return _with_mirrors(_modrinth_fallback_urls(item.sha1))
 
         pending.append(
             BatchDownload(
