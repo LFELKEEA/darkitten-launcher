@@ -59,6 +59,9 @@ _TUNING = {
         "connections": 64,
         "stall": 12.0,
         "workers": 40,
+        # 资源文件普遍只有几 KB，瓶颈在请求开销而不是带宽；
+        # 只放宽这一类下载的并发，不动全局 workers 上限。
+        "asset_workers": 48,
     },
     "normal": {
         "timeout": 12.0,
@@ -66,6 +69,7 @@ _TUNING = {
         "connections": 64,
         "stall": 20.0,
         "workers": 32,
+        "asset_workers": 32,
     },
     "weak": {
         # 弱网只降并发，不再把「超时 × 重试」同时放大：5 次 × 20 秒
@@ -75,6 +79,7 @@ _TUNING = {
         "connections": 2,
         "stall": 60.0,
         "workers": 3,
+        "asset_workers": 3,
     },
     "offline": {
         "timeout": 10.0,
@@ -82,6 +87,7 @@ _TUNING = {
         "connections": 1,
         "stall": 45.0,
         "workers": 1,
+        "asset_workers": 1,
     },
 }
 
@@ -322,6 +328,17 @@ def workers(default: int = 8) -> int:
     except (TypeError, ValueError):
         value = 8
     return max(1, min(value, int(_tuning()["workers"])))
+
+
+def asset_workers(default: int = 8) -> int:
+    """资源小文件专用并发：只影响资源补全，不动全局 worker 上限。"""
+    try:
+        value = max(1, int(default))
+    except (TypeError, ValueError):
+        value = 8
+    tuning = _tuning()
+    cap = tuning.get("asset_workers", tuning["workers"])
+    return max(1, min(value, int(cap)))
 
 
 def prefer_cache() -> bool:

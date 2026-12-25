@@ -111,6 +111,17 @@ class TuningTests(unittest.TestCase):
         self.assertEqual(net_tune.workers(16), 16)
         self.assertEqual(net_tune.workers(64), 32)
 
+    def test_asset_workers_only_relaxes_fast(self) -> None:
+        _reset("fast")
+        self.assertEqual(net_tune.asset_workers(64), 48)
+        self.assertEqual(net_tune.workers(64), 40)
+        _reset("normal")
+        self.assertEqual(net_tune.asset_workers(64), 32)
+        _reset("weak")
+        self.assertEqual(net_tune.asset_workers(64), 3)
+        _reset("offline")
+        self.assertEqual(net_tune.asset_workers(64), 1)
+
 
 class AdaptTests(unittest.TestCase):
     def setUp(self) -> None:

@@ -936,8 +936,8 @@ class Installer:
         if tasks:
             self.log(f"需要下载 {len(tasks)} 个资源文件")
             with ThreadPoolExecutor(
-                max_workers=net_tune.workers(
-                    max(8, min(48, self.threads * 4))
+                max_workers=net_tune.asset_workers(
+                    max(8, min(64, self.threads * 4))
                 )
             ) as pool:
                 futures = [pool.submit(worker, task) for task in tasks]
