@@ -49,12 +49,14 @@ from ...config import (
     APP_VERSION,
     DEFAULT_UPDATE_URL,
 )
-from ... import judgement, oc
+from ... import chat_privacy, judgement, oc
 from ...java import JavaInfo, probe_java
 from ...microsoft_auth import is_legacy_client_id
 from ...skins import account_face_pixmap
 from ...snapshots import list_snapshots, snapshot_dir
 from ...workers import (
+    ChatAgentDownloadWorker,
+    ChatAgentManifestWorker,
     CleanupWorker,
     DiagnosticsWorker,
     SnapshotCreateWorker,
@@ -181,6 +183,7 @@ class SettingsPage(QWidget):
                     self._build_game_card(),
                     self._build_snapshot_card(),
                     self._build_behavior_card(),
+                    self._build_chat_privacy_card(),
                 ],
             ),
             (
@@ -789,6 +792,67 @@ class SettingsPage(QWidget):
         layout.addWidget(
             self._row("额外 JVM 参数", "启动游戏时附加到 Java 命令行的参数。", self.jvm_edit)
         )
+        return card
+
+    def _build_chat_privacy_card(self) -> QWidget:
+        card = Card()
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(20, 16, 20, 10)
+        layout.setSpacing(0)
+        layout.addLayout(
+            self._card_header(
+                "实验功能 · 聊天隐私",
+                "组件独立发布，默认关闭；开启后由启动器下载并校验，不随安装包分发。",
+            )
+        )
+        layout.addSpacing(4)
+
+        control = QWidget()
+        control_layout = QHBoxLayout(control)
+        control_layout.setContentsMargins(0, 0, 0, 0)
+        control_layout.setSpacing(6)
+        self.chat_privacy_switch = Switch()
+        self.chat_privacy_switch.setChecked(
+            bool(getattr(self.main.config, "chat_privacy_enabled", False))
+        )
+        self.chat_privacy_switch.toggled.connect(self._on_chat_privacy_toggled)
+        self.chat_privacy_refresh = icon_button("refresh", "重新检查并下载组件")
+        self.chat_privacy_refresh.clicked.connect(self._refresh_chat_privacy)
+        control_layout.addWidget(self.chat_privacy_switch)
+        control_layout.addWidget(self.chat_privacy_refresh)
+        layout.addWidget(
+            self._row(
+                "发送不带签名的聊天消息",
+                "适用于 1.19.1 及以后的原版、Fabric、Quilt、Forge、NeoForge 客户端。",
+                control,
+            )
+        )
+
+        self.chat_privacy_hint = QLabel("")
+        self.chat_privacy_hint.setObjectName("Tiny")
+        self.chat_privacy_hint.setWordWrap(True)
+        self.chat_privacy_hint.setContentsMargins(0, 2, 0, 8)
+        layout.addWidget(self.chat_privacy_hint)
+
+        note = QLabel(
+            "用途：聊天消息不附带 Mojang 签名后，服务器无法凭聊天记录生成可上报的举报凭据。\n"
+            "限制：服务器开启 enforce-secure-profile=true 时，客户端会按原版行为禁用聊天，"
+            "本组件不会绕过；已安装 No Chat Reports 时自动跳过；只影响聊天签名，"
+            "不改变账户、皮肤、模组或其它验证。\n"
+            "风险：实验功能，游戏更新可能让它失效；失效时游戏仍会正常启动。"
+            "组件不读取聊天内容，也不会上传任何数据。"
+        )
+        note.setObjectName("Tiny")
+        note.setWordWrap(True)
+        note.setContentsMargins(0, 0, 0, 12)
+        layout.addWidget(note)
+
+        self._chat_release: chat_privacy.ChatAgentRelease | None = None
+        self._chat_manifest_worker: ChatAgentManifestWorker | None = None
+        self._chat_download_worker: ChatAgentDownloadWorker | None = None
+        self._chat_enable_after = False
+        self._chat_force_download = False
+        self._update_chat_privacy_hint()
         return card
 
     def _build_launcher_card(self) -> QWidget:
@@ -2117,6 +2181,161 @@ class SettingsPage(QWidget):
             "关闭窗口后将留在后台运行" if checked else "关闭窗口将直接退出",
             "success" if checked else "info",
         )
+
+    @property
+    def _chat_busy(self) -> bool:
+        return (
+            self._chat_manifest_worker is not None
+            or self._chat_download_worker is not None
+        )
+
+    def _chat_privacy_text(self) -> str:
+        cfg = self.main.config
+        enabled = bool(getattr(cfg, "chat_privacy_enabled", False))
+        agent = chat_privacy.cached_agent()
+        if self._chat_busy:
+            return "正在准备聊天隐私组件，请稍候…"
+        if agent is None:
+            if enabled:
+                return (
+                    "已开启，但组件文件缺失或校验失败，启动时不会注入。"
+                    "点右侧刷新按钮重新下载。"
+                )
+            return (
+                "组件未下载。开启后会从发布清单下载并用 SHA-256 校验，"
+                "不随启动器安装包分发。"
+            )
+        if agent.agent_api > chat_privacy.AGENT_API:
+            return f"已下载 v{agent.version}，但需要更新版本的启动器才能使用。"
+        if not enabled:
+            return f"组件已下载（v{agent.version}），当前未启用。"
+        return (
+            f"已启用（v{agent.version}）。启动 1.19.1 及以上版本时注入；"
+            "服务器强制安全聊天时原版会禁用聊天。"
+        )
+
+    def _update_chat_privacy_hint(self) -> None:
+        if hasattr(self, "chat_privacy_hint"):
+            self.chat_privacy_hint.setText(self._chat_privacy_text())
+
+    def _sync_chat_privacy_switch(self) -> None:
+        self.chat_privacy_switch.blockSignals(True)
+        self.chat_privacy_switch.setChecked(
+            bool(getattr(self.main.config, "chat_privacy_enabled", False))
+        )
+        self.chat_privacy_switch.blockSignals(False)
+
+    def _on_chat_privacy_toggled(self, checked: bool) -> None:
+        cfg = self.main.config
+        if not checked:
+            if bool(cfg.chat_privacy_enabled):
+                cfg.chat_privacy_enabled = False
+                cfg.save()
+                self.main.toast("聊天隐私组件已关闭", "info")
+            self._update_chat_privacy_hint()
+            return
+        if self._chat_busy:
+            return
+        agent = chat_privacy.cached_agent_ready()
+        if agent is not None:
+            if not bool(cfg.chat_privacy_enabled):
+                cfg.chat_privacy_enabled = True
+                cfg.save()
+            self.main.toast(f"聊天隐私组件已启用（v{agent.version}）", "success")
+            self._update_chat_privacy_hint()
+            return
+        self._chat_enable_after = True
+        self._chat_force_download = chat_privacy.cached_agent() is None
+        self._start_chat_manifest()
+
+    def _refresh_chat_privacy(self) -> None:
+        if self._chat_busy:
+            return
+        self._chat_enable_after = bool(
+            getattr(self.main.config, "chat_privacy_enabled", False)
+        )
+        self._chat_force_download = chat_privacy.cached_agent_ready() is None
+        self._start_chat_manifest()
+
+    def _start_chat_manifest(self) -> None:
+        self._chat_prev_enabled = bool(
+            getattr(self.main.config, "chat_privacy_enabled", False)
+        )
+        self.chat_privacy_switch.setEnabled(False)
+        self.chat_privacy_refresh.setEnabled(False)
+        self.chat_privacy_hint.setText("正在读取组件发布清单…")
+        self._chat_release = None
+        worker = ChatAgentManifestWorker(
+            str(self.main.config.update_url or DEFAULT_UPDATE_URL),
+            self.main,
+        )
+        self._chat_manifest_worker = worker
+        worker.ready.connect(self._on_chat_manifest)
+        worker.start()
+
+    def _on_chat_manifest(self, release, error: str) -> None:
+        self._chat_manifest_worker = None
+        if error:
+            self._finish_chat_privacy(False, f"读取组件发布清单失败：{error}")
+            return
+        problem = chat_privacy.release_problem(release)
+        if problem:
+            self._finish_chat_privacy(False, problem)
+            return
+        self._chat_release = release
+        cached = chat_privacy.cached_agent_ready()
+        if (
+            not self._chat_force_download
+            and cached is not None
+            and cached.version == release.version
+        ):
+            self._finish_chat_privacy(
+                True, f"聊天隐私组件已是最新（v{release.version}）"
+            )
+            return
+        self._start_chat_download(release)
+
+    def _start_chat_download(self, release) -> None:
+        self.chat_privacy_hint.setText(
+            f"正在下载聊天隐私组件 v{release.version}…"
+        )
+        worker = ChatAgentDownloadWorker(
+            release,
+            threads=int(self.main.config.download_threads or 4),
+            parent=self.main,
+        )
+        self._chat_download_worker = worker
+        worker.progress.connect(self._on_chat_download_progress)
+        worker.finished.connect(self._on_chat_download_finished)
+        worker.start()
+
+    def _on_chat_download_progress(self, percent: int, message: str) -> None:
+        self.chat_privacy_hint.setText(message or f"正在下载组件 {percent}%")
+
+    def _on_chat_download_finished(self, ok: bool, message: str, path: str) -> None:
+        self._chat_download_worker = None
+        if ok and self._chat_enable_after:
+            cfg = self.main.config
+            if not bool(cfg.chat_privacy_enabled):
+                cfg.chat_privacy_enabled = True
+                cfg.save()
+        self._finish_chat_privacy(ok, message)
+
+    def _finish_chat_privacy(self, ok: bool, message: str) -> None:
+        cfg = self.main.config
+        if not ok:
+            # 失败时回到操作前的状态：开启失败就关回去，刷新失败保持原状。
+            previous = bool(getattr(self, "_chat_prev_enabled", False))
+            if bool(cfg.chat_privacy_enabled) != previous:
+                cfg.chat_privacy_enabled = previous
+                cfg.save()
+        self._chat_enable_after = False
+        self._chat_force_download = False
+        self._sync_chat_privacy_switch()
+        self.chat_privacy_switch.setEnabled(True)
+        self.chat_privacy_refresh.setEnabled(True)
+        self._update_chat_privacy_hint()
+        self.main.toast(message, "success" if ok else "error")
 
     def _save_isolation(self, checked: bool) -> None:
         checked = bool(checked)

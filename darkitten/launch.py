@@ -479,6 +479,7 @@ def prepare_launch(
     (run_dir / "mods").mkdir(parents=True, exist_ok=True)
 
     offline_runtime = None
+    injected_jvm: list[str] = []
     if account.is_littleskin:
         # LittleSkin 使用 authlib-injector 把游戏的验证请求指向 LittleSkin
         # Yggdrasil。皮肤由 LittleSkin 服务器直接提供，不再启动本地皮肤服务。
@@ -489,11 +490,12 @@ def prepare_launch(
             jar = ensure_authlib_jar(status_cb)
         except Exception as exc:
             raise LaunchError(f"LittleSkin 登录组件准备失败：{exc}") from exc
-        jvm_args = [
-            f"-javaagent:{jar}={LITTLESKIN_API}",
-            "-Dauthlibinjector.side=client",
-        ]
-        command[main_index:main_index] = jvm_args
+        injected_jvm.extend(
+            [
+                f"-javaagent:{jar}={LITTLESKIN_API}",
+                "-Dauthlibinjector.side=client",
+            ]
+        )
         warnings.append(
             f"已启用 LittleSkin 登录：{name} · 皮肤与披风由 LittleSkin 提供"
         )
@@ -507,9 +509,27 @@ def prepare_launch(
         except Exception as exc:
             warnings.append(f"离线皮肤暂不可用：{exc}")
         if offline_runtime is not None:
-            command[main_index:main_index] = offline_runtime.jvm_args
+            injected_jvm.extend(offline_runtime.jvm_args)
             if offline_runtime.note:
                 warnings.append(offline_runtime.note)
+
+    # 聊天隐私组件独立发布、按需下载；启动器只负责版本门控与注入。
+    if bool(getattr(cfg, "chat_privacy_enabled", False)):
+        try:
+            from . import chat_privacy
+
+            decision = chat_privacy.resolve_for_launch(
+                resolved.game_version, run_dir / "mods"
+            )
+        except Exception as exc:
+            warnings.append(f"聊天隐私组件检查失败：{exc}")
+        else:
+            if decision.path is not None:
+                injected_jvm.append(f"-javaagent:{decision.path}")
+            if decision.warning:
+                warnings.append(decision.warning)
+    if injected_jvm:
+        command[main_index:main_index] = injected_jvm
 
     return LaunchPlan(
         command=command,

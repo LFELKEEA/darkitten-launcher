@@ -705,6 +705,7 @@ def deploy_github(version: str, repo: str, source: Path) -> str:
             "update.json",
             "companion_release.json",
             "mod_agent_release.json",
+            "chat_agent_release.json",
             "app.js",
             "index.html",
             "style.css",

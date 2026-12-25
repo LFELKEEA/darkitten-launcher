@@ -464,6 +464,32 @@ def read_jar_declarations(
     return decl
 
 
+def jar_mod_ids(path: Path) -> list[str]:
+    """读取一个 JAR 根层声明的 mod id（Fabric/Quilt/Forge/NeoForge）。"""
+    try:
+        with zipfile.ZipFile(path) as zf:
+            decl = read_jar_declarations(zf)
+    except (OSError, zipfile.BadZipFile):
+        return []
+    return _declaration_modids(decl)
+
+
+def has_mod_id(mods_dir: Path, mod_id: str) -> bool:
+    """mods 目录里是否有 jar 声明了指定 mod id；停用的 .jar.disabled 不算。"""
+    target = _norm_modid(mod_id)
+    if not target:
+        return False
+    directory = Path(mods_dir)
+    try:
+        paths = sorted(directory.glob("*.jar"))
+    except OSError:
+        return False
+    for path in paths:
+        if any(_norm_modid(item) == target for item in jar_mod_ids(path)):
+            return True
+    return False
+
+
 def _icon_field(value: object) -> str:
     if isinstance(value, str):
         return value.strip()

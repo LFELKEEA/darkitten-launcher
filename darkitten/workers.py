@@ -91,6 +91,11 @@ from .mod_agent import (
     fetch_mod_agent_release,
     install_mod_agent,
 )
+from .chat_privacy import (
+    ChatAgentRelease,
+    download_agent as download_chat_agent,
+    fetch_release as fetch_chat_agent_release,
+)
 from .companion import (
     CompanionRelease,
     InstallPlan,
@@ -772,6 +777,71 @@ class ModAgentDownloadWorker(QObject):
         else:
             self.finished.emit(
                 True, f"模组工坊 {self.release.version} 已安装", str(folder)
+            )
+
+
+class ChatAgentManifestWorker(QObject):
+    ready = Signal(object, str)
+
+    def __init__(self, url: str, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.url = str(url)
+
+    def start(self) -> None:
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self) -> None:
+        try:
+            release = fetch_chat_agent_release(self.url)
+        except Exception as exc:
+            self.ready.emit(None, str(exc))
+        else:
+            self.ready.emit(release, "")
+
+
+class ChatAgentDownloadWorker(QObject):
+    progress = Signal(int, str)
+    finished = Signal(bool, str, str)
+
+    def __init__(
+        self,
+        release: ChatAgentRelease,
+        threads: int = 4,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.release = release
+        self.threads = max(1, min(64, int(threads)))
+        self.cancel_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+
+    def _run(self) -> None:
+        try:
+            path = download_chat_agent(
+                self.release,
+                progress_cb=lambda p, m: self.progress.emit(int(p), m),
+                cancel_event=self.cancel_event,
+                threads=self.threads,
+            )
+        except DownloadCancelled:
+            self.finished.emit(False, "聊天隐私组件下载已取消", "")
+        except Exception as exc:
+            if self.cancel_event.is_set():
+                self.finished.emit(False, "聊天隐私组件下载已取消", "")
+            else:
+                self.finished.emit(False, str(exc), "")
+        else:
+            self.finished.emit(
+                True,
+                f"聊天隐私组件 {self.release.version} 已下载",
+                str(path),
             )
 
 
