@@ -1,0 +1,20 @@
+{
+  "name": "Darkitten Chat Privacy Agent",
+  "version": "1.0.0",
+  "agent_api": 1,
+  "min_launcher_version": "1.29.0",
+  "minecraft": {
+    "min": "1.19.1"
+  },
+  "released": "2026-12-26",
+  "size": 191470,
+  "sha256": "4ec4436fd8cb0f17d9e6e7e1677052d0ba5edec6212e411f5b4e5aa557a6aed9",
+  "download_url": "https://github.com/LFELKEEA/darkitten-launcher/releases/download/chat-agent-v1.0.0/darkitten-chat-agent-1.0.0.jar",
+  "repo": "LFELKEEA/darkitten-launcher",
+  "notes": [
+    "独立的聊天隐私组件，不随启动器安装包分发，由启动器按需下载。",
+    "让 1.19.1 及以后的原版、Fabric、Quilt、Forge、NeoForge 客户端发送不带签名的聊天消息。",
+    "启用后若服务器强制要求安全聊天（enforce-secure-profile=true），客户端会按原版行为禁用聊天；这是服务端限制，组件不会绕过。",
+    "与 No Chat Reports 功能重叠；检测到该模组时启动器会跳过本组件。"
+  ]
+}
