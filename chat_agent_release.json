@@ -1,26 +1,20 @@
 {
   "name": "Darkitten Chat Privacy Agent",
-  "version": "1.1.0",
+  "version": "1.0.0",
   "agent_api": 1,
   "min_launcher_version": "1.29.0",
   "minecraft": {
     "min": "1.19.1"
   },
   "released": "2026-12-26",
-  "features": [
-    "chat_privacy",
-    "account_unlock"
-  ],
-  "size": 195304,
-  "sha256": "d4c1bcc78808f2ca8824a3c61c438261028fb81ddd97b33d2d250c13f1fcf22a",
-  "download_url": "https://github.com/LFELKEEA/darkitten-launcher/releases/download/chat-agent-v1.1.0/darkitten-chat-agent-1.1.0.jar",
+  "size": 191470,
+  "sha256": "4ec4436fd8cb0f17d9e6e7e1677052d0ba5edec6212e411f5b4e5aa557a6aed9",
+  "download_url": "https://github.com/LFELKEEA/darkitten-launcher/releases/download/chat-agent-v1.0.0/darkitten-chat-agent-1.0.0.jar",
   "repo": "LFELKEEA/darkitten-launcher",
   "notes": [
-    "独立的聊天组件，不随启动器安装包分发，由启动器按需下载。",
-    "聊天隐私：让 1.19.1 及以后的原版、Fabric、Quilt、Forge、NeoForge 客户端发送不带签名的聊天消息。",
-    "账号限制解锁：忽略账号属性里的聊天、多人、Realms 限制标记和封禁详情，只影响客户端判断。",
-    "账号限制解锁不能解除服务端、登录服务或 Realms 服务端的封禁，可能违反 Mojang 服务条款。",
-    "启用聊天隐私后若服务器强制要求安全聊天（enforce-secure-profile=true），1.19.1/1.19.2 会在登录阶段被拒绝，1.19.3 及以后会禁用聊天；这是服务端限制，组件不会绕过。",
-    "与 No Chat Reports 功能重叠；检测到该模组时启动器会跳过内置聊天隐私部分，但仍可单独启用账号限制解锁。"
+    "独立的聊天隐私组件，不随启动器安装包分发，由启动器按需下载。",
+    "让 1.19.1 及以后的原版、Fabric、Quilt、Forge、NeoForge 客户端发送不带签名的聊天消息。",
+    "启用后若服务器强制要求安全聊天（enforce-secure-profile=true），1.19.1/1.19.2 会在登录阶段被拒绝，1.19.3 及以后会禁用聊天；这是服务端限制，组件不会绕过。",
+    "与 No Chat Reports 功能重叠；检测到该模组时启动器会跳过本组件。"
   ]
 }
