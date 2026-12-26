@@ -1,4 +1,4 @@
-"""整合包文件的候选线路：Modrinth CDN 之外要补上 MCIM 等镜像。"""
+"""整合包文件的候选线路：不再补只做跳转的无效镜像。"""
 
 from __future__ import annotations
 
@@ -17,17 +17,11 @@ CDN = "https://cdn.modrinth.com/data/abc/versions/def/mod.jar"
 
 
 class PreferredUrlsTests(unittest.TestCase):
-    def test_cdn_file_gets_mirrors_after_official(self) -> None:
+    def test_dead_mirrors_are_not_added(self) -> None:
         item = ModrinthFile(path="mods/mod.jar", sha1="", size=1, urls=[CDN])
         urls = _preferred_urls(item)
-        self.assertEqual(urls[0], CDN)
-        self.assertIn(
-            "https://mod.mcimirror.top/data/abc/versions/def/mod.jar", urls
-        )
-        self.assertIn(
-            "https://cdn-raw.modrinth.com/data/abc/versions/def/mod.jar",
-            urls,
-        )
+        # MCIM 与 cdn-raw 只做 301/302 跳转，实测不提速，不再加入候选。
+        self.assertEqual(urls, [CDN])
 
     def test_non_modrinth_file_is_untouched(self) -> None:
         forge = "https://maven.minecraftforge.net/net/forge/x.jar"

@@ -21,8 +21,10 @@ SHA1 = hashlib.sha1(PAYLOAD).hexdigest()
 FILENAME = "example-mod-1.0.jar"
 
 
-def _version(sha1: str = SHA1, size: int | None = None) -> dict:
-    return {
+def _version(
+    sha1: str = SHA1, size: int | None = None, **extra
+) -> dict:
+    version = {
         "id": "version-1",
         "files": [
             {
@@ -37,19 +39,15 @@ def _version(sha1: str = SHA1, size: int | None = None) -> dict:
             }
         ],
     }
+    version.update(extra)
+    return version
 
 
 class DownloadCandidatesTests(unittest.TestCase):
-    def test_official_url_expands_to_mirrors(self) -> None:
+    def test_official_url_has_no_dead_mirrors(self) -> None:
         url = "https://cdn.modrinth.com/data/AABBCC/versions/1/file.jar?v=1"
-        self.assertEqual(
-            modrinth.download_candidates(url),
-            [
-                url,
-                "https://mod.mcimirror.top/data/AABBCC/versions/1/file.jar?v=1",
-                "https://cdn-raw.modrinth.com/data/AABBCC/versions/1/file.jar?v=1",
-            ],
-        )
+        # MCIM 与 cdn-raw 实测只做 302/301 跳转，不再作为文件候选。
+        self.assertEqual(modrinth.download_candidates(url), [url])
 
     def test_other_hosts_are_untouched(self) -> None:
         url = "https://example.com/a.jar"
@@ -74,9 +72,66 @@ class ModConnectionsTests(unittest.TestCase):
         self.assertEqual(modrinth._mod_connections(32 * 1024 * 1024, 3), 3)
 
 
+class CurseForgeAccelerationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        modrinth._cf_identity_cache.clear()
+        self.addCleanup(modrinth._cf_identity_cache.clear)
+
+    def test_matches_by_sha1_with_project_slug(self) -> None:
+        version = _version(
+            size=2 * 1024 * 1024,
+            project_id="AANobbMI",
+            loaders=["fabric"],
+            game_versions=["1.21.1"],
+        )
+        with mock.patch.object(
+            modrinth,
+            "fetch_project",
+            return_value={"slug": "sodium", "title": "Sodium"},
+        ), mock.patch.object(
+            modrinth.curseforge,
+            "find_file_by_sha1",
+            return_value={
+                "url": "https://mediafilez.forgecdn.net/files/1/2/x.jar"
+            },
+        ) as find:
+            url = modrinth._curseforge_accelerated_url(
+                version, SHA1, 2 * 1024 * 1024
+            )
+        self.assertEqual(
+            url, "https://mediafilez.forgecdn.net/files/1/2/x.jar"
+        )
+        kwargs = find.call_args.kwargs
+        self.assertEqual(kwargs["slug"], "sodium")
+        self.assertEqual(kwargs["game_version"], "1.21.1")
+        self.assertEqual(kwargs["loader"], "fabric")
+        self.assertEqual(find.call_args.args[0], SHA1)
+
+    def test_no_match_returns_empty(self) -> None:
+        version = _version(
+            size=2 * 1024 * 1024,
+            project_id="AANobbMI",
+            loaders=["fabric"],
+            game_versions=["1.21.1"],
+        )
+        with mock.patch.object(
+            modrinth, "fetch_project", return_value={"slug": "sodium"}
+        ), mock.patch.object(
+            modrinth.curseforge, "find_file_by_sha1", return_value=None
+        ):
+            self.assertEqual(
+                modrinth._curseforge_accelerated_url(
+                    version, SHA1, 2 * 1024 * 1024
+                ),
+                "",
+            )
+
+
 class DownloadModFileTests(unittest.TestCase):
     def setUp(self) -> None:
         modrinth.reset_route_state()
+        modrinth._cf_identity_cache.clear()
+        self.addCleanup(modrinth._cf_identity_cache.clear)
         self.addCleanup(modrinth.reset_route_state)
         self._temp = tempfile.TemporaryDirectory()
         self.addCleanup(self._temp.cleanup)
@@ -122,32 +177,42 @@ class DownloadModFileTests(unittest.TestCase):
             modrinth.download_mod_file(_version(), self.mods_dir)
         self.assertEqual(self.dest.read_bytes(), PAYLOAD)
 
-    def test_definitive_failure_switches_to_mirror_single_stream(self) -> None:
+    def test_curseforge_candidate_is_preferred_and_segmented(self) -> None:
         calls: list[dict] = []
+        cf_url = (
+            "https://mediafilez.forgecdn.net/files/1234/567/example-mod-1.0.jar"
+        )
 
         def fake_download(url, dest, **kwargs):
             calls.append({"url": url, **kwargs})
-            if "cdn.modrinth.com" in url:
-                # 403 是确定性错误，原路重试没有意义。
+            if "forgecdn.net" in url:
+                # CurseForge 线路失败后应回退官方，而不是直接报错。
                 raise TransferError("HTTP Error 403: Forbidden")
             Path(dest).write_bytes(PAYLOAD)
             return len(PAYLOAD)
 
+        messages: list[str] = []
         with mock.patch.object(
+            modrinth, "_curseforge_accelerated_url", return_value=cf_url
+        ), mock.patch.object(
             modrinth, "download_to_file", side_effect=fake_download
         ):
             path = modrinth.download_mod_file(
-                _version(size=32 * 1024 * 1024), self.mods_dir
+                _version(size=32 * 1024 * 1024),
+                self.mods_dir,
+                progress_cb=lambda _p, m: messages.append(m),
             )
         self.assertEqual(path, self.dest)
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[0]["connections"], 4)
-        # 官方失败后换镜像线路，镜像强制单流，绕开被 CDN 限速的多连接分段。
-        self.assertIn("mod.mcimirror.top", calls[1]["url"])
-        self.assertEqual(calls[1]["connections"], 1)
-        # 每条线路只尝试一次，避免同一条死线路反复重试拖长时间。
-        self.assertEqual(calls[0]["attempts"], 1)
-        self.assertEqual(calls[1]["attempts"], 1)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0]["url"], cf_url)
+        # CurseForge 的 S3/CloudFront 支持多连接，32 MB 文件用满 8 条。
+        self.assertEqual(calls[0]["connections"], 8)
+        # mediafilez 失败后先试同文件的 media 域名，再回退官方 CDN。
+        self.assertIn("media.forgecdn.net", calls[1]["url"])
+        self.assertEqual(calls[1]["connections"], 8)
+        self.assertIn("cdn.modrinth.com", calls[2]["url"])
+        self.assertEqual(calls[2]["connections"], 4)
+        self.assertTrue(any("CurseForge 加速" in item for item in messages))
 
     def test_official_transient_failure_retries_same_url_once(self) -> None:
         calls: list[dict] = []
@@ -185,12 +250,12 @@ class DownloadModFileTests(unittest.TestCase):
         ) as download:
             with self.assertRaises(modrinth.ModrinthError) as ctx:
                 modrinth.download_mod_file(_version(), self.mods_dir)
-        # 两个官方 CDN 各原路重试一次，镜像只试一次。
-        self.assertEqual(download.call_count, 5)
+        # 官方 CDN 的瞬时错误原路重试一次，只有这一条线路。
+        self.assertEqual(download.call_count, 2)
         message = str(ctx.exception)
         self.assertIn("cdn.modrinth.com", message)
-        self.assertIn("mod.mcimirror.top", message)
-        self.assertIn("cdn-raw.modrinth.com", message)
+        self.assertIn("官方线路", message)
+        self.assertNotIn("mcimirror", message)
 
     def test_cancel_is_not_retried(self) -> None:
         with mock.patch.object(
@@ -202,31 +267,45 @@ class DownloadModFileTests(unittest.TestCase):
                 modrinth.download_mod_file(_version(), self.mods_dir)
         download.assert_called_once()
 
-    def test_repeated_official_failures_switch_to_mirror_first(self) -> None:
-        calls: list[str] = []
+    def test_curseforge_lookup_skipped_for_small_mods(self) -> None:
+        _version_extra = _version(
+            size=64 * 1024,
+            project_id="AANobbMI",
+            loaders=["fabric"],
+            game_versions=["1.21.1"],
+        )
 
         def fake_download(url, dest, **kwargs):
-            calls.append(url)
-            if "cdn.modrinth.com" in url:
-                raise TransferError("连接被重置")
             Path(dest).write_bytes(PAYLOAD)
             return len(PAYLOAD)
 
         with mock.patch.object(
-            modrinth, "_TRANSIENT_RETRY_DELAY", 0
-        ), mock.patch.object(
+            modrinth.curseforge, "find_file_by_sha1"
+        ) as find, mock.patch.object(
             modrinth, "download_to_file", side_effect=fake_download
         ):
-            for _ in range(2):
-                modrinth.download_mod_file(_version(), self.mods_dir)
-                self.dest.unlink()
-            calls.clear()
-            modrinth.download_mod_file(_version(), self.mods_dir)
+            modrinth.download_mod_file(_version_extra, self.mods_dir)
+        find.assert_not_called()
 
-        self.assertTrue(calls)
-        # 官方连续失败两次后，本会话后续文件直接先走镜像。
-        self.assertIn("mod.mcimirror.top", calls[0])
-        self.assertNotIn("cdn.modrinth.com", calls[0])
+    def test_curseforge_lookup_skipped_for_non_mod(self) -> None:
+        version = _version(
+            size=2 * 1024 * 1024,
+            project_id="AANobbMI",
+            loaders=["minecraft"],
+            game_versions=["1.21.1"],
+        )
+
+        def fake_download(url, dest, **kwargs):
+            Path(dest).write_bytes(PAYLOAD)
+            return len(PAYLOAD)
+
+        with mock.patch.object(
+            modrinth.curseforge, "find_file_by_sha1"
+        ) as find, mock.patch.object(
+            modrinth, "download_to_file", side_effect=fake_download
+        ):
+            modrinth.download_mod_file(version, self.mods_dir)
+        find.assert_not_called()
 
     def test_reuses_matching_local_copy(self) -> None:
         source_dir = Path(self._temp.name) / "other-instance" / "mods"

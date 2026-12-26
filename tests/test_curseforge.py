@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import gzip
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -126,6 +128,166 @@ class FetchServerAddonVersionsTests(unittest.TestCase):
         args, kwargs = fetch.call_args
         self.assertEqual(args, ("1", "forge", "1.20.1"))
         self.assertEqual(kwargs.get("content_type"), "mod")
+
+
+class CandidateDownloadUrlsTests(unittest.TestCase):
+    def test_edge_prefers_mediafilez_then_media(self) -> None:
+        url = (
+            "https://edge.forgecdn.net/files/10139/634/"
+            "sodium-fabric-0.8.15-mc1.21.1.jar"
+        )
+        self.assertEqual(
+            curseforge.candidate_download_urls(url),
+            [
+                "https://mediafilez.forgecdn.net/files/10139/634/"
+                "sodium-fabric-0.8.15-mc1.21.1.jar",
+                "https://media.forgecdn.net/files/10139/634/"
+                "sodium-fabric-0.8.15-mc1.21.1.jar",
+                url,
+            ],
+        )
+
+    def test_non_cdn_url_is_untouched(self) -> None:
+        url = "https://example.com/files/1/2/x.jar"
+        self.assertEqual(curseforge.candidate_download_urls(url), [url])
+
+
+class FindFileBySha1Tests(unittest.TestCase):
+    SEARCH = {
+        "data": [
+            {"id": 394468, "slug": "sodium", "name": "Sodium", "classId": 6}
+        ]
+    }
+    FILES = {
+        "data": [
+            {
+                "id": 10139634,
+                "fileName": "sodium-fabric-0.8.15-mc1.21.1.jar",
+                "downloadUrl": (
+                    "https://edge.forgecdn.net/files/10139/634/"
+                    "sodium-fabric-0.8.15-mc1.21.1.jar"
+                ),
+                "fileLength": 1578370,
+                "hashes": [{"algo": 1, "value": "b" * 40}],
+            }
+        ]
+    }
+
+    def setUp(self) -> None:
+        self._temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temp.cleanup)
+        self._old_path = curseforge._SHA1_LOOKUP_PATH
+        curseforge._SHA1_LOOKUP_PATH = Path(self._temp.name) / "lookup.json"
+        with curseforge._sha1_lookup_lock:
+            curseforge._sha1_lookup_mem.clear()
+            curseforge._sha1_lookup_loaded = True
+        self.addCleanup(self._reset_lookup)
+
+    def _reset_lookup(self) -> None:
+        curseforge._SHA1_LOOKUP_PATH = self._old_path
+        with curseforge._sha1_lookup_lock:
+            curseforge._sha1_lookup_mem.clear()
+            curseforge._sha1_lookup_loaded = False
+
+    def _request(self, files_payload: dict, calls: list) -> object:
+        def fake_request(path, params=None, timeout=20, cache_ttl=0.0):
+            calls.append((path, dict(params or {})))
+            if path == "/mods/search":
+                return self.SEARCH
+            if path.endswith("/files"):
+                return files_payload
+            raise AssertionError(path)
+
+        return fake_request
+
+    def test_matches_hash_and_prefers_fast_cdn(self) -> None:
+        files = json.loads(json.dumps(self.FILES))
+        files["data"][0]["hashes"][0]["value"] = "b" * 40
+        calls: list = []
+        with mock.patch.object(
+            curseforge, "_request_json", side_effect=self._request(files, calls)
+        ):
+            result = curseforge.find_file_by_sha1(
+                "b" * 40,
+                slug="sodium",
+                title="Sodium",
+                game_version="1.21.1",
+                loader="fabric",
+            )
+        self.assertIsNotNone(result)
+        self.assertTrue(result["url"].startswith("https://mediafilez."))
+        self.assertEqual(result["size"], 1578370)
+        self.assertEqual(result["project_id"], "394468")
+        self.assertEqual(result["file_id"], "10139634")
+        file_calls = [item for item in calls if item[0].endswith("/files")]
+        self.assertEqual(file_calls[0][1]["gameVersion"], "1.21.1")
+        self.assertEqual(
+            file_calls[0][1]["modLoaderType"],
+            curseforge.LOADER_TYPES["fabric"],
+        )
+
+    def test_result_is_cached_on_disk(self) -> None:
+        files = json.loads(json.dumps(self.FILES))
+        files["data"][0]["hashes"][0]["value"] = "c" * 40
+        calls: list = []
+        with mock.patch.object(
+            curseforge, "_request_json", side_effect=self._request(files, calls)
+        ):
+            curseforge.find_file_by_sha1(
+                "c" * 40,
+                slug="sodium",
+                game_version="1.21.1",
+                loader="fabric",
+            )
+            count = len(calls)
+            again = curseforge.find_file_by_sha1(
+                "c" * 40,
+                slug="sodium",
+                game_version="1.21.1",
+                loader="fabric",
+            )
+        self.assertEqual(len(calls), count)
+        self.assertIsNotNone(again)
+
+    def test_empty_download_url_is_not_bypassed(self) -> None:
+        files = json.loads(json.dumps(self.FILES))
+        files["data"][0]["hashes"][0]["value"] = "e" * 40
+        files["data"][0]["downloadUrl"] = None
+        calls: list = []
+        with mock.patch.object(
+            curseforge, "_request_json", side_effect=self._request(files, calls)
+        ):
+            result = curseforge.find_file_by_sha1(
+                "e" * 40,
+                slug="sodium",
+                game_version="1.21.1",
+                loader="fabric",
+            )
+        self.assertIsNone(result)
+
+    def test_missing_hash_is_negative_cached(self) -> None:
+        calls: list = []
+        with mock.patch.object(
+            curseforge,
+            "_request_json",
+            side_effect=self._request(self.FILES, calls),
+        ):
+            first = curseforge.find_file_by_sha1(
+                "d" * 40,
+                slug="sodium",
+                game_version="1.21.1",
+                loader="fabric",
+            )
+            count = len(calls)
+            second = curseforge.find_file_by_sha1(
+                "d" * 40,
+                slug="sodium",
+                game_version="1.21.1",
+                loader="fabric",
+            )
+        self.assertIsNone(first)
+        self.assertIsNone(second)
+        self.assertEqual(len(calls), count)
 
 
 class NormalizeFileTests(unittest.TestCase):

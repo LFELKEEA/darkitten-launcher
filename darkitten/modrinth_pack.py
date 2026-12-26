@@ -559,11 +559,10 @@ def _modrinth_fallback_urls(sha1: str) -> list[str]:
 
 
 def _with_mirrors(urls: list[str]) -> list[str]:
-    """给每个 Modrinth 地址补上 MCIM / cdn-raw 镜像线路。
+    """给每个 Modrinth 地址展开候选线路。
 
-    国内网络下官方 CDN 经常被限到 1 KB/s 以下，而 MCIM 镜像同文件
-    能跑到十几 KB/s。整合包以前只走官方地址，几十个文件里总有几
-    个卡在滴流上；补上镜像后下载器可以在分段线程里轮转。
+    实测 MCIM 与 cdn-raw 对文件只回 301/302 跳转到官方 CDN，不代理
+    字节，因此不再加入候选；保留这个入口方便以后接入真正可用的镜像。
     """
     expanded: list[str] = []
     for url in urls:

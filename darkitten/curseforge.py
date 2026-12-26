@@ -23,7 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 
-from .config import APP_VERSION
+from .config import APP_DIR, APP_VERSION
 from .downloader import DownloadCancelled, download_to_file, http_open
 
 CURSEFORGE_API = "https://api.curseforge.com/v1"
@@ -764,19 +764,21 @@ def fetch_server_addon_versions(
 
 
 def candidate_download_urls(url: str) -> list[str]:
-    """为 CurseForge CDN 地址生成镜像与回退地址。"""
+    """为 CurseForge CDN 地址生成回退地址。
+
+    CurseForge 的文件实际存放在 S3/CloudFront 的 mediafilez / media 域名，
+    edge.forgecdn.net 只是 302 跳转；MCIM 的文件地址同样只做跳转（实测
+    Location 仍指向 CurseForge 原站），放在第一位只会多一次往返。这里
+    直接按实测吞吐排序：mediafilez 最快，其次 media，最后原地址兜底。
+    """
     url = str(url or "").strip()
     if not url:
         return []
     parts = urllib.parse.urlsplit(url)
     host = (parts.hostname or "").lower()
     candidates: list[str] = []
-    if parts.path.startswith("/files/"):
-        candidates.append(
-            urllib.parse.urlunsplit(
-                ("https", MCIM_CDN_HOST, parts.path, parts.query, "")
-            )
-        )
+    known_host = host.endswith("forgecdn.net") or host == MCIM_CDN_HOST
+    if known_host and parts.path.startswith("/files/"):
         for cdn_host in FORGE_CDN_HOSTS:
             if cdn_host != host:
                 candidates.append(
@@ -790,6 +792,304 @@ def candidate_download_urls(url: str) -> list[str]:
         if candidate and candidate not in result:
             result.append(candidate)
     return result
+
+
+# ---------------------------------------------------------------------------
+# 按 SHA-1 跨平台找文件
+#
+# Modrinth 的 cdn.modrinth.com 在国内经常只有 20-40 KB/s，而同一个文件
+# 如果作者也发布在 CurseForge，CurseForge 的 mediafilez CDN 单流约
+# 140 KB/s，分段可以到 1 MB/s 以上。两个平台的文件 SHA-1 完全一致，
+# 因此可以按哈希精确匹配后改走 CurseForge，不改变文件内容。
+# ---------------------------------------------------------------------------
+
+_SHA1_LOOKUP_PATH = APP_DIR / "cache" / "curseforge_sha1.json"
+_SHA1_LOOKUP_TTL_OK = 30 * 24 * 3600
+_SHA1_LOOKUP_TTL_MISS = 7 * 24 * 3600
+_SHA1_LOOKUP_MAX = 600
+_SHA1_LOOKUP_MISSING = object()
+_sha1_lookup_lock = threading.Lock()
+_sha1_lookup_mem: dict[str, tuple[float, dict[str, Any] | None]] = {}
+_sha1_lookup_loaded = False
+_sha1_lookup_semaphore = threading.BoundedSemaphore(4)
+
+
+def _sha1_lookup_load() -> None:
+    global _sha1_lookup_loaded
+    with _sha1_lookup_lock:
+        if _sha1_lookup_loaded:
+            return
+        _sha1_lookup_loaded = True
+        try:
+            payload = json.loads(_SHA1_LOOKUP_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        entries = payload.get("entries") if isinstance(payload, dict) else None
+        if not isinstance(entries, dict):
+            return
+        for key, value in entries.items():
+            if not isinstance(value, dict):
+                continue
+            try:
+                stamp = float(value.get("at") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if value.get("miss"):
+                _sha1_lookup_mem[str(key).lower()] = (stamp, None)
+            elif value.get("url"):
+                _sha1_lookup_mem[str(key).lower()] = (
+                    stamp,
+                    {
+                        "url": str(value.get("url") or ""),
+                        "urls": [
+                            str(item)
+                            for item in value.get("urls") or []
+                            if str(item or "").strip()
+                        ],
+                        "filename": str(value.get("filename") or ""),
+                        "size": _as_int(value.get("size")),
+                        "project_id": str(value.get("project_id") or ""),
+                        "file_id": str(value.get("file_id") or ""),
+                    },
+                )
+
+
+def _sha1_lookup_save() -> None:
+    entries: dict[str, dict[str, Any]] = {}
+    for key, (stamp, value) in _sha1_lookup_mem.items():
+        if value is None:
+            entries[key] = {"at": stamp, "miss": True}
+        else:
+            entries[key] = {
+                "at": stamp,
+                "url": value.get("url") or "",
+                "urls": list(value.get("urls") or []),
+                "filename": value.get("filename") or "",
+                "size": value.get("size") or 0,
+                "project_id": value.get("project_id") or "",
+                "file_id": value.get("file_id") or "",
+            }
+    try:
+        _SHA1_LOOKUP_PATH.parent.mkdir(parents=True, exist_ok=True)
+        temp = _SHA1_LOOKUP_PATH.with_name(_SHA1_LOOKUP_PATH.name + ".tmp")
+        temp.write_text(
+            json.dumps({"version": 1, "entries": entries}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        temp.replace(_SHA1_LOOKUP_PATH)
+    except Exception:
+        pass
+
+
+def _sha1_lookup_get(sha1: str) -> Any:
+    _sha1_lookup_load()
+    now = time.time()
+    with _sha1_lookup_lock:
+        item = _sha1_lookup_mem.get(sha1)
+        if item is None:
+            return _SHA1_LOOKUP_MISSING
+        stamp, value = item
+        ttl = _SHA1_LOOKUP_TTL_MISS if value is None else _SHA1_LOOKUP_TTL_OK
+        if now - stamp <= ttl:
+            return value
+        _sha1_lookup_mem.pop(sha1, None)
+    return _SHA1_LOOKUP_MISSING
+
+
+def _sha1_lookup_put(sha1: str, value: dict[str, Any] | None) -> None:
+    now = time.time()
+    with _sha1_lookup_lock:
+        _sha1_lookup_mem[sha1] = (now, value)
+        if len(_sha1_lookup_mem) > _SHA1_LOOKUP_MAX:
+            oldest = sorted(
+                _sha1_lookup_mem.items(), key=lambda item: item[1][0]
+            )
+            for key, _ in oldest[: max(1, len(oldest) // 4)]:
+                _sha1_lookup_mem.pop(key, None)
+        _sha1_lookup_save()
+
+
+def _norm_name(value: Any) -> str:
+    return re.sub(r"[^a-z0-9]+", "", str(value or "").lower())
+
+
+def _search_projects(
+    slug: str, title: str, class_id: int
+) -> list[dict[str, Any]]:
+    projects: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def add(items: Any, *, require_slug: str = "", require_title: str = "") -> None:
+        if not isinstance(items, list):
+            return
+        for item in items:
+            if not isinstance(item, dict) or not item.get("id"):
+                continue
+            project_id = str(item.get("id"))
+            if project_id in seen:
+                continue
+            if require_slug and str(item.get("slug") or "").lower() != require_slug:
+                continue
+            name = _norm_name(item.get("name"))
+            if require_title and name != require_title and require_title not in name:
+                continue
+            seen.add(project_id)
+            projects.append(item)
+
+    if slug:
+        try:
+            payload = _request_json(
+                "/mods/search",
+                {
+                    "gameId": GAME_ID,
+                    "classId": class_id,
+                    "slug": slug,
+                    "index": 0,
+                    "pageSize": 5,
+                },
+                cache_ttl=_CACHE_TTL["detail"],
+            )
+            add(_extract_data(payload), require_slug=slug.lower())
+        except Exception:
+            pass
+    if not projects and title:
+        wanted = _norm_name(title)
+        if wanted:
+            try:
+                payload = _request_json(
+                    "/mods/search",
+                    {
+                        "gameId": GAME_ID,
+                        "classId": class_id,
+                        "searchFilter": title,
+                        "index": 0,
+                        "pageSize": 10,
+                    },
+                    cache_ttl=_CACHE_TTL["detail"],
+                )
+                add(_extract_data(payload), require_title=wanted)
+            except Exception:
+                pass
+    return projects[:3]
+
+
+def _iter_project_files(
+    project_id: str,
+    game_version: str,
+    loader: str,
+    class_id: int,
+):
+    """先按游戏版本/加载器筛，找不到再退回全量文件列表。"""
+    loader_type = _loader_type(loader) if class_id == CLASS_ID_MODS else None
+    variants: list[tuple[str, int | None]] = []
+    if game_version or loader_type:
+        variants.append((game_version, loader_type))
+    variants.append(("", None))
+    for version_filter, loader_filter in variants:
+        for page in range(4):
+            params: dict[str, Any] = {
+                "index": page * PAGE_SIZE_MAX,
+                "pageSize": PAGE_SIZE_MAX,
+            }
+            if version_filter:
+                params["gameVersion"] = version_filter
+            if loader_filter is not None:
+                params["modLoaderType"] = loader_filter
+            try:
+                payload = _request_json(
+                    f"/mods/{urllib.parse.quote(project_id, safe='')}/files",
+                    params,
+                    cache_ttl=_CACHE_TTL["detail"],
+                )
+                data = _extract_data(payload)
+            except Exception:
+                break
+            if not isinstance(data, list):
+                break
+            for file in data:
+                if isinstance(file, dict):
+                    yield file
+            if len(data) < PAGE_SIZE_MAX:
+                break
+
+
+def _find_file_by_sha1_uncached(
+    sha1: str,
+    *,
+    slug: str,
+    title: str,
+    game_version: str,
+    loader: str,
+    content_type: str,
+) -> dict[str, Any] | None:
+    class_id = _class_id(content_type)
+    projects = _search_projects(slug, title, class_id)
+    if not projects:
+        return None
+    for project in projects:
+        project_id = str(project.get("id"))
+        for file in _iter_project_files(
+            project_id, game_version, loader, class_id
+        ):
+            hashes = _file_hashes(file)
+            if str(hashes.get("sha1") or "").lower() != sha1:
+                continue
+            # 作者关闭第三方分发时 downloadUrl 为空，不能自己拼 CDN 地址绕过。
+            if not str(file.get("downloadUrl") or "").strip():
+                return None
+            urls = candidate_download_urls(str(file.get("downloadUrl") or ""))
+            if not urls:
+                return None
+            return {
+                "url": urls[0],
+                "urls": urls,
+                "filename": Path(
+                    str(file.get("fileName") or "").replace("\\", "/")
+                ).name,
+                "size": _as_int(file.get("fileLength") or file.get("size")),
+                "project_id": project_id,
+                "file_id": str(file.get("id") or ""),
+            }
+    return None
+
+
+def find_file_by_sha1(
+    sha1: str,
+    *,
+    slug: str = "",
+    title: str = "",
+    game_version: str = "",
+    loader: str = "",
+    content_type: str = "mod",
+) -> dict[str, Any] | None:
+    """在 CurseForge 按 SHA-1 精确查找同一个文件。
+
+    返回 ``url/urls/filename/size``；没找到或作者禁止第三方分发时返回
+    ``None``。结果带 30 天磁盘缓存，命中时不再发起网络请求。
+    """
+    digest = str(sha1 or "").strip().lower()
+    if not digest:
+        return None
+    cached = _sha1_lookup_get(digest)
+    if cached is not _SHA1_LOOKUP_MISSING:
+        return cached
+    with _sha1_lookup_semaphore:
+        cached = _sha1_lookup_get(digest)
+        if cached is not _SHA1_LOOKUP_MISSING:
+            return cached
+        try:
+            result = _find_file_by_sha1_uncached(
+                digest,
+                slug=str(slug or "").strip(),
+                title=str(title or "").strip(),
+                game_version=str(game_version or "").strip(),
+                loader=str(loader or "").strip(),
+                content_type=content_type,
+            )
+        except Exception:
+            result = None
+        _sha1_lookup_put(digest, result)
+        return result
 
 
 def _primary_file(version: dict[str, Any]) -> dict[str, Any] | None:

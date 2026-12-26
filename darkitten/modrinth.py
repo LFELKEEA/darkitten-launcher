@@ -9,7 +9,7 @@ import urllib.parse
 from pathlib import Path
 from typing import Any, Callable
 
-from . import net_tune
+from . import curseforge, net_tune
 from .downloader import (
     DownloadCancelled,
     RouteTooSlow,
@@ -346,9 +346,11 @@ def _mod_connections(size: int, threads: int) -> int:
 
 
 MODRINTH_CDN_SUFFIX = "modrinth.com"
-# 官方 CDN 之外的两条线路：MCIM 镜像对国内网络通常更快，cdn-raw 是
-# Modrinth 的另一条 CDN 域名，官方被限速或重置时还能作为兜底。
-MODRINTH_MIRROR_HOSTS = ("mod.mcimirror.top", "cdn-raw.modrinth.com")
+# 实测（2026-12-26）：mod.mcimirror.top 与 cdn-raw.modrinth.com 对文件
+# 都只回 301/302 跳转到 cdn.modrinth.com，不代理字节；把它们放在候选里
+# 只会让每个文件多等一次约 20 秒的低速窗口。文件加速改走下面的
+# CurseForge 同哈希线路，这里不再保留无效镜像。
+MODRINTH_MIRROR_HOSTS: tuple[str, ...] = ()
 
 # 本会话内的线路学习：官方 CDN 连续失败后，后面的文件直接先走镜像，
 # 不再让每个 Mod 都为同一条坏线路等一次超时。
@@ -480,6 +482,70 @@ def _reuse_local_file(
     return False
 
 
+# Modrinth 官方 CDN 在国内长期只有 20-40 KB/s；同一个文件如果作者也发布
+# 在 CurseForge，可以从 CurseForge 的 mediafilez CDN 分段下载（实测
+# 1 MB/s 以上）。跨平台文件 SHA-1 完全一致，下载后仍按原 SHA-1 校验，
+# 不会因为换源改变文件内容。小于该阈值的文件直接走官方线路，避免查
+# CurseForge 的固定开销超过下载本身。
+_CF_ACCEL_MIN_SIZE = 256 * 1024
+_CF_MOD_LOADERS = ("fabric", "forge", "neoforge", "quilt")
+_cf_identity_lock = threading.Lock()
+_cf_identity_cache: dict[str, tuple[str, str]] = {}
+
+
+def _project_identity(version: dict[str, Any]) -> tuple[str, str]:
+    project_id = str(version.get("project_id") or "").strip()
+    if not project_id:
+        return "", ""
+    with _cf_identity_lock:
+        cached = _cf_identity_cache.get(project_id)
+    if cached is not None:
+        return cached
+    try:
+        project = fetch_project(project_id)
+    except Exception:
+        project = {}
+    identity = (
+        str(project.get("slug") or "").strip(),
+        str(project.get("title") or "").strip(),
+    )
+    with _cf_identity_lock:
+        _cf_identity_cache[project_id] = identity
+    return identity
+
+
+def _curseforge_accelerated_url(
+    version: dict[str, Any], sha1: str, size: int
+) -> str:
+    """按 SHA-1 找 CurseForge 上的同文件，返回更快的 CDN 地址。"""
+    # 只处理 Mod；材质/光影/整合包没有统一的加载器字段，另行处理。
+    loaders = {str(item).lower() for item in version.get("loaders") or []}
+    loader = next((item for item in _CF_MOD_LOADERS if item in loaders), "")
+    if not loader:
+        return ""
+    if size and size < _CF_ACCEL_MIN_SIZE:
+        return ""
+    slug, title = _project_identity(version)
+    if not slug and not title:
+        return ""
+    games = [
+        str(item).strip()
+        for item in version.get("game_versions") or []
+        if str(item).strip()
+    ]
+    try:
+        match = curseforge.find_file_by_sha1(
+            sha1,
+            slug=slug,
+            title=title,
+            game_version=games[0] if games else "",
+            loader=loader,
+        )
+    except Exception:
+        return ""
+    return str((match or {}).get("url") or "").strip()
+
+
 def download_mod_file(
     version: dict[str, Any],
     mods_dir: Path,
@@ -528,7 +594,11 @@ def download_mod_file(
     if _reuse_local_file(filename, sha1, size, dest, search_dirs, progress):
         return dest
 
-    progress(1, f"正在下载 {filename}")
+    accelerated_url = _curseforge_accelerated_url(version, sha1, size)
+    progress(
+        1,
+        f"正在下载 {filename}" + (" · CurseForge 加速" if accelerated_url else ""),
+    )
 
     def on_bytes(done: int, total: int) -> None:
         if total:
@@ -542,19 +612,34 @@ def download_mod_file(
 
     connections = _mod_connections(size, threads)
     candidates = download_candidates(str(file["url"]))
-    if _prefer_mirror() and len(candidates) > 1:
-        # 官方 CDN 在本会话已连续失败，先走镜像，省掉每个文件的坏线路等待。
-        candidates = candidates[1:] + candidates[:1]
+    if accelerated_url:
+        candidates = [
+            accelerated_url,
+            *[item for item in candidates if item != accelerated_url],
+        ]
+        # CurseForge 上传后可能同时保留 mediafilez 与 media 两个域名，
+        # 把同文件的备用域名也放在官方线路之后。
+        extra = curseforge.candidate_download_urls(accelerated_url)
+        for item in reversed(extra):
+            if item not in candidates:
+                candidates.insert(1, item)
     errors: list[str] = []
     last_index = len(candidates) - 1
     for index, candidate in enumerate(candidates):
         host = urllib.parse.urlsplit(candidate).hostname or candidate
         official = host.lower().endswith(MODRINTH_CDN_SUFFIX)
+        forge_cdn = host.lower().endswith("forgecdn.net")
+        # CurseForge 的 S3/CloudFront 对多连接很友好：1.5 MB 的文件用
+        # 4-8 条连接可以把时间从 11 秒压到 1.5 秒以内。官方 CDN 则
+        # 按文件大小保守限制连接数，避免触发 Fastly 的限速与重置。
+        route_connections = (
+            min(8, max(4, int(threads or 8))) if forge_cdn else connections
+        )
         # 前几条线路确认滴流就立刻换线；最后一条已经没有备选，
         # 改为耐心跑完，避免“所有线路都慢”时把本可完成的文件判失败。
         switch_on_slow = index < last_index
         # 官方 CDN 偶发 5xx / 连接重置，原路重试一次通常就能成功；
-        # 镜像线路只试一次，避免在死线路上反复等待。
+        # CurseForge 与镜像线路只试一次，失败直接换下一条。
         max_tries = 2 if official else 1
         for try_index in range(max_tries):
             try:
@@ -565,20 +650,14 @@ def download_mod_file(
                     size=size,
                     cancel_event=cancel_event,
                     progress_cb=on_bytes,
-                    # 官方 CDN 允许分段加速；镜像线路单流更稳。
-                    connections=connections if official else 1,
+                    connections=route_connections,
                     # 每条线路内最多两次（仅官方瞬时错误）；跨线路仍
                     # 只走一轮，单文件的等待时间有上界。
                     attempts=1,
-                    # Modrinth CDN 会间歇性长时间不吐数据；官方线路在
-                    # 正常网络下 20 秒无数据即视为卡死，尽快切镜像；
-                    # 弱网镜像仍按档位保持更长的耐心。
+                    # 国内到 Modrinth/Fastly 与 CurseForge 都可能间歇性
+                    # 长时间不吐数据；20 秒无数据即换线，避免死等。
                     timeout=30,
-                    stall_timeout=(
-                        min(net_tune.stall_timeout(), 20.0)
-                        if official
-                        else net_tune.stall_timeout()
-                    ),
+                    stall_timeout=min(net_tune.stall_timeout(), 20.0),
                     # 外层马上会试下一条线路；确认滴流后立即返回，
                     # 不要在同一条慢线路上反复重连把时间耗光。
                     switch_on_slow=switch_on_slow,
@@ -603,6 +682,7 @@ def download_mod_file(
             _note_route(candidate, True)
             progress(100, "下载完成")
             return dest
+    tried = "CurseForge 加速与官方线路" if accelerated_url else "官方线路"
     raise ModrinthError(
-        "下载失败（已尝试官方与镜像线路）：" + "；".join(errors[-3:])
+        f"下载失败（已尝试{tried}）：" + "；".join(errors[-3:])
     )
