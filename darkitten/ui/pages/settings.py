@@ -836,8 +836,8 @@ class SettingsPage(QWidget):
 
         note = QLabel(
             "用途：聊天消息不附带 Mojang 签名后，服务器无法凭聊天记录生成可上报的举报凭据。\n"
-            "限制：服务器开启 enforce-secure-profile=true 时，客户端会按原版行为禁用聊天，"
-            "本组件不会绕过；已安装 No Chat Reports 时自动跳过；只影响聊天签名，"
+            "限制：服务器开启 enforce-secure-profile=true 时，原版会拒绝登录（1.19.1/1.19.2）"
+            "或禁用聊天（1.19.3+），本组件不会绕过；已安装 No Chat Reports 时自动跳过；只影响聊天签名，"
             "不改变账户、皮肤、模组或其它验证。\n"
             "风险：实验功能，游戏更新可能让它失效；失效时游戏仍会正常启动。"
             "组件不读取聊天内容，也不会上传任何数据。"
@@ -2211,7 +2211,7 @@ class SettingsPage(QWidget):
             return f"组件已下载（v{agent.version}），当前未启用。"
         return (
             f"已启用（v{agent.version}）。启动 1.19.1 及以上版本时注入；"
-            "服务器强制安全聊天时原版会禁用聊天。"
+            "服务器强制安全聊天时原版会拒绝登录或禁用聊天。"
         )
 
     def _update_chat_privacy_hint(self) -> None:
