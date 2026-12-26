@@ -69,6 +69,7 @@ class ManifestTestCase(unittest.TestCase):
                 "download_url": "agent.jar",
                 "sha256": "AB" * 32,
                 "size": 191470,
+                "features": ["chat_privacy", "account_unlock"],
                 "notes": ["说明一", "- 说明二"],
             },
             "https://example.com/chat_agent_release.json",
@@ -80,6 +81,7 @@ class ManifestTestCase(unittest.TestCase):
         self.assertEqual(
             release.download_url, "https://example.com/agent.jar"
         )
+        self.assertEqual(release.features, ["chat_privacy", "account_unlock"])
         self.assertEqual(release.notes, ["说明一", "说明二"])
 
     def test_release_problem_blocks_incompatible_api(self):
@@ -123,6 +125,7 @@ class CacheTestCase(unittest.TestCase):
             "version": version,
             "agent_api": 1,
             "min_minecraft": "1.19.1",
+            "features": ["chat_privacy", "account_unlock"],
             "sha256": _sha(data),
             "size": len(data),
             "filename": path.name,
@@ -137,6 +140,19 @@ class CacheTestCase(unittest.TestCase):
         agent = chat_privacy.cached_agent(self.root)
         self.assertIsNotNone(agent)
         self.assertEqual(agent.version, "1.0.0")
+        self.assertEqual(
+            agent.features, ["chat_privacy", "account_unlock"]
+        )
+
+    def test_legacy_manifest_without_features_supports_chat_only(self):
+        self.assertTrue(
+            chat_privacy.feature_supported([], chat_privacy.FEATURE_CHAT_PRIVACY)
+        )
+        self.assertFalse(
+            chat_privacy.feature_supported(
+                [], chat_privacy.FEATURE_ACCOUNT_UNLOCK
+            )
+        )
 
     def test_cached_agent_rejects_corrupt_file(self):
         path = self._put_agent()
@@ -230,9 +246,14 @@ class ResolveForLaunchTestCase(unittest.TestCase):
     def tearDown(self) -> None:
         self._temp.cleanup()
 
-    def _cached(self) -> chat_privacy.CachedAgent:
+    def _cached(self, features=None) -> chat_privacy.CachedAgent:
         return chat_privacy.CachedAgent(
-            version="1.0.0", path=self.agent, agent_api=1
+            version="1.1.0",
+            path=self.agent,
+            agent_api=1,
+            features=features
+            if features is not None
+            else ["chat_privacy", "account_unlock"],
         )
 
     def test_injects_supported_version(self):
@@ -241,7 +262,50 @@ class ResolveForLaunchTestCase(unittest.TestCase):
         ), mock.patch.object(chat_privacy, "ncr_installed", return_value=False):
             decision = chat_privacy.resolve_for_launch("1.19.2", self.root)
         self.assertEqual(decision.path, self.agent)
+        self.assertEqual(decision.args, "chat_privacy")
         self.assertEqual(decision.warning, "")
+
+    def test_account_unlock_alone_injects_only_unlock(self):
+        with mock.patch.object(
+            chat_privacy, "cached_agent_ready", return_value=self._cached()
+        ), mock.patch.object(chat_privacy, "ncr_installed", return_value=False):
+            decision = chat_privacy.resolve_for_launch(
+                "1.21.11", self.root, chat_privacy=False, account_unlock=True
+            )
+        self.assertEqual(decision.path, self.agent)
+        self.assertEqual(decision.args, "account_unlock")
+        self.assertEqual(decision.warning, "")
+
+    def test_both_features_are_passed_to_agent(self):
+        with mock.patch.object(
+            chat_privacy, "cached_agent_ready", return_value=self._cached()
+        ), mock.patch.object(chat_privacy, "ncr_installed", return_value=False):
+            decision = chat_privacy.resolve_for_launch(
+                "1.21.11", self.root, chat_privacy=True, account_unlock=True
+            )
+        self.assertEqual(decision.args, "chat_privacy,account_unlock")
+
+    def test_account_unlock_requires_agent_feature(self):
+        old = self._cached(features=[])
+        with mock.patch.object(
+            chat_privacy, "cached_agent_ready", return_value=old
+        ), mock.patch.object(chat_privacy, "ncr_installed", return_value=False):
+            decision = chat_privacy.resolve_for_launch(
+                "1.21.11", self.root, chat_privacy=False, account_unlock=True
+            )
+        self.assertIsNone(decision.path)
+        self.assertIn("不支持账号限制解锁", decision.warning)
+
+    def test_account_unlock_still_works_with_ncr(self):
+        with mock.patch.object(
+            chat_privacy, "cached_agent_ready", return_value=self._cached()
+        ), mock.patch.object(chat_privacy, "ncr_installed", return_value=True):
+            decision = chat_privacy.resolve_for_launch(
+                "1.21.11", self.root, chat_privacy=True, account_unlock=True
+            )
+        self.assertEqual(decision.path, self.agent)
+        self.assertEqual(decision.args, "account_unlock")
+        self.assertIn("No Chat Reports", decision.warning)
 
     def test_skips_old_version(self):
         with mock.patch.object(
@@ -294,14 +358,14 @@ class LaunchInjectionTestCase(unittest.TestCase):
             raw={},
         )
 
-    def _prepare(self, cfg, agent_path: Path):
+    def _prepare(self, cfg, agent_path: Path, args: str = "chat_privacy"):
         java = JavaInfo(path="java.exe", version="17", major=17)
         runtime = SimpleNamespace(
             jvm_args=["-javaagent:skin.jar", "-Dauthlibinjector.side=client"],
             note="",
         )
         decision = chat_privacy.LaunchDecision(
-            path=agent_path, version="1.0.0"
+            path=agent_path, version="1.1.0", args=args
         )
         with tempfile.TemporaryDirectory() as tmp, mock.patch(
             "darkitten.launch.resolve_version", return_value=self._resolved()
@@ -329,10 +393,22 @@ class LaunchInjectionTestCase(unittest.TestCase):
         agent = Path("C:/cache/chat_agent/agent.jar")
         plan = self._prepare(cfg, agent)
         self.assertIn("-javaagent:skin.jar", plan.command)
-        self.assertIn(f"-javaagent:{agent}", plan.command)
+        self.assertIn(f"-javaagent:{agent}=chat_privacy", plan.command)
         self.assertLess(
-            plan.command.index(f"-javaagent:{agent}"),
+            plan.command.index(f"-javaagent:{agent}=chat_privacy"),
             plan.command.index("net.minecraft.client.main.Main"),
+        )
+
+    def test_account_unlock_passes_both_features(self):
+        cfg = Config(
+            player_name="Alex",
+            chat_privacy_enabled=True,
+            account_unlock_enabled=True,
+        )
+        agent = Path("C:/cache/chat_agent/agent.jar")
+        plan = self._prepare(cfg, agent, args="chat_privacy,account_unlock")
+        self.assertIn(
+            f"-javaagent:{agent}=chat_privacy,account_unlock", plan.command
         )
 
     def test_disabled_does_not_inject_chat_agent(self):
@@ -351,11 +427,15 @@ class ConfigCoercionTestCase(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "config.json"
             path.write_text(
-                json.dumps({"chat_privacy_enabled": 1}), encoding="utf-8"
+                json.dumps(
+                    {"chat_privacy_enabled": 1, "account_unlock_enabled": 1}
+                ),
+                encoding="utf-8",
             )
             with mock.patch("darkitten.config.CONFIG_PATH", path):
                 cfg = Config.load()
         self.assertIs(cfg.chat_privacy_enabled, True)
+        self.assertIs(cfg.account_unlock_enabled, True)
 
 
 if __name__ == "__main__":

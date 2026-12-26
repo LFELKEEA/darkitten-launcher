@@ -513,19 +513,27 @@ def prepare_launch(
             if offline_runtime.note:
                 warnings.append(offline_runtime.note)
 
-    # 聊天隐私组件独立发布、按需下载；启动器只负责版本门控与注入。
-    if bool(getattr(cfg, "chat_privacy_enabled", False)):
+    # 聊天组件独立发布、按需下载；启动器只负责版本门控与注入。
+    chat_privacy_on = bool(getattr(cfg, "chat_privacy_enabled", False))
+    account_unlock_on = bool(getattr(cfg, "account_unlock_enabled", False))
+    if chat_privacy_on or account_unlock_on:
         try:
             from . import chat_privacy
 
             decision = chat_privacy.resolve_for_launch(
-                resolved.game_version, run_dir / "mods"
+                resolved.game_version,
+                run_dir / "mods",
+                chat_privacy=chat_privacy_on,
+                account_unlock=account_unlock_on,
             )
         except Exception as exc:
-            warnings.append(f"聊天隐私组件检查失败：{exc}")
+            warnings.append(f"聊天组件检查失败：{exc}")
         else:
             if decision.path is not None:
-                injected_jvm.append(f"-javaagent:{decision.path}")
+                argument = f"-javaagent:{decision.path}"
+                if decision.args:
+                    argument += "=" + decision.args
+                injected_jvm.append(argument)
             if decision.warning:
                 warnings.append(decision.warning)
     if injected_jvm:

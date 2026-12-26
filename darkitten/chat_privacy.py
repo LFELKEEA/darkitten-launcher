@@ -31,6 +31,8 @@ AGENT_MANIFEST_NAME = "chat_agent_release.json"
 AGENT_API = 1
 MIN_MINECRAFT = "1.19.1"
 NCR_MOD_ID = "nochatreports"
+FEATURE_CHAT_PRIVACY = "chat_privacy"
+FEATURE_ACCOUNT_UNLOCK = "account_unlock"
 STATE_FILE = "agent.json"
 MAX_AGENT_BYTES = 8 * 1024 * 1024
 
@@ -51,6 +53,7 @@ class ChatAgentRelease:
     sha256: str = ""
     size: int = 0
     released: str = ""
+    features: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
     @property
@@ -66,6 +69,7 @@ class CachedAgent:
     size: int = 0
     agent_api: int = AGENT_API
     min_minecraft: str = MIN_MINECRAFT
+    features: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -74,6 +78,7 @@ class LaunchDecision:
 
     path: Path | None = None
     version: str = ""
+    args: str = ""
     warning: str = ""
 
 
@@ -105,6 +110,29 @@ def _normalize_notes(value) -> list[str]:
         if text:
             notes.append(text)
     return notes[:20]
+
+
+def _normalize_features(value) -> list[str]:
+    if isinstance(value, str):
+        raw = re.split(r"[,;\s]+", value)
+    elif isinstance(value, (list, tuple, set)):
+        raw = [str(item) for item in value]
+    else:
+        return []
+    features: list[str] = []
+    for item in raw:
+        text = str(item).strip().lower()
+        if text and text not in features:
+            features.append(text)
+    return features
+
+
+def feature_supported(features, feature: str) -> bool:
+    """旧清单没有 features 字段时，至少按 1.0.0 的行为支持聊天隐私。"""
+    values = _normalize_features(features)
+    if feature == FEATURE_CHAT_PRIVACY and not values:
+        return True
+    return feature in values
 
 
 def _int(value, fallback: int = 0) -> int:
@@ -140,6 +168,7 @@ def parse_release(
         sha256=str(data.get("sha256") or "").strip().lower(),
         size=max(0, _int(data.get("size"), 0)),
         released=str(data.get("released") or ""),
+        features=_normalize_features(data.get("features")),
         notes=_normalize_notes(data.get("notes")),
     )
 
@@ -194,6 +223,7 @@ def _write_state(
         "version": release.version,
         "agent_api": release.agent_api,
         "min_minecraft": release.min_minecraft,
+        "features": list(release.features),
         "sha256": release.sha256,
         "size": jar.stat().st_size if jar.is_file() else release.size,
         "filename": jar.name,
@@ -237,6 +267,7 @@ def cached_agent(root: Path | None = None) -> CachedAgent | None:
         size=max(0, _int(data.get("size"), 0)),
         agent_api=max(0, _int(data.get("agent_api"), AGENT_API)),
         min_minecraft=str(data.get("min_minecraft") or MIN_MINECRAFT),
+        features=_normalize_features(data.get("features")),
     )
 
 
@@ -362,13 +393,23 @@ def ncr_installed(mods_dir: Path) -> bool:
     return mods.has_mod_id(mods_dir, NCR_MOD_ID)
 
 
-def resolve_for_launch(mc_version: str, mods_dir: Path) -> LaunchDecision:
-    """启动前的门控：开关由调用方判断，这里只看版本、模组冲突和缓存。"""
+def resolve_for_launch(
+    mc_version: str,
+    mods_dir: Path,
+    *,
+    chat_privacy: bool = True,
+    account_unlock: bool = False,
+) -> LaunchDecision:
+    """启动前的门控：开关由调用方判断，这里只看版本、功能、模组冲突和缓存。"""
+    chat = bool(chat_privacy)
+    unlock = bool(account_unlock)
+    if not chat and not unlock:
+        return LaunchDecision()
     if not supports_minecraft(mc_version):
         return LaunchDecision(
             warning=(
                 f"当前游戏版本 {mc_version} 低于 {MIN_MINECRAFT}，"
-                "聊天隐私组件不会生效。"
+                "聊天组件不会生效。"
             )
         )
     agent = cached_agent_ready()
@@ -377,27 +418,49 @@ def resolve_for_launch(mc_version: str, mods_dir: Path) -> LaunchDecision:
         if raw is not None and raw.agent_api > AGENT_API:
             return LaunchDecision(
                 warning=(
-                    f"聊天隐私组件版本过新（Agent API {raw.agent_api}），"
+                    f"聊天组件版本过新（Agent API {raw.agent_api}），"
                     "请更新启动器；本次未注入。"
                 )
             )
         return LaunchDecision(
-            warning="聊天隐私组件未下载或校验失败，本次未注入；请到设置中重新下载。"
+            warning="聊天组件未下载或校验失败，本次未注入；请到设置中重新下载。"
         )
     if not supports_minecraft(mc_version, agent.min_minecraft):
         return LaunchDecision(
             version=agent.version,
             warning=(
                 f"当前游戏版本 {mc_version} 低于 {agent.min_minecraft}，"
-                "聊天隐私组件不会生效。"
+                "聊天组件不会生效。"
             ),
         )
-    if ncr_installed(mods_dir):
+
+    warnings: list[str] = []
+    if unlock and not feature_supported(agent.features, FEATURE_ACCOUNT_UNLOCK):
+        unlock = False
+        warnings.append(
+            f"组件 v{agent.version} 不支持账号限制解锁，"
+            "请到设置中刷新组件；本次只注入聊天隐私。"
+        )
+    if chat and ncr_installed(mods_dir):
+        chat = False
+        warnings.append("已安装 No Chat Reports，启动器跳过内置聊天隐私部分。")
+    if not chat and not unlock:
         return LaunchDecision(
             version=agent.version,
-            warning="已安装 No Chat Reports，启动器跳过内置聊天隐私组件。",
+            warning=" ".join(warnings),
         )
-    return LaunchDecision(path=agent.path, version=agent.version)
+
+    features: list[str] = []
+    if chat:
+        features.append(FEATURE_CHAT_PRIVACY)
+    if unlock:
+        features.append(FEATURE_ACCOUNT_UNLOCK)
+    return LaunchDecision(
+        path=agent.path,
+        version=agent.version,
+        args=",".join(features),
+        warning=" ".join(warnings),
+    )
 
 
 __all__ = [
@@ -407,6 +470,8 @@ __all__ = [
     "CachedAgent",
     "ChatAgentError",
     "ChatAgentRelease",
+    "FEATURE_ACCOUNT_UNLOCK",
+    "FEATURE_CHAT_PRIVACY",
     "LaunchDecision",
     "MIN_MINECRAFT",
     "NCR_MOD_ID",
@@ -414,6 +479,7 @@ __all__ = [
     "cached_agent",
     "cached_agent_ready",
     "download_agent",
+    "feature_supported",
     "fetch_release",
     "manifest_url",
     "ncr_installed",

@@ -37,7 +37,11 @@ KIND_COLORS = {
     "mod_update": "blue",
     "addon_update": "blue",
     "server_health": "orange",
+    "server_config": "orange",
     "launcher_update": "gray",
+    "launcher_config": "gray",
+    "launcher_package": "gray",
+    "launcher_staging": "gray",
     "world_import": "green",
 }
 
@@ -171,6 +175,9 @@ class _BackupRow(QFrame):
         if entry.note:
             detail += f" · {entry.note}"
         texts.addWidget(_muted(detail))
+        path_label = _muted(str(entry.path))
+        path_label.setWordWrap(True)
+        texts.addWidget(path_label)
         layout.addLayout(texts, 1)
 
         open_btn = icon_button("folder", "打开备份目录", size=28, icon_size=14)
@@ -199,7 +206,8 @@ class BackupManagerDialog(StyledDialog):
 
         intro = QLabel(
             "这里汇总启动器产生的全部备份：世界快照、一键优化、Mod 修复、"
-            "AI 诊断、Mod/插件更新、服务端健康检查、启动器更新和世界导入备份。"
+            "AI 诊断、Mod/插件更新、服务端健康检查与配置备份、启动器更新备份、"
+            "启动器配置、更新包和世界导入备份。每份备份都会显示实际路径，"
             "删除操作只会移入系统回收站，随时可以从回收站找回。"
         )
         intro.setObjectName("DialogText")
@@ -277,7 +285,10 @@ class BackupManagerDialog(StyledDialog):
             return
         self.entries = list(entries or [])
         if not self.entries:
-            empty = QLabel("还没有任何备份。创建快照、优化、更新 Mod 或导入世界后，备份会出现在这里。")
+            empty = QLabel(
+                "还没有任何备份。创建快照、优化、更新 Mod、修改服务端配置"
+                "或导入世界后，备份会出现在这里。"
+            )
             empty.setObjectName("Muted")
             empty.setWordWrap(True)
             empty.setAlignment(Qt.AlignCenter)
@@ -372,9 +383,20 @@ class BackupManagerDialog(StyledDialog):
                 "会用这份备份覆盖当前启动器代码。"
                 "还原完成后需要重启启动器才会生效。"
             )
+        elif entry.kind == "server_config":
+            message = (
+                "会用这份备份覆盖当前服务端配置文件；"
+                "当前同名文件会先移入系统回收站。"
+                "如果服务端正在运行，请先停止或重启后再确认效果。"
+            )
+        elif entry.kind == "launcher_config":
+            message = (
+                "会用这份备份覆盖当前启动器配置 config.json；"
+                "当前配置会先移入系统回收站。还原后需要重启启动器才会生效。"
+            )
         else:
             message = "会把备份里的文件移回原来的目录；同名文件会先保存在备份目录的 conflicts 子目录。"
-        if entry.kind in ("optimize", "launcher_update"):
+        if entry.kind in ("optimize", "launcher_update", "server_config", "launcher_config"):
             warnings.append("这类操作会改变当前运行环境，请确认后再继续。")
         details = (
             f"类型：{entry.kind_label}\n"
@@ -433,6 +455,12 @@ class BackupManagerDialog(StyledDialog):
             warning += "\n其中包含一键优化备份，删除后该版本将无法再撤销优化。"
         if any(entry.kind == "launcher_update" for entry in entries):
             warning += "\n其中包含启动器更新备份，删除后无法回退到旧代码。"
+        if any(entry.kind == "launcher_config" for entry in entries):
+            warning += "\n其中包含启动器配置备份，删除后无法找回旧设置。"
+        if any(entry.kind == "server_config" for entry in entries):
+            warning += "\n其中包含服务端配置备份，删除后无法回退这些配置。"
+        if any(entry.kind == "launcher_package" for entry in entries):
+            warning += "\n其中包含启动器更新包，删除后下次更新会重新下载。"
         dialog = ConfirmDialog(
             self,
             "删除备份",

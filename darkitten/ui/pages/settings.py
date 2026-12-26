@@ -801,7 +801,7 @@ class SettingsPage(QWidget):
         layout.setSpacing(0)
         layout.addLayout(
             self._card_header(
-                "实验功能 · 聊天隐私",
+                "实验功能 · 聊天隐私与账号限制",
                 "组件独立发布，默认关闭；开启后由启动器下载并校验，不随安装包分发。",
             )
         )
@@ -828,6 +828,24 @@ class SettingsPage(QWidget):
             )
         )
 
+        unlock_control = QWidget()
+        unlock_layout = QHBoxLayout(unlock_control)
+        unlock_layout.setContentsMargins(0, 0, 0, 0)
+        unlock_layout.setSpacing(6)
+        self.account_unlock_switch = Switch()
+        self.account_unlock_switch.setChecked(
+            bool(getattr(self.main.config, "account_unlock_enabled", False))
+        )
+        self.account_unlock_switch.toggled.connect(self._on_account_unlock_toggled)
+        unlock_layout.addWidget(self.account_unlock_switch)
+        layout.addWidget(
+            self._row(
+                "解锁账号级聊天/多人限制",
+                "忽略账号属性里的限制标记和封禁详情，只影响客户端判断。",
+                unlock_control,
+            )
+        )
+
         self.chat_privacy_hint = QLabel("")
         self.chat_privacy_hint.setObjectName("Tiny")
         self.chat_privacy_hint.setWordWrap(True)
@@ -835,12 +853,15 @@ class SettingsPage(QWidget):
         layout.addWidget(self.chat_privacy_hint)
 
         note = QLabel(
-            "用途：聊天消息不附带 Mojang 签名后，服务器无法凭聊天记录生成可上报的举报凭据。\n"
-            "限制：服务器开启 enforce-secure-profile=true 时，原版会拒绝登录（1.19.1/1.19.2）"
-            "或禁用聊天（1.19.3+），本组件不会绕过；已安装 No Chat Reports 时自动跳过；只影响聊天签名，"
-            "不改变账户、皮肤、模组或其它验证。\n"
-            "风险：实验功能，游戏更新可能让它失效；失效时游戏仍会正常启动。"
-            "组件不读取聊天内容，也不会上传任何数据。"
+            "聊天隐私：消息不附带 Mojang 签名后，服务器无法凭聊天记录生成可上报的举报凭据。\n"
+            "账号限制：忽略账号属性里的聊天、多人、Realms 限制标记与封禁详情，"
+            "客户端不再显示账号受限界面。\n"
+            "限制：只改客户端判断。服务器仍可按 UUID、名称或 IP 拒绝登录或封禁；"
+            "登录封禁、Realms 服务端校验、白名单/黑名单都不受影响；"
+            "不能解封账号，也不能绕过正版验证。服务器开启 enforce-secure-profile=true 时，"
+            "1.19.1/1.19.2 会拒绝登录，1.19.3 及以后会禁用聊天；组件不会绕过。\n"
+            "风险：实验功能，可能违反 Mojang 服务条款；游戏或认证库更新后可能失效，"
+            "失效时游戏仍会正常启动。组件不读取聊天内容，也不会上传任何数据。"
         )
         note.setObjectName("Tiny")
         note.setWordWrap(True)
@@ -851,6 +872,9 @@ class SettingsPage(QWidget):
         self._chat_manifest_worker: ChatAgentManifestWorker | None = None
         self._chat_download_worker: ChatAgentDownloadWorker | None = None
         self._chat_enable_after = False
+        self._unlock_enable_after = False
+        self._chat_prev_enabled = False
+        self._unlock_prev_enabled = False
         self._chat_force_download = False
         self._update_chat_privacy_hint()
         return card
@@ -2191,12 +2215,13 @@ class SettingsPage(QWidget):
 
     def _chat_privacy_text(self) -> str:
         cfg = self.main.config
-        enabled = bool(getattr(cfg, "chat_privacy_enabled", False))
+        chat_enabled = bool(getattr(cfg, "chat_privacy_enabled", False))
+        unlock_enabled = bool(getattr(cfg, "account_unlock_enabled", False))
         agent = chat_privacy.cached_agent()
         if self._chat_busy:
-            return "正在准备聊天隐私组件，请稍候…"
+            return "正在准备聊天组件，请稍候…"
         if agent is None:
-            if enabled:
+            if chat_enabled or unlock_enabled:
                 return (
                     "已开启，但组件文件缺失或校验失败，启动时不会注入。"
                     "点右侧刷新按钮重新下载。"
@@ -2207,12 +2232,27 @@ class SettingsPage(QWidget):
             )
         if agent.agent_api > chat_privacy.AGENT_API:
             return f"已下载 v{agent.version}，但需要更新版本的启动器才能使用。"
-        if not enabled:
-            return f"组件已下载（v{agent.version}），当前未启用。"
-        return (
-            f"已启用（v{agent.version}）。启动 1.19.1 及以上版本时注入；"
-            "服务器强制安全聊天时原版会拒绝登录或禁用聊天。"
+        unlock_ready = chat_privacy.feature_supported(
+            agent.features, chat_privacy.FEATURE_ACCOUNT_UNLOCK
         )
+        if unlock_enabled and not unlock_ready:
+            return (
+                f"已下载 v{agent.version}，但不支持账号限制解锁；"
+                "点右侧刷新按钮更新组件。"
+            )
+        active: list[str] = []
+        if chat_enabled:
+            active.append("聊天隐私")
+        if unlock_enabled:
+            active.append("账号限制解锁")
+        if not active:
+            return f"组件已下载（v{agent.version}），当前未启用。"
+        text = f"已启用（v{agent.version}）：{'、'.join(active)}。"
+        if chat_enabled:
+            text += "服务器强制安全聊天时原版会拒绝登录或禁用聊天。"
+        if unlock_enabled:
+            text += "账号限制只影响客户端判断，不能解除服务端或登录封禁。"
+        return text
 
     def _update_chat_privacy_hint(self) -> None:
         if hasattr(self, "chat_privacy_hint"):
@@ -2224,6 +2264,11 @@ class SettingsPage(QWidget):
             bool(getattr(self.main.config, "chat_privacy_enabled", False))
         )
         self.chat_privacy_switch.blockSignals(False)
+        self.account_unlock_switch.blockSignals(True)
+        self.account_unlock_switch.setChecked(
+            bool(getattr(self.main.config, "account_unlock_enabled", False))
+        )
+        self.account_unlock_switch.blockSignals(False)
 
     def _on_chat_privacy_toggled(self, checked: bool) -> None:
         cfg = self.main.config
@@ -2231,7 +2276,7 @@ class SettingsPage(QWidget):
             if bool(cfg.chat_privacy_enabled):
                 cfg.chat_privacy_enabled = False
                 cfg.save()
-                self.main.toast("聊天隐私组件已关闭", "info")
+                self.main.toast("聊天隐私已关闭", "info")
             self._update_chat_privacy_hint()
             return
         if self._chat_busy:
@@ -2241,27 +2286,67 @@ class SettingsPage(QWidget):
             if not bool(cfg.chat_privacy_enabled):
                 cfg.chat_privacy_enabled = True
                 cfg.save()
-            self.main.toast(f"聊天隐私组件已启用（v{agent.version}）", "success")
+            self.main.toast(f"聊天隐私已启用（v{agent.version}）", "success")
             self._update_chat_privacy_hint()
             return
         self._chat_enable_after = True
+        self._unlock_enable_after = False
         self._chat_force_download = chat_privacy.cached_agent() is None
+        self._start_chat_manifest()
+
+    def _on_account_unlock_toggled(self, checked: bool) -> None:
+        cfg = self.main.config
+        if not checked:
+            if bool(cfg.account_unlock_enabled):
+                cfg.account_unlock_enabled = False
+                cfg.save()
+                self.main.toast("账号限制解锁已关闭", "info")
+            self._update_chat_privacy_hint()
+            return
+        if self._chat_busy:
+            return
+        agent = chat_privacy.cached_agent_ready()
+        if agent is not None and chat_privacy.feature_supported(
+            agent.features, chat_privacy.FEATURE_ACCOUNT_UNLOCK
+        ):
+            if not bool(cfg.account_unlock_enabled):
+                cfg.account_unlock_enabled = True
+                cfg.save()
+            self.main.toast(f"账号限制解锁已启用（v{agent.version}）", "success")
+            self._update_chat_privacy_hint()
+            return
+        self._chat_enable_after = False
+        self._unlock_enable_after = True
+        self._chat_force_download = True
         self._start_chat_manifest()
 
     def _refresh_chat_privacy(self) -> None:
         if self._chat_busy:
             return
-        self._chat_enable_after = bool(
-            getattr(self.main.config, "chat_privacy_enabled", False)
+        cfg = self.main.config
+        self._chat_enable_after = bool(getattr(cfg, "chat_privacy_enabled", False))
+        self._unlock_enable_after = bool(
+            getattr(cfg, "account_unlock_enabled", False)
         )
-        self._chat_force_download = chat_privacy.cached_agent_ready() is None
+        cached = chat_privacy.cached_agent_ready()
+        force = cached is None
+        if cached is not None and self._unlock_enable_after:
+            force = force or not chat_privacy.feature_supported(
+                cached.features, chat_privacy.FEATURE_ACCOUNT_UNLOCK
+            )
+        self._chat_force_download = force
         self._start_chat_manifest()
 
     def _start_chat_manifest(self) -> None:
+        cfg = self.main.config
         self._chat_prev_enabled = bool(
-            getattr(self.main.config, "chat_privacy_enabled", False)
+            getattr(cfg, "chat_privacy_enabled", False)
+        )
+        self._unlock_prev_enabled = bool(
+            getattr(cfg, "account_unlock_enabled", False)
         )
         self.chat_privacy_switch.setEnabled(False)
+        self.account_unlock_switch.setEnabled(False)
         self.chat_privacy_refresh.setEnabled(False)
         self.chat_privacy_hint.setText("正在读取组件发布清单…")
         self._chat_release = None
@@ -2273,6 +2358,18 @@ class SettingsPage(QWidget):
         worker.ready.connect(self._on_chat_manifest)
         worker.start()
 
+    def _wants_account_unlock(self) -> bool:
+        return bool(
+            self._unlock_enable_after
+            or getattr(self.main.config, "account_unlock_enabled", False)
+        )
+
+    def _wants_chat_privacy(self) -> bool:
+        return bool(
+            self._chat_enable_after
+            or getattr(self.main.config, "chat_privacy_enabled", False)
+        )
+
     def _on_chat_manifest(self, release, error: str) -> None:
         self._chat_manifest_worker = None
         if error:
@@ -2282,22 +2379,35 @@ class SettingsPage(QWidget):
         if problem:
             self._finish_chat_privacy(False, problem)
             return
+        if self._wants_account_unlock() and not chat_privacy.feature_supported(
+            release.features, chat_privacy.FEATURE_ACCOUNT_UNLOCK
+        ):
+            self._finish_chat_privacy(
+                False, "发布清单里的组件还不支持账号限制解锁，请稍后再试。"
+            )
+            return
         self._chat_release = release
         cached = chat_privacy.cached_agent_ready()
         if (
             not self._chat_force_download
             and cached is not None
             and cached.version == release.version
+            and (
+                not self._wants_account_unlock()
+                or chat_privacy.feature_supported(
+                    cached.features, chat_privacy.FEATURE_ACCOUNT_UNLOCK
+                )
+            )
         ):
             self._finish_chat_privacy(
-                True, f"聊天隐私组件已是最新（v{release.version}）"
+                True, f"聊天组件已是最新（v{release.version}）"
             )
             return
         self._start_chat_download(release)
 
     def _start_chat_download(self, release) -> None:
         self.chat_privacy_hint.setText(
-            f"正在下载聊天隐私组件 v{release.version}…"
+            f"正在下载聊天组件 v{release.version}…"
         )
         worker = ChatAgentDownloadWorker(
             release,
@@ -2314,10 +2424,16 @@ class SettingsPage(QWidget):
 
     def _on_chat_download_finished(self, ok: bool, message: str, path: str) -> None:
         self._chat_download_worker = None
-        if ok and self._chat_enable_after:
+        if ok:
             cfg = self.main.config
-            if not bool(cfg.chat_privacy_enabled):
+            changed = False
+            if self._chat_enable_after and not bool(cfg.chat_privacy_enabled):
                 cfg.chat_privacy_enabled = True
+                changed = True
+            if self._unlock_enable_after and not bool(cfg.account_unlock_enabled):
+                cfg.account_unlock_enabled = True
+                changed = True
+            if changed:
                 cfg.save()
         self._finish_chat_privacy(ok, message)
 
@@ -2325,14 +2441,23 @@ class SettingsPage(QWidget):
         cfg = self.main.config
         if not ok:
             # 失败时回到操作前的状态：开启失败就关回去，刷新失败保持原状。
-            previous = bool(getattr(self, "_chat_prev_enabled", False))
-            if bool(cfg.chat_privacy_enabled) != previous:
-                cfg.chat_privacy_enabled = previous
+            chat_previous = bool(getattr(self, "_chat_prev_enabled", False))
+            unlock_previous = bool(getattr(self, "_unlock_prev_enabled", False))
+            changed = False
+            if bool(cfg.chat_privacy_enabled) != chat_previous:
+                cfg.chat_privacy_enabled = chat_previous
+                changed = True
+            if bool(cfg.account_unlock_enabled) != unlock_previous:
+                cfg.account_unlock_enabled = unlock_previous
+                changed = True
+            if changed:
                 cfg.save()
         self._chat_enable_after = False
+        self._unlock_enable_after = False
         self._chat_force_download = False
         self._sync_chat_privacy_switch()
         self.chat_privacy_switch.setEnabled(True)
+        self.account_unlock_switch.setEnabled(True)
         self.chat_privacy_refresh.setEnabled(True)
         self._update_chat_privacy_hint()
         self.main.toast(message, "success" if ok else "error")

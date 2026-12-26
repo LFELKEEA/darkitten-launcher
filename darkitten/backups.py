@@ -8,7 +8,10 @@
 * ``mods/.dkl-meta/backups/mods``            Mod 更新前的旧版本
 * ``plugins|mods/.dkl-meta/backups/addons``  服务端插件/Mod 更新前的旧版本
 * ``.dkl-server-backups``                    服务端健康检查与 AI 诊断移出的文件
+* ``servers/<名字>/**/*.bak``                保存服务端/插件配置前的旧文件
 * ``updates/backup-*``                       启动器自身更新前的代码
+* ``updates/DKL-*-update.zip``               启动器更新包
+* ``config.json.bak``                        启动器配置备份
 * ``*.bak-*``                                世界/维度导入前的旧存档
 
 这里的删除一律走系统回收站，不做永久删除。
@@ -42,7 +45,11 @@ KIND_LABELS = {
     "mod_update": "Mod 更新",
     "addon_update": "插件更新",
     "server_health": "服务端检查",
+    "server_config": "服务端配置",
     "launcher_update": "启动器更新",
+    "launcher_config": "启动器配置",
+    "launcher_package": "启动器安装包",
+    "launcher_staging": "更新残留",
     "world_import": "世界导入",
 }
 
@@ -536,40 +543,182 @@ def _scan_server(server, with_stats: bool) -> list[BackupEntry]:
             server_folder=server.folder,
         )
     )
+    # 保存服务端/插件配置时留下的 .bak
+    entries.extend(
+        _scan_server_config_backups(server, with_stats)
+    )
+    return entries
+
+
+def _scan_server_config_backups(server, with_stats: bool) -> list[BackupEntry]:
+    """服务端根目录、config 和 plugins 下的 ``*.bak`` 配置备份。"""
+    from .server_config import SKIP_DIRS
+
+    base = Path(server.path)
+    if not base.is_dir():
+        return []
+    label = f"服务端 {server.name}"
+    roots = [base / "config", base / "plugins"]
+    paths: list[Path] = []
+    seen: set[str] = set()
+
+    def add(path: Path) -> None:
+        key = str(path)
+        if key in seen:
+            return
+        seen.add(key)
+        paths.append(path)
+
+    try:
+        for child in base.iterdir():
+            if child.is_file() and child.name.endswith(".bak"):
+                add(child)
+    except OSError:
+        pass
+    for root in roots:
+        if not root.is_dir():
+            continue
+        stack = [root]
+        while stack:
+            current = stack.pop()
+            try:
+                depth = len(current.relative_to(root).parts)
+                with os.scandir(current) as it:
+                    for item in it:
+                        try:
+                            if item.is_dir(follow_symlinks=False):
+                                if (
+                                    depth < 4
+                                    and not item.name.startswith(".")
+                                    and item.name.lower() not in SKIP_DIRS
+                                ):
+                                    stack.append(Path(item.path))
+                            elif (
+                                item.is_file(follow_symlinks=False)
+                                and item.name.endswith(".bak")
+                            ):
+                                add(Path(item.path))
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+
+    entries: list[BackupEntry] = []
+    for path in paths:
+        original = path.with_name(path.name[: -len(".bak")])
+        size, files = _path_stats(path) if with_stats else (0, 0)
+        try:
+            relative = original.relative_to(base).as_posix()
+        except ValueError:
+            relative = original.name
+        entries.append(
+            BackupEntry(
+                kind="server_config",
+                path=path,
+                title=f"{original.name} 的配置备份",
+                target=label,
+                created_at=_mtime(path),
+                size_bytes=size,
+                files=files,
+                restorable=True,
+                note=relative,
+                server_folder=server.folder,
+                payload={"target_path": original},
+            )
+        )
     return entries
 
 
 def _scan_launcher(with_stats: bool) -> list[BackupEntry]:
     from .config import APP_DIR
 
-    root = Path(APP_DIR) / "updates"
-    if not root.is_dir():
-        return []
+    app_dir = Path(APP_DIR)
+    root = app_dir / "updates"
     entries: list[BackupEntry] = []
-    try:
-        children = [item for item in root.iterdir() if item.is_dir()]
-    except OSError:
-        return []
-    for child in children:
-        if not child.name.startswith("backup-"):
-            continue
-        version = child.name[len("backup-") :]
-        version = _STAMP_RE.sub("", version).strip("-")
-        size, files = _path_stats(child) if with_stats else (0, 0)
+
+    # 启动器配置：写入新配置前保留的上一份可用配置。
+    config_backup = app_dir / "config.json.bak"
+    if config_backup.is_file():
+        size, files = _path_stats(config_backup) if with_stats else (0, 0)
         entries.append(
             BackupEntry(
-                kind="launcher_update",
-                path=child,
-                title="启动器更新前的代码备份",
-                target=f"版本 {version}" if version else "启动器",
-                created_at=_time_from_name(child.name, _mtime(child)),
+                kind="launcher_config",
+                path=config_backup,
+                title="启动器配置备份",
+                target="启动器",
+                created_at=_mtime(config_backup),
                 size_bytes=size,
                 files=files,
                 restorable=True,
-                target_dir=Path(APP_DIR),
-                payload={"install_dir": Path(APP_DIR)},
+                note="上一份可用设置",
+                target_dir=app_dir,
+                payload={"target_path": app_dir / "config.json"},
             )
         )
+
+    if not root.is_dir():
+        return entries
+    try:
+        children = [item for item in root.iterdir()]
+    except OSError:
+        return entries
+
+    for child in children:
+        if child.is_dir() and child.name.startswith("backup-"):
+            version = child.name[len("backup-") :]
+            version = _STAMP_RE.sub("", version).strip("-")
+            size, files = _path_stats(child) if with_stats else (0, 0)
+            entries.append(
+                BackupEntry(
+                    kind="launcher_update",
+                    path=child,
+                    title="启动器更新前的代码备份",
+                    target=f"版本 {version}" if version else "启动器",
+                    created_at=_time_from_name(child.name, _mtime(child)),
+                    size_bytes=size,
+                    files=files,
+                    restorable=True,
+                    target_dir=app_dir,
+                    payload={"install_dir": app_dir},
+                )
+            )
+        elif child.is_file() and child.name.startswith("DKL-") and child.name.endswith(
+            "-update.zip"
+        ):
+            version = child.name[len("DKL-") : -len("-update.zip")]
+            size = _mtime_size(child) if with_stats else 0
+            entries.append(
+                BackupEntry(
+                    kind="launcher_package",
+                    path=child,
+                    title="启动器更新包",
+                    target=f"版本 {version}" if version else "启动器",
+                    created_at=_mtime(child),
+                    size_bytes=size,
+                    files=1,
+                    restorable=False,
+                    note="删除后下次更新会重新下载",
+                    target_dir=app_dir,
+                )
+            )
+        elif child.is_dir() and child.name.startswith("staging-"):
+            size, files = _path_stats(child) if with_stats else (0, 0)
+            if not files:
+                continue
+            entries.append(
+                BackupEntry(
+                    kind="launcher_staging",
+                    path=child,
+                    title="启动器更新残留",
+                    target=child.name,
+                    created_at=_mtime(child),
+                    size_bytes=size,
+                    files=files,
+                    restorable=False,
+                    note="更新中断留下的临时文件，可删除",
+                    target_dir=app_dir,
+                )
+            )
     return entries
 
 
@@ -785,6 +934,35 @@ def restore_entry(entry: BackupEntry, config=None, log: Callable[[str], None] | 
             raise BackupError("找不到启动器安装目录")
         count = _restore_launcher_code(entry.path, install_dir)
         return f"已还原 {count} 个启动器代码文件，重启启动器后生效。"
+
+    if kind == "server_config":
+        target = Path(entry.payload.get("target_path") or "")
+        if not target.name:
+            raise BackupError("备份缺少目标路径")
+        if target.exists():
+            recycle_path(target)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(entry.path), str(target))
+        except OSError as exc:
+            raise BackupError(f"还原服务端配置失败：{exc}") from exc
+        return (
+            f"已恢复 {target.name}；"
+            "如果服务端正在运行，请重启服务端后再确认效果。"
+        )
+
+    if kind == "launcher_config":
+        target = Path(entry.payload.get("target_path") or "")
+        if not target.name:
+            raise BackupError("备份缺少目标路径")
+        if target.exists():
+            recycle_path(target)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(entry.path), str(target))
+        except OSError as exc:
+            raise BackupError(f"还原启动器配置失败：{exc}") from exc
+        return f"已恢复启动器配置到 {target.name}，重启启动器后生效。"
 
     raise BackupError("这个备份不能自动还原，请打开目录手动处理")
 

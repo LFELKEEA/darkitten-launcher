@@ -277,6 +277,92 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(launcher[0].created_at > 0, True)
         self.assertEqual(launcher[0].files, 1)
 
+    def test_scan_and_restore_server_config_backups(self) -> None:
+        server_root = self.root / "server"
+        (server_root / "config").mkdir(parents=True)
+        (server_root / "plugins" / "Essentials").mkdir(parents=True)
+        (server_root / "world").mkdir(parents=True)
+        current = server_root / "server.properties"
+        current.write_text("motd=new", encoding="utf-8")
+        backup = server_root / "server.properties.bak"
+        backup.write_text("motd=old", encoding="utf-8")
+        (server_root / "config" / "paper-global.yml.bak").write_text(
+            "a: 1", encoding="utf-8"
+        )
+        (server_root / "plugins" / "Essentials" / "config.yml.bak").write_text(
+            "b: 2", encoding="utf-8"
+        )
+        (server_root / "world" / "ignored.bak").write_text(
+            "x", encoding="utf-8"
+        )
+
+        entries = backups.scan_backups(
+            self.config, [], servers=[_server(server_root)], include_launcher=False
+        )
+        configs = [entry for entry in entries if entry.kind == "server_config"]
+        self.assertEqual(len(configs), 3)
+        self.assertTrue(all(entry.restorable for entry in configs))
+        target = next(entry for entry in configs if entry.path.name == "server.properties.bak")
+        self.assertEqual(target.note, "server.properties")
+
+        trashed: list[Path] = []
+
+        def fake_recycle(path: Path) -> None:
+            trashed.append(Path(path))
+            Path(path).rename(self.root / "trashed-server.properties")
+
+        with mock.patch("darkitten.backups.recycle_path", side_effect=fake_recycle):
+            message = backups.restore_entry(target)
+        self.assertIn("已恢复 server.properties", message)
+        self.assertEqual(current.read_text(encoding="utf-8"), "motd=old")
+        self.assertEqual(trashed, [current])
+        self.assertFalse(backup.exists())
+
+    def test_scan_launcher_config_and_update_packages(self) -> None:
+        app_dir = self.root / "app"
+        updates = app_dir / "updates"
+        updates.mkdir(parents=True)
+        (app_dir / "config.json").write_text("{}", encoding="utf-8")
+        backup = app_dir / "config.json.bak"
+        backup.write_text('{"old": true}', encoding="utf-8")
+        package = updates / "DKL-1.2.3-update.zip"
+        package.write_bytes(b"zip")
+        staging = updates / "staging-1.2.3" / "partial.bin"
+        staging.parent.mkdir()
+        staging.write_bytes(b"part")
+        empty = updates / "staging-1.2.4"
+        empty.mkdir()
+
+        with mock.patch("darkitten.config.APP_DIR", app_dir):
+            entries = backups.scan_backups(
+                None, [], servers=[], include_launcher=True
+            )
+        by_kind = {}
+        for entry in entries:
+            by_kind.setdefault(entry.kind, []).append(entry)
+        self.assertEqual(len(by_kind["launcher_config"]), 1)
+        self.assertEqual(len(by_kind["launcher_package"]), 1)
+        self.assertEqual(len(by_kind["launcher_staging"]), 1)
+        self.assertFalse(by_kind["launcher_package"][0].restorable)
+        self.assertFalse(by_kind["launcher_staging"][0].restorable)
+
+        config_entry = by_kind["launcher_config"][0]
+        trashed: list[Path] = []
+
+        def fake_recycle(path: Path) -> None:
+            trashed.append(Path(path))
+            Path(path).rename(self.root / "trashed-config.json")
+
+        with mock.patch("darkitten.backups.recycle_path", side_effect=fake_recycle):
+            message = backups.restore_entry(config_entry)
+        self.assertIn("重启启动器后生效", message)
+        self.assertEqual(
+            (app_dir / "config.json").read_text(encoding="utf-8"),
+            '{"old": true}',
+        )
+        self.assertEqual(trashed, [app_dir / "config.json"])
+        self.assertFalse(backup.exists())
+
     def test_scan_without_stats_skips_sizes(self) -> None:
         snapshots.create_snapshot(self.game_dir, "1.20.1")
         entries = backups.scan_backups(

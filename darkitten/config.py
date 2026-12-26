@@ -16,7 +16,7 @@ APP_SHORT_NAME = "DKL"
 APP_TAGLINE = "恶魔小猫的秘密基地"
 APP_AUTHOR = "LFELKEEA"
 APP_EMAIL = "lfel278623@outlook.com"
-APP_VERSION = "1.29.1"
+APP_VERSION = "1.29.2"
 APP_ID = "DarkittenLauncher"
 DEFAULT_UPDATE_URL = "https://lfelkeea.github.io/darkitten-launcher/update.json"
 
@@ -142,6 +142,8 @@ class Config:
     game_auto_optimize: bool = True
     # 实验功能：启用后由启动器下载独立的聊天隐私组件，并在启动时注入。
     chat_privacy_enabled: bool = False
+    # 实验功能：忽略账号属性里的聊天/多人/Realms 限制标记与封禁详情。
+    account_unlock_enabled: bool = False
     last_version: str = ""
     player_name: str = "Steve"
     window_width: int = 1180
@@ -483,6 +485,7 @@ class Config:
         cfg.launch_background = bool(cfg.launch_background)
         cfg.game_auto_optimize = bool(cfg.game_auto_optimize)
         cfg.chat_privacy_enabled = bool(cfg.chat_privacy_enabled)
+        cfg.account_unlock_enabled = bool(cfg.account_unlock_enabled)
         # 旧版本只有单份 account/player_name。加载时统一迁移成账户列表，
         # 之后所有启动和皮肤逻辑都认列表，旧字段只作为主账号的镜像。
         if not isinstance(cfg.accounts, list):
