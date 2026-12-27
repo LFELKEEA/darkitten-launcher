@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from darkitten import downloader, modrinth, net_tune  # noqa: E402
+from darkitten import content_cache, downloader, modrinth, net_tune  # noqa: E402
 
 
 def _free_port() -> int:
@@ -100,6 +100,7 @@ class SlowDetectionTests(unittest.TestCase):
             mock.patch.object(net_tune, "note_success", lambda *a, **k: None),
             mock.patch.object(net_tune, "note_failure", lambda *a, **k: None),
             mock.patch.object(net_tune, "connections", lambda value: value),
+            mock.patch.object(content_cache, "enabled", return_value=False),
         )
         for patcher in patchers:
             patcher.start()
@@ -225,6 +226,7 @@ class ModFileRouteSwitchTests(unittest.TestCase):
             mock.patch.object(net_tune, "note_success", lambda *a, **k: None),
             mock.patch.object(net_tune, "note_failure", lambda *a, **k: None),
             mock.patch.object(net_tune, "connections", lambda value: value),
+            mock.patch.object(content_cache, "enabled", return_value=False),
         )
         for patcher in patchers:
             patcher.start()

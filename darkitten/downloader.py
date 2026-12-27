@@ -20,7 +20,16 @@ from pathlib import Path
 from typing import Callable
 
 from .config import APP_VERSION
-from . import mirrors, net_tune, sources
+from .stage_timing import format_duration
+from . import (
+    content_cache,
+    host_stats,
+    lan_cache,
+    mirrors,
+    net_tune,
+    scheduler,
+    sources,
+)
 
 USER_AGENT = f"DarkittenLauncher/{APP_VERSION} (Minecraft Launcher)"
 # 16 KiB 一块：HTTPResponse.read(n) 必须攒满 n 字节才返回，读块越大，
@@ -735,6 +744,29 @@ def _remove_quietly(path: Path) -> None:
         pass
 
 
+def _sha1_file(path: Path, limit: int = 0) -> str:
+    """计算文件 SHA-1；limit>0 时只读前 limit 字节（用于快速比对大小相同的小文件）。"""
+    digest = hashlib.sha1()
+    remaining = int(limit or 0)
+    try:
+        with Path(path).open("rb") as fp:
+            while True:
+                size = 1024 * 1024
+                if remaining > 0:
+                    size = min(size, remaining)
+                chunk = fp.read(size)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                if remaining > 0:
+                    remaining -= len(chunk)
+                    if remaining <= 0:
+                        break
+    except OSError:
+        return ""
+    return digest.hexdigest()
+
+
 def _part_meta_path(part: Path) -> Path:
     return part.with_name(part.name + ".json")
 
@@ -774,17 +806,32 @@ class _ResumePlan:
 def _resume_plan(
     meta: dict, url: str, total: int, sha1: str
 ) -> _ResumePlan | None:
-    """校验上次留下的 .part.json，决定能否沿用旧分段。"""
+    """校验上次留下的 .part.json，决定能否沿用旧分段。
+
+    断点原先以 URL 为身份；同一文件换了镜像（CDN / BMCLAPI）后虽然
+    内容完全一致，旧版也会把整段进度作废。只有在 SHA-1 与文件大小
+    都已知且完全一致时才允许跨线路复用，未知身份一律重下。
+    """
     if not meta:
         return None
-    if str(meta.get("url") or "") != str(url):
-        return None
     meta_total = int(meta.get("size") or 0)
+    meta_sha1 = str(meta.get("sha1") or "").lower()
+    same_url = str(meta.get("url") or "") == str(url)
+    if not same_url:
+        same_identity = (
+            bool(sha1)
+            and bool(meta_sha1)
+            and sha1.lower() == meta_sha1
+            and bool(total)
+            and bool(meta_total)
+            and int(total) == int(meta_total)
+        )
+        if not same_identity:
+            return None
     if total and meta_total and total != meta_total:
         return None
     if not total:
         total = meta_total
-    meta_sha1 = str(meta.get("sha1") or "").lower()
     if sha1 and meta_sha1 and sha1.lower() != meta_sha1:
         return None
     mode = str(meta.get("mode") or "single")
@@ -911,6 +958,9 @@ def _download_segment(
             written = 0
         if written >= expected:
             return
+        request_started = time.monotonic()
+        request_written = written
+        ttfb_ms = 0.0
         try:
             request_start = start + written
             with _limited_http_open(
@@ -941,6 +991,12 @@ def _download_segment(
                         chunk = resp.read(min(CHUNK_SIZE, remaining))
                         if not chunk:
                             break
+                        if ttfb_ms <= 0.0:
+                            # 首字节时间只统计建连+服务端响应，不含后续传输。
+                            ttfb_ms = (
+                                time.monotonic() - request_started
+                            ) * 1000.0
+                            host_stats.note_ttfb(url, ttfb_ms)
                         # 读的过程中终点可能又被切小，只保留仍属于本分片
                         # 的部分，超出的字节由切走它的线程去下载。
                         limit = target_end() - (start + written) + 1
@@ -984,6 +1040,12 @@ def _download_segment(
                 raise TransferError(
                     f"分段大小不一致（期望 {expected}，实际 {written}）"
                 )
+            host_stats.note_download(
+                url,
+                max(0, written - request_written),
+                time.monotonic() - request_started,
+                ttfb_ms,
+            )
             return
         except DownloadCancelled:
             # 保留已写入的分段，下次可从这里继续。
@@ -994,6 +1056,7 @@ def _download_segment(
             last_error = RangeUnsupported()
             continue
         except TransferError as exc:
+            host_stats.note_failure(url, exc)
             # 外层按线路逐个尝试时，确认滴流后立刻抛回去换线路，
             # 不要把 8 次早断预算全耗在同一条慢线路上。
             if (
@@ -1016,6 +1079,7 @@ def _download_segment(
         except Exception as exc:
             if cancel_event is not None and cancel_event.is_set():
                 raise DownloadCancelled() from None
+            host_stats.note_failure(url, exc)
             last_error = exc
             # 保留已写入的部分，下一次只补剩余字节，避免整段重下。
             if uses < max_uses:
@@ -1267,6 +1331,9 @@ def _download_single(
 
         headers = {"Range": f"bytes={written}-"} if written else None
         mode = "ab" if written else "wb"
+        request_started = time.monotonic()
+        request_written = written
+        ttfb_ms = 0.0
         try:
             with _limited_http_open(
                 url,
@@ -1307,6 +1374,11 @@ def _download_single(
                         chunk = resp.read(CHUNK_SIZE)
                         if not chunk:
                             break
+                        if ttfb_ms <= 0.0:
+                            ttfb_ms = (
+                                time.monotonic() - request_started
+                            ) * 1000.0
+                            host_stats.note_ttfb(url, ttfb_ms)
                         fp.write(chunk)
                         digest.update(chunk)
                         written += len(chunk)
@@ -1343,6 +1415,12 @@ def _download_single(
                 raise TransferError(
                     f"文件大小不一致（期望 {expected}，实际 {written}）"
                 )
+            host_stats.note_download(
+                url,
+                max(0, written - request_written),
+                time.monotonic() - request_started,
+                ttfb_ms,
+            )
             return digest.hexdigest(), written
         except DownloadCancelled:
             # 保留半截文件，配合 .part.json 在下次启动时继续下载。
@@ -1350,6 +1428,8 @@ def _download_single(
         except Exception as exc:
             if cancel_event is not None and cancel_event.is_set():
                 raise DownloadCancelled() from None
+            if not isinstance(exc, RangeUnsupported):
+                host_stats.note_failure(url, exc)
             # 外层按线路逐个尝试时，确认滴流后立刻抛回去换线路。
             if (
                 switch_on_slow
@@ -1718,6 +1798,7 @@ def download_to_file(
     connection_limiter: threading.BoundedSemaphore | None = None,
     switch_on_slow: bool = False,
     patient: bool = False,
+    reuse_cache: bool = True,
 ) -> int:
     """下载到目标文件，带取消看门狗与长时间无数据保护。
 
@@ -1737,38 +1818,104 @@ def download_to_file(
 
     patient=True 用于外层已无备选线路的最后一条：只放弃完全无数据的
     死线，慢但仍在传输的线路会一直下完，不因滴流反复重连。
+
+    reuse_cache=True 且提供 SHA-1 时，会先查本地内容缓存；同一哈希的
+    并发下载通过单飞锁合并，只有第一个任务真正联网，其余任务直接
+    从缓存硬链接/复制，避免整合包里重复文件重复下载。
     """
     cancel_event = cancel_event or threading.Event()
     # 首次下载前确认一次网络档位；后续调用直接用缓存结果，不会反复测速。
     net_tune.ensure_profile()
-    guard = _DownloadGuard(
-        cancel_event, stall_timeout or net_tune.stall_timeout()
-    )
-    started = time.monotonic()
+    dest = Path(dest)
+    key = str(sha1 or "").strip().lower()
+    cache_lock: threading.Lock | None = None
+    if reuse_cache and key:
+        cache_lock = content_cache.file_lock(key)
+        # 等待同哈希任务时保持可取消：另一个任务可能正在下几十 MB 的
+        # 文件，用户点取消后这里不能傻等到它结束。
+        while not cache_lock.acquire(timeout=0.5):
+            _check_cancel(cancel_event)
     try:
-        written = _download_to_file_impl(
-            url,
-            dest,
-            urls=urls,
-            sha1=sha1,
-            size=size,
-            cancel_event=cancel_event,
-            progress_cb=progress_cb,
-            connections=connections,
-            probe=probe,
-            timeout=timeout,
-            guard=guard,
-            attempts=attempts,
-            record_failure=record_failure,
-            connection_limiter=connection_limiter,
-            switch_on_slow=switch_on_slow,
-            patient=patient,
+        if key:
+            # 目标位置已经是正确的文件时直接复用，并顺手补进内容缓存。
+            try:
+                existing = dest.stat().st_size if dest.is_file() else -1
+            except OSError:
+                existing = -1
+            if existing >= 0 and (not size or existing == int(size)):
+                if _sha1_file(dest).lower() == key:
+                    content_cache.ingest(dest, key, size=existing)
+                    if progress_cb is not None:
+                        progress_cb(existing, existing)
+                    return existing
+            if reuse_cache:
+                entry = content_cache.lookup(key, size)
+                if entry is not None:
+                    try:
+                        cached_size = entry.stat().st_size
+                    except OSError:
+                        cached_size = 0
+                    if cached_size and content_cache.materialize(
+                        key, dest, cached_size, verify=False
+                    ):
+                        if progress_cb is not None:
+                            progress_cb(cached_size, cached_size)
+                        return cached_size
+            if reuse_cache and lan_cache.fetch(key, dest, size):
+                try:
+                    available = dest.stat().st_size
+                except OSError:
+                    available = int(size or 0)
+                if progress_cb is not None:
+                    progress_cb(available, available)
+                return available
+
+        # 请求的并发先按网络档位收口，再按调度器单文件上限与主机实测
+        # 质量调整；没显式传信号量时使用全局共享预算，避免安装器、
+        # 整合包和 Mod 下载同时把连接数打满。
+        desired = net_tune.connections(6 if connections is None else connections)
+        desired = min(desired, scheduler.max_file_connections())
+        desired = host_stats.cap_connections(
+            [url, *(urls or [])], desired
         )
+        connections = max(1, desired)
+        if connection_limiter is None:
+            connection_limiter = scheduler.limiter()
+
+        guard = _DownloadGuard(
+            cancel_event, stall_timeout or net_tune.stall_timeout()
+        )
+        started = time.monotonic()
+        try:
+            written = _download_to_file_impl(
+                url,
+                dest,
+                urls=urls,
+                sha1=sha1,
+                size=size,
+                cancel_event=cancel_event,
+                progress_cb=progress_cb,
+                connections=connections,
+                probe=probe,
+                timeout=timeout,
+                guard=guard,
+                attempts=attempts,
+                record_failure=record_failure,
+                connection_limiter=connection_limiter,
+                switch_on_slow=switch_on_slow,
+                patient=patient,
+            )
+        finally:
+            guard.stop()
+        # 记录实测吞吐：清单测速只能反映延迟，真正下载后才能知道哪条线路快。
+        sources.note_throughput(url, written, time.monotonic() - started)
+        if key:
+            content_cache.ingest(dest, key, size=written)
+        return written
     finally:
-        guard.stop()
-    # 记录实测吞吐：清单测速只能反映延迟，真正下载后才能知道哪条线路快。
-    sources.note_throughput(url, written, time.monotonic() - started)
-    return written
+        if cache_lock is not None:
+            cache_lock.release()
+            content_cache.release_lock(key, cache_lock)
 
 
 def download_with_mirrors(
@@ -1885,6 +2032,10 @@ def download_batch(
     分别给 1/2/8 条分段连接，connection_budget 再用信号量限制整批
     同时在跑的连接总数，避免大文件一多就把出口打爆。
 
+    未显式给 connection_budget 时使用启动器全局调度器的共享连接池，
+    与安装器、Mod 下载共用同一份预算；同一 SHA-1 的文件会先查本地
+    内容缓存，命中后直接硬链接/复制，不再联网。
+
     首轮结束后，少量失败的任务会自动再试一轮（默认不超过总数的
     四分之一，且至少放开 2 个；retry_delay 可调，测试传 0）。失败数
     太多时通常说明网络整体不可用，直接返回失败信息，避免把等待时间
@@ -1901,16 +2052,22 @@ def download_batch(
     net_tune.ensure_profile()
     connections = net_tune.connections(connections)
     max_workers = net_tune.workers(max_workers)
+    max_workers = scheduler.worker_limit(max_workers)
+    max_workers = max(1, min(max_workers, scheduler.task_budget()))
     if connection_budget is None:
-        connection_budget = max(4, min(32, int(connections) * 4))
-    limiter = (
-        threading.BoundedSemaphore(max(1, int(connection_budget)))
-        if connection_budget
-        else None
-    )
+        # 全局共享预算：批量下载不再单独造一个信号量，否则同时开两个
+        # 整合包导入时仍会各拿一份预算，总连接数照样翻倍。
+        limiter = scheduler.limiter()
+    else:
+        limiter = (
+            threading.BoundedSemaphore(max(1, int(connection_budget)))
+            if connection_budget
+            else None
+        )
     if stall_idle is None:
         stall_idle = batch_stall_idle()
 
+    started_at = time.time()
     start_pct, end_pct = percent_range
     total_bytes = sum(max(0, int(task.size or 0)) for task in task_list)
     total_tasks = len(task_list)
@@ -1923,6 +2080,9 @@ def download_batch(
         "last_activity": time.time(),
         "max_percent": start_pct,
         "slow_note": "",
+        "cache_hits": 0,
+        "lan_hits": 0,
+        "retries": 0,
         # 短窗口速率，收尾阶段显示“当前 xx KB/s”。只是提示，不参与
         # 任何调度；用指数滑动平均避免界面数字来回跳。
         "rate": 0.0,
@@ -2101,6 +2261,46 @@ def download_batch(
         errors: list[str] = []
         try:
             task.dest.parent.mkdir(parents=True, exist_ok=True)
+            if task.sha1 and content_cache.enabled():
+                # 整合包里同一个依赖库常出现在多个版本/多个包中，缓存命中
+                # 就不必等网络，也不必占着一个下载 worker 去等单飞锁。
+                cached_ok = content_cache.materialize(
+                    task.sha1, task.dest, int(task.size or 0)
+                )
+                if cached_ok:
+                    cached_size = int(task.size or 0)
+                    if not cached_size:
+                        try:
+                            cached_size = task.dest.stat().st_size
+                        except OSError:
+                            cached_size = 0
+                    report_file(index, cached_size)
+                    with lock:
+                        state["tasks"] += 1
+                        state["cache_hits"] += 1
+                    if log_cb is not None:
+                        log_cb(f"复用本地缓存：{task.label or task.dest.name}")
+                    net_tune.note_success()
+                    emit(force=True)
+                    return True
+            if task.sha1 and lan_cache.fetch(
+                task.sha1, task.dest, int(task.size or 0)
+            ):
+                lan_size = int(task.size or 0)
+                if not lan_size:
+                    try:
+                        lan_size = task.dest.stat().st_size
+                    except OSError:
+                        lan_size = 0
+                report_file(index, lan_size)
+                with lock:
+                    state["tasks"] += 1
+                    state["lan_hits"] += 1
+                if log_cb is not None:
+                    log_cb(f"复用局域网缓存：{task.label or task.dest.name}")
+                net_tune.note_success()
+                emit(force=True)
+                return True
             raw_urls = task.urls() if callable(task.urls) else task.urls
         except DownloadCancelled:
             raise
@@ -2121,6 +2321,9 @@ def download_batch(
             # 批次看门狗只说明“这次连接卡住了”，不代表线路不可用；
             # 同一个线路列表再续传一次，20 秒抖动不会直接毁掉整个导入。
             for retry_index in range(2):
+                if retry_index:
+                    with lock:
+                        state["retries"] += 1
                 try:
                     attempt(
                         candidates[0], task, index, extra_urls=candidates[1:]
@@ -2290,6 +2493,8 @@ def download_batch(
                 for index in retry_indexes:
                     if cancel_event.is_set():
                         raise DownloadCancelled()
+                    with lock:
+                        state["retries"] += 1
                     reset_file(index)
                     if run_task(index, task_list[index]):
                         successes += 1
@@ -2298,6 +2503,27 @@ def download_batch(
         with lock:
             state["slow_note"] = ""
 
+    with lock:
+        cache_hits = int(state["cache_hits"])
+        lan_hits = int(state.get("lan_hits") or 0)
+        retries = int(state.get("retries") or 0)
+        handled_bytes = int(state.get("bytes") or 0)
+    if cache_hits and log_cb is not None:
+        log_cb(f"{label}：{cache_hits} 个文件直接复用本地缓存，未联网")
+    if lan_hits and log_cb is not None:
+        log_cb(f"{label}：{lan_hits} 个文件来自局域网缓存，未走互联网")
+    if log_cb is not None:
+        parts = [f"耗时 {format_duration(time.time() - started_at)}"]
+        parts.append(f"文件 {successes + len(failures)} 个")
+        if handled_bytes:
+            parts.append(f"处理 {handled_bytes / 1024 / 1024:.1f} MB")
+        if retries:
+            parts.append(f"重试 {retries} 次")
+        if cache_hits:
+            parts.append(f"缓存命中 {cache_hits} 个")
+        if lan_hits:
+            parts.append(f"局域网命中 {lan_hits} 个")
+        log_cb(f"{label}：" + " · ".join(parts))
     return successes, list(failures.values())
 
 

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import os
 import queue
 import shutil
+import tempfile
 import threading
 import time
 import zipfile
@@ -14,6 +16,23 @@ DEFAULT_EXTRACT_THREADS = 4
 _SMALL_BUFFER = 1024 * 1024
 _LARGE_BUFFER = 4 * 1024 * 1024
 _LARGE_FILE = 8 * 1024 * 1024
+
+# 慢盘上多线程解压只会互相抢磁头。导入大包前用 4 MiB 顺序写 + fsync
+# 实测一次落盘速度，按结果压线程数；同一块盘 15 分钟内复用结果。
+_DISK_PROBE_BYTES = 4 * 1024 * 1024
+_DISK_PROBE_BLOCK = 1024 * 1024
+_DISK_PROBE_TTL = 900.0
+_DISK_PROBE_MIN_TOTAL = 8 * 1024 * 1024
+_DISK_PROBE_MIN_FILES = 24
+_DISK_CAPS: tuple[tuple[float, int], ...] = (
+    (8.0, 1),
+    (25.0, 2),
+    (70.0, 3),
+    (150.0, 4),
+    (float("inf"), 6),
+)
+_DISK_CACHE: dict[str, tuple[float, float]] = {}
+_probe_lock = threading.Lock()
 
 
 class ZipExtractError(Exception):
@@ -41,6 +60,111 @@ class ExtractStats:
 
 
 ProgressCallback = Callable[[int, int, str], None]
+
+
+def _volume_key(directory: Path) -> str:
+    try:
+        return (str(directory.resolve().anchor) or str(directory.anchor)).lower()
+    except OSError:
+        return str(directory.anchor).lower()
+
+
+def _existing_dir(directory: Path) -> Path | None:
+    current = directory
+    for _ in range(10):
+        try:
+            if current.is_dir():
+                return current
+        except OSError:
+            return None
+        parent = current.parent
+        if parent == current:
+            return None
+        current = parent
+    return None
+
+
+def disk_write_mbps(directory: Path | str) -> float:
+    """实测目录所在磁盘的顺序写速度（MB/s），失败返回 0 表示不调整。"""
+    target = _existing_dir(Path(directory))
+    if target is None:
+        return 0.0
+    key = _volume_key(target)
+    now = time.monotonic()
+    with _probe_lock:
+        cached = _DISK_CACHE.get(key)
+        if cached is not None and now - cached[0] < _DISK_PROBE_TTL:
+            return cached[1]
+        handle = None
+        probe_path: Path | None = None
+        try:
+            fd, name = tempfile.mkstemp(
+                prefix=".dkl-io-probe-", suffix=".tmp", dir=str(target)
+            )
+            probe_path = Path(name)
+            handle = os.fdopen(fd, "wb")
+            block = b"\0" * _DISK_PROBE_BLOCK
+            started = time.perf_counter()
+            remaining = _DISK_PROBE_BYTES
+            while remaining > 0:
+                chunk = block if remaining >= len(block) else block[:remaining]
+                handle.write(chunk)
+                remaining -= len(chunk)
+            handle.flush()
+            os.fsync(handle.fileno())
+            elapsed = max(0.001, time.perf_counter() - started)
+            mbps = _DISK_PROBE_BYTES / elapsed / 1024 / 1024
+        except OSError:
+            mbps = 0.0
+        finally:
+            if handle is not None:
+                try:
+                    handle.close()
+                except OSError:
+                    pass
+            if probe_path is not None:
+                try:
+                    probe_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        if mbps > 0:
+            _DISK_CACHE[key] = (time.monotonic(), mbps)
+        return mbps
+
+
+def plan_extract_threads(
+    jobs: list[ExtractJob],
+    requested: int = DEFAULT_EXTRACT_THREADS,
+    probe: Callable[[Path], float] | None = None,
+) -> int:
+    """结合文件规模与目标磁盘写速决定解压线程数。"""
+    if not jobs:
+        return 1
+    try:
+        count = max(1, int(requested or DEFAULT_EXTRACT_THREADS))
+    except (TypeError, ValueError):
+        count = DEFAULT_EXTRACT_THREADS
+    total_size = sum(max(0, int(job.info.file_size)) for job in jobs)
+    average_size = total_size / len(jobs)
+    if count > 2 and average_size < 64 * 1024:
+        # 大量几 KB 的小文件受文件系统元数据限制，2 线程反而比 4/8 线程快。
+        count = 2
+    if (
+        count > 1
+        and total_size >= _DISK_PROBE_MIN_TOTAL
+        and len(jobs) >= _DISK_PROBE_MIN_FILES
+    ):
+        directory = jobs[0].destination.parent
+        try:
+            mbps = float(probe(directory) if probe is not None else disk_write_mbps(directory))
+        except Exception:
+            mbps = 0.0
+        if mbps > 0:
+            for threshold, cap in _DISK_CAPS:
+                if mbps < threshold:
+                    count = min(count, cap)
+                    break
+    return max(1, min(count, len(jobs)))
 
 
 def extract_zip_entries(
@@ -139,13 +263,7 @@ def extract_zip_entries(
                     first_error = ZipExtractError(str(exc))
             stop.set()
 
-    requested = max(1, int(threads or DEFAULT_EXTRACT_THREADS))
-    total_size = sum(max(0, int(job.info.file_size)) for job in jobs)
-    average_size = total_size / len(jobs)
-    if requested > 2 and average_size < 64 * 1024:
-        # 大量几 KB 的小文件受文件系统元数据限制，2 线程反而比 4/8 线程快。
-        requested = 2
-    count = max(1, min(requested, len(jobs)))
+    count = plan_extract_threads(jobs, threads)
     threads_list = [
         threading.Thread(target=worker, name=f"dkl-extract-{i}", daemon=True)
         for i in range(count)

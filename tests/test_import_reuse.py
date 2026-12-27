@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from darkitten import downloader, net_tune  # noqa: E402
+from darkitten import downloader, net_tune, scheduler  # noqa: E402
 from darkitten.downloader import (  # noqa: E402
     BatchDownload,
     DownloadCancelled,
@@ -165,6 +165,40 @@ class ImportReuseTests(unittest.TestCase):
         data = json.loads(wrapper.read_text(encoding="utf-8"))
         self.assertEqual(data.get("id"), "PHS-Test")
         self.assertTrue(data.get("inheritsFrom"))
+
+    def test_mod_download_overlaps_loader_install(self) -> None:
+        """加载器还没装完时，Mod 文件就应该已经开始下载。"""
+        download_started = threading.Event()
+        loader_blocked = threading.Event()
+
+        def download(url, dest, **kwargs):
+            download_started.set()
+            Path(dest).write_bytes(self.payload)
+            return len(self.payload)
+
+        def loader(*args, **kwargs):
+            self.assertTrue(
+                download_started.wait(5),
+                "加载器安装期间文件下载应已开始",
+            )
+            # 让加载器多停一会儿，确认下载与安装确实在并行推进。
+            loader_blocked.set()
+            time.sleep(0.2)
+            return "fabric-loader-test-1.21.11"
+
+        result = import_modrinth_pack(
+            self.pack,
+            self.game_dir,
+            "PHS-Overlap",
+            loader_installer=loader,
+            download_func=download,
+        )
+        self.assertTrue(loader_blocked.is_set())
+        self.assertEqual(result.downloaded_files, 1)
+        destination = (
+            self.game_dir / "versions" / "PHS-Overlap" / "mods" / "sample.jar"
+        )
+        self.assertEqual(destination.read_bytes(), self.payload)
 
 
 class WrapperResumeTests(unittest.TestCase):
@@ -585,12 +619,12 @@ class BatchConnectionBudgetTests(unittest.TestCase):
         self.assertEqual(len(limiter_ids), 1)
         self.assertLessEqual(peak, 2)
 
-    def test_default_budget_scales_with_connections(self) -> None:
-        captured: list[int] = []
+    def test_default_budget_uses_global_limiter(self) -> None:
+        captured: list[object] = []
 
         def fake_download(url, dest, **kwargs):
             limiter = kwargs["connection_limiter"]
-            captured.append(limiter._value)
+            captured.append(limiter)
             Path(dest).write_bytes(b"ok")
             return 2
 
@@ -602,8 +636,13 @@ class BatchConnectionBudgetTests(unittest.TestCase):
                 [task], connections=4, max_workers=1
             )
         self.assertEqual(downloaded, 1)
-        # connections=4 → 预算 16，且所有任务共用同一个信号量。
-        self.assertEqual(captured, [16])
+        # 未显式给预算时使用启动器全局信号量，与安装器/Mod 下载共享，
+        # 不再按单个批次另造一份预算。
+        self.assertEqual(len(captured), 1)
+        self.assertIs(captured[0], scheduler.limiter())
+        self.assertEqual(
+            captured[0]._value, scheduler.connection_budget()  # type: ignore[attr-defined]
+        )
 
     def test_batch_stall_is_capped(self) -> None:
         with mock.patch.object(net_tune, "stall_timeout", return_value=12.0):

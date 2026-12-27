@@ -49,7 +49,7 @@ from ...config import (
     APP_VERSION,
     DEFAULT_UPDATE_URL,
 )
-from ... import chat_privacy, judgement, oc
+from ... import chat_privacy, content_cache, judgement, lan_cache, oc, scheduler
 from ...java import JavaInfo, probe_java
 from ...microsoft_auth import is_legacy_client_id
 from ...skins import account_face_pixmap
@@ -59,6 +59,7 @@ from ...workers import (
     ChatAgentManifestWorker,
     CleanupWorker,
     DiagnosticsWorker,
+    RouteDiagnosisWorker,
     SnapshotCreateWorker,
     SnapshotRestoreWorker,
 )
@@ -118,6 +119,8 @@ class SettingsPage(QWidget):
         self._snapshot_create_worker: SnapshotCreateWorker | None = None
         self._snapshot_restore_worker: SnapshotRestoreWorker | None = None
         self._diagnostics_worker: DiagnosticsWorker | None = None
+        self._route_worker: RouteDiagnosisWorker | None = None
+        self._route_suggestion = ""
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
         self._save_timer.timeout.connect(self.main.config.save)
@@ -924,6 +927,171 @@ class SettingsPage(QWidget):
                 "单个文件最多使用的分段连接数（上限 64）；"
                 "同时下载多个文件时会按任务数自动分摊。",
                 self.thread_combo,
+            )
+        )
+        layout.addWidget(hline())
+
+        self.download_mode_combo = QComboBox()
+        self.download_mode_combo.setFixedWidth(280)
+        for mode in scheduler.MODES:
+            self.download_mode_combo.addItem(
+                scheduler.MODE_LABELS.get(mode, mode), mode
+            )
+        mode_index = self.download_mode_combo.findData(
+            self.main.config.download_mode
+        )
+        self.download_mode_combo.setCurrentIndex(max(0, mode_index))
+        self.download_mode_combo.currentIndexChanged.connect(
+            self._save_download_mode
+        )
+        layout.addWidget(
+            self._row(
+                "下载调度",
+                "自动模式跟随网络档位调整总连接数；省流、均衡、高速为固定档位，"
+                "多个下载任务共用同一份连接预算，避免互相拖慢。",
+                self.download_mode_combo,
+            )
+        )
+        layout.addWidget(hline())
+
+        self.connection_cap_spin = QSpinBox()
+        self.connection_cap_spin.setFixedWidth(150)
+        self.connection_cap_spin.setRange(4, 128)
+        self.connection_cap_spin.setSingleStep(4)
+        self.connection_cap_spin.setSuffix(" 条")
+        cap_value = int(self.main.config.download_connection_cap or 0) or 32
+        self.connection_cap_spin.setValue(max(4, min(128, cap_value)))
+        self.connection_cap_spin.setEnabled(
+            self.main.config.download_mode == "custom"
+        )
+        self.connection_cap_spin.valueChanged.connect(
+            self._save_connection_cap
+        )
+        layout.addWidget(
+            self._row(
+                "连接上限（高级）",
+                "仅在“自定义”调度下生效：限制启动器所有下载任务合计的"
+                "并发连接数，改完立即生效。",
+                self.connection_cap_spin,
+            )
+        )
+        layout.addWidget(hline())
+
+        route_box = QWidget()
+        route_layout = QVBoxLayout(route_box)
+        route_layout.setContentsMargins(0, 0, 0, 0)
+        route_layout.setSpacing(6)
+        route_buttons = QHBoxLayout()
+        route_buttons.setContentsMargins(0, 0, 0, 0)
+        route_buttons.setSpacing(8)
+        self.route_btn = QPushButton("一键线路诊断")
+        self.route_btn.setObjectName("Secondary")
+        self.route_btn.setCursor(Qt.PointingHandCursor)
+        self.route_btn.setIcon(icons.icon("globe", colors()["accent"], 14))
+        self.route_btn.clicked.connect(self._diagnose_routes)
+        self.route_apply_btn = QPushButton("应用建议")
+        self.route_apply_btn.setObjectName("Ghost")
+        self.route_apply_btn.setCursor(Qt.PointingHandCursor)
+        self.route_apply_btn.setVisible(False)
+        self.route_apply_btn.clicked.connect(self._apply_route_suggestion)
+        route_buttons.addWidget(self.route_btn)
+        route_buttons.addWidget(self.route_apply_btn)
+        route_buttons.addStretch(1)
+        route_layout.addLayout(route_buttons)
+        self.route_hint = QLabel("")
+        self.route_hint.setObjectName("Tiny")
+        self.route_hint.setWordWrap(True)
+        self.route_hint.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.route_hint.setVisible(False)
+        route_layout.addWidget(self.route_hint)
+        layout.addWidget(
+            self._row(
+                "线路诊断",
+                "本机依次测试 Mojang、BMCLAPI、Modrinth、CurseForge、Maven、"
+                "Paper 的可达性、首字节、实测吞吐和限流情况，给出下载源建议。"
+                "只发公开探测请求，不含令牌、账户信息和完整 URL；换网络或下载"
+                "变慢时可以跑一次。",
+                route_box,
+                wide=True,
+            )
+        )
+        layout.addWidget(hline())
+
+        cache_box = QWidget()
+        cache_layout = QHBoxLayout(cache_box)
+        cache_layout.setContentsMargins(0, 0, 0, 0)
+        cache_layout.setSpacing(8)
+        self.content_cache_switch = Switch()
+        self.content_cache_switch.setChecked(
+            bool(self.main.config.content_cache_enabled)
+        )
+        self.content_cache_switch.toggled.connect(self._save_content_cache)
+        self.cache_size_combo = QComboBox()
+        self.cache_size_combo.setFixedWidth(120)
+        size_values = [2048, 4096, 8192, 16384, 32768, 65536]
+        current_limit = int(self.main.config.content_cache_limit_mb or 0) or 8192
+        if current_limit not in size_values:
+            size_values.append(current_limit)
+            size_values.sort()
+        for value in size_values:
+            self.cache_size_combo.addItem(f"{value // 1024} GB", value)
+        limit_index = self.cache_size_combo.findData(current_limit)
+        self.cache_size_combo.setCurrentIndex(max(0, limit_index))
+        self.cache_size_combo.setEnabled(
+            self.main.config.content_cache_enabled
+        )
+        self.cache_size_combo.currentIndexChanged.connect(
+            self._save_cache_limit
+        )
+        cache_layout.addWidget(self.content_cache_switch)
+        cache_layout.addWidget(self.cache_size_combo)
+        layout.addWidget(
+            self._row(
+                "内容缓存",
+                "按 SHA-1 保存下载过的 jar 与资源文件，重复安装、切换版本或"
+                "导入整合包时直接复用，不再联网。缓存位于 cache/content，"
+                "超出上限会自动清理最久未用的文件。",
+                cache_box,
+            )
+        )
+        layout.addWidget(hline())
+
+        lan_box = QWidget()
+        lan_layout = QVBoxLayout(lan_box)
+        lan_layout.setContentsMargins(0, 0, 0, 0)
+        lan_layout.setSpacing(6)
+        lan_top = QHBoxLayout()
+        lan_top.setSpacing(8)
+        self.lan_switch = Switch()
+        self.lan_switch.setChecked(bool(self.main.config.lan_cache_enabled))
+        self.lan_switch.toggled.connect(self._save_lan_cache)
+        lan_top.addWidget(self.lan_switch)
+        lan_top.addWidget(QLabel("端口"))
+        self.lan_port = QSpinBox()
+        self.lan_port.setRange(1024, 65535)
+        self.lan_port.setValue(int(self.main.config.lan_cache_port or 39271))
+        self.lan_port.setFixedWidth(96)
+        self.lan_port.setEnabled(bool(self.main.config.lan_cache_enabled))
+        self.lan_port.editingFinished.connect(self._save_lan_port)
+        lan_top.addWidget(self.lan_port)
+        lan_top.addStretch(1)
+        lan_layout.addLayout(lan_top)
+        self.lan_peers = QLineEdit(str(self.main.config.lan_cache_peers or ""))
+        self.lan_peers.setPlaceholderText(
+            "邻居地址，可选，例如 http://192.168.1.10:39271,http://192.168.1.11:39271"
+        )
+        self.lan_peers.setEnabled(bool(self.main.config.lan_cache_enabled))
+        self.lan_peers.editingFinished.connect(self._save_lan_peers)
+        lan_layout.addWidget(self.lan_peers)
+        layout.addWidget(
+            self._row(
+                "局域网缓存",
+                "开启后把本机 cache/content 中已校验的文件通过局域网分享，"
+                "并在联网前先按 SHA-1 询问邻居，命中就直接复用。默认关闭，"
+                "只建议在信任的家庭/宿舍局域网开启；分享 Mod 文件仍需遵守"
+                "对应第三方许可证，不包含账户令牌和下载链接。",
+                lan_box,
+                wide=True,
             )
         )
         layout.addWidget(hline())
@@ -2593,6 +2761,124 @@ class SettingsPage(QWidget):
         self.main.config.save()
         self.main.toast(f"下载线程已设为 {value}，下次下载生效", "success")
 
+    def _save_download_mode(self, _index: int) -> None:
+        mode = str(self.download_mode_combo.currentData() or "auto")
+        if mode == self.main.config.download_mode:
+            return
+        self.main.config.download_mode = mode
+        scheduler.configure(mode, self.main.config.download_connection_cap)
+        self.connection_cap_spin.setEnabled(mode == "custom")
+        self.main.config.save()
+        label = scheduler.MODE_LABELS.get(mode, mode)
+        self.main.toast(f"下载调度已切换为{label}，立即生效", "success")
+
+    def _save_connection_cap(self, value: int) -> None:
+        cap = max(0, min(128, int(value)))
+        if cap == int(self.main.config.download_connection_cap or 0):
+            return
+        self.main.config.download_connection_cap = cap
+        scheduler.configure(self.main.config.download_mode, cap)
+        self.main.config.save()
+        if self.main.config.download_mode == "custom":
+            self.main.toast(f"连接上限已设为 {cap} 条，立即生效", "success")
+
+    def _save_content_cache(self, checked: bool) -> None:
+        enabled = bool(checked)
+        if enabled == bool(self.main.config.content_cache_enabled):
+            return
+        self.main.config.content_cache_enabled = enabled
+        content_cache.configure(enabled=enabled)
+        self.cache_size_combo.setEnabled(enabled)
+        self.main.config.save()
+        self.main.toast(
+            "内容缓存已开启，重复文件会直接复用" if enabled else "内容缓存已关闭",
+            "success",
+        )
+
+    def _save_cache_limit(self, _index: int) -> None:
+        value = int(self.cache_size_combo.currentData() or 8192)
+        value = max(0, min(102400, value))
+        if value == int(self.main.config.content_cache_limit_mb or 0):
+            return
+        self.main.config.content_cache_limit_mb = value
+        content_cache.configure(limit_mb=value)
+        self.main.config.save()
+        content_cache.prune()
+        self.main.toast(
+            f"内容缓存上限已设为 {value // 1024} GB，多余缓存会尽快清理",
+            "success",
+        )
+
+    def _save_lan_cache(self, checked: bool) -> None:
+        enabled = bool(checked)
+        if enabled == bool(self.main.config.lan_cache_enabled):
+            return
+        if enabled:
+            lan_cache.configure(
+                enabled=True,
+                port=int(self.lan_port.value()),
+                peers=self.lan_peers.text(),
+            )
+            if not lan_cache.start():
+                lan_cache.configure(enabled=False)
+                self.lan_switch.blockSignals(True)
+                self.lan_switch.setChecked(False)
+                self.lan_switch.blockSignals(False)
+                self.lan_port.setEnabled(False)
+                self.lan_peers.setEnabled(False)
+                self.main.toast(
+                    "端口被占用，局域网缓存未能启动，换一个端口再试",
+                    "error",
+                )
+                return
+        else:
+            lan_cache.stop()
+            lan_cache.configure(enabled=False)
+        self.main.config.lan_cache_enabled = enabled
+        self.lan_port.setEnabled(enabled)
+        self.lan_peers.setEnabled(enabled)
+        self.main.config.save()
+        self.main.toast(
+            "局域网缓存已开启，邻居命中会先走局域网"
+            if enabled
+            else "局域网缓存已关闭",
+            "success",
+        )
+
+    def _save_lan_port(self) -> None:
+        value = max(1024, min(65535, int(self.lan_port.value())))
+        if value == int(self.main.config.lan_cache_port or 39271):
+            return
+        self.main.config.lan_cache_port = value
+        lan_cache.configure(port=value)
+        self.main.config.save()
+        if not self.main.config.lan_cache_enabled:
+            return
+        if lan_cache.restart():
+            self.main.toast(
+                f"局域网缓存已在端口 {value} 重新启动", "success"
+            )
+        else:
+            self.main.toast(
+                f"端口 {value} 被占用，局域网缓存暂时离线", "error"
+            )
+
+    def _save_lan_peers(self) -> None:
+        text = self.lan_peers.text().strip()
+        if text == str(self.main.config.lan_cache_peers or ""):
+            return
+        self.main.config.lan_cache_peers = text[:2000]
+        lan_cache.configure(peers=text)
+        self.main.config.save()
+        count = len(lan_cache.peers())
+        if count:
+            self.main.toast(
+                f"已记录 {count} 个局域网邻居，联网前会先问它们",
+                "success",
+            )
+        else:
+            self.main.toast("邻居列表为空，只分享本机缓存", "success")
+
     def refresh_shortcut_state(self) -> None:
         from ...shortcut import shortcut_exists
 
@@ -2652,6 +2938,71 @@ class SettingsPage(QWidget):
         else:
             self.main.set_status("没有发现下载残留", "idle")
             self.main.toast("没有发现未完成的下载文件", "info")
+
+    def _diagnose_routes(self) -> None:
+        if self._route_worker is not None:
+            return
+        self.route_btn.setEnabled(False)
+        self.route_btn.setText("诊断中…")
+        self.route_apply_btn.setVisible(False)
+        self.route_hint.setVisible(True)
+        self.route_hint.setText("正在连接各下载线路，最多约 10 秒…")
+        worker = RouteDiagnosisWorker(self)
+        self._route_worker = worker
+        worker.progress.connect(self._on_route_progress)
+        worker.finished.connect(self._on_route_finished)
+        worker.start()
+
+    def _on_route_progress(self, percent: int, message: str) -> None:
+        if self._route_worker is None:
+            return
+        self.route_hint.setText(f"{max(0, min(100, int(percent)))}% · {message}")
+
+    def _on_route_finished(self, report, error: str) -> None:
+        worker = self._route_worker
+        self._route_worker = None
+        if worker is not None:
+            worker.deleteLater()
+        self.route_btn.setEnabled(True)
+        self.route_btn.setText("一键线路诊断")
+        if report is None:
+            self._route_suggestion = ""
+            self.route_apply_btn.setVisible(False)
+            self.route_hint.setVisible(True)
+            self.route_hint.setText(f"诊断失败：{error or '未知错误'}")
+            return
+        self.route_hint.setVisible(True)
+        self.route_hint.setText(report.as_text())
+        suggestion = str(getattr(report, "source_suggestion", "auto") or "auto")
+        self._route_suggestion = suggestion
+        label = {
+            "auto": "智能加速",
+            "official": "Mojang 官方源",
+            "bmclapi": "BMCLAPI 镜像",
+        }.get(suggestion, suggestion)
+        current = str(self.main.config.download_source or "auto")
+        self.route_apply_btn.setText(f"改用{label}")
+        self.route_apply_btn.setVisible(suggestion != current)
+        reason = str(getattr(report, "source_reason", "") or "")
+        self.main.log(f"线路诊断完成，建议：{label}{('（' + reason + '）') if reason else ''}")
+
+    def _apply_route_suggestion(self) -> None:
+        suggestion = self._route_suggestion
+        if suggestion not in {"auto", "official", "bmclapi"}:
+            return
+        index = self.source_combo.findData(suggestion)
+        if index < 0:
+            return
+        self.route_apply_btn.setVisible(False)
+        if self.source_combo.currentIndex() == index:
+            return
+        self.source_combo.setCurrentIndex(index)
+        label = {
+            "auto": "智能加速",
+            "official": "Mojang 官方源",
+            "bmclapi": "BMCLAPI 镜像",
+        }.get(suggestion, suggestion)
+        self.main.toast(f"下载源已切换为{label}", "success")
 
     def _save_theme(self, theme_value: str) -> None:
         if theme_value == self.main.config.theme:

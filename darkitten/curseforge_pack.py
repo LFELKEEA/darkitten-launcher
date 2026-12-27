@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import queue
 import re
 import threading
+import time
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
@@ -12,6 +14,8 @@ from typing import Any, Callable
 from .curseforge import candidate_download_urls, fetch_file
 from .downloader import (
     BatchDownload,
+    DownloadCancelled,
+    _sha1_file,
     download_batch,
     download_to_file,
 )
@@ -19,6 +23,7 @@ from .installer import Installer
 from .loaders import install_loader
 from .paths import version_game_dir
 from .packs import loader_stage_percent, normalize_version_id
+from .stage_timing import StageTimer
 from .versions import version_json_path
 from .zip_extract import (
     DEFAULT_EXTRACT_THREADS,
@@ -419,6 +424,7 @@ def import_curseforge_pack(
     installer: Any | None = None,
 ) -> CurseForgeImportResult:
     game_dir = Path(game_dir)
+    inspect_started = time.perf_counter()
     info = inspect_curseforge_pack(pack_path)
     version_id = normalize_version_id(version_id)
     version_dir = game_dir / "versions" / version_id
@@ -435,15 +441,12 @@ def import_curseforge_pack(
     download_func = download_func or download_to_file
     fetch_meta = file_fetcher or fetch_file
     connections = min(8, max(2, max(1, int(threads)) // 2))
+    timer = StageTimer(log, "CurseForge 整合包")
+    timer.add("清单解析", time.perf_counter() - inspect_started)
 
     def check_cancel() -> None:
         if cancel.is_set():
             raise CurseForgePackError("导入已取消")
-
-    def loader_progress(percent: int, message: str) -> None:
-        check_cancel()
-        # 自带文件解压占 3%–11%，加载器阶段接在后面到 46%。
-        progress(11 + int(loader_stage_percent(percent) * 0.78), message)
 
     mc_version = info.minecraft_version
     loader_kind = info.loader_key
@@ -556,44 +559,30 @@ def import_curseforge_pack(
             imported_bytes += size
     if stats.added:
         log(f"整合包自带文件已解压：{stats.added} 个")
+    timer.mark("解压自带文件")
     check_cancel()
 
-    inherits_from = ""
-    if loader_kind:
-        progress(11, f"安装 Minecraft {mc_version} + {info.loader}…")
-        inherits_from = loader_installer(
-            game_dir,
-            mc_version,
-            loader_kind,
-            info.loader_version,
-            java_path=java_path,
-            source=source,
-            progress_cb=loader_progress,
-            log_cb=log,
-            cancel_event=cancel,
-        )
-        check_cancel()
-    else:
-        progress(11, f"安装 Minecraft {mc_version}…")
-        target_installer = installer or Installer(
-            game_dir,
-            source=source,
-            progress_cb=loader_progress,
-            log_cb=log,
-            cancel_event=cancel,
-            threads=threads,
-        )
-        target_installer.install(mc_version)
-        check_cancel()
-        inherits_from = mc_version
+    # 元数据解析、文件下载和加载器安装同时推进：CurseForge 每个文件
+    # 都要单独查一次下载地址，等全部查完再开始下载，大包会白等几分钟。
+    stage_lock = threading.Lock()
+    loader_ratio = 0.0
+    files_ratio = 0.0
 
-    if inherits_from == version_id:
-        raise CurseForgePackError("导入名称不能和加载器版本名称相同，请换一个名称")
-    progress(46, "写入版本骨架…")
-    _write_version_wrapper(game_dir, version_id, inherits_from)
-    log(f"已创建版本 {version_id}，继承 {inherits_from}")
+    def combined_progress(message: str) -> None:
+        with stage_lock:
+            value = int(11 + 0.35 * loader_ratio + 0.46 * files_ratio)
+        progress(max(11, min(92, value)), message)
 
-    def resolve(item: CurseForgeFile) -> tuple[CurseForgeFile, dict[str, Any]]:
+    def loader_progress(percent: int, message: str) -> None:
+        nonlocal loader_ratio
+        check_cancel()
+        # 与旧版观感一致：加载器自身 0–100% 映射到总进度的 11%–46%。
+        value = 11 + int(loader_stage_percent(percent) * 0.78)
+        with stage_lock:
+            loader_ratio = max(0.0, min(1.0, (value - 11) / 35.0))
+        combined_progress(message)
+
+    def resolve(item: CurseForgeFile) -> dict[str, Any]:
         check_cancel()
         try:
             version = fetch_meta(
@@ -617,36 +606,34 @@ def import_curseforge_pack(
                 f"作者未开放文件 {item.project_id}/{item.file_id} 的第三方下载，"
                 "请到 CurseForge 页面手动下载"
             )
-        return item, file
+        return file
 
-    resolved: list[tuple[CurseForgeFile, dict[str, Any]]] = []
-    if info.files:
-        metadata_workers = min(8, max(2, int(threads)), len(info.files))
-        if metadata_workers > 1:
-            with ThreadPoolExecutor(max_workers=metadata_workers) as pool:
-                resolved = list(pool.map(resolve, info.files))
-        else:
-            resolved = [resolve(item) for item in info.files]
-
-    pending: list[BatchDownload] = []
+    files_result: dict[str, Any] = {}
+    files_cancel = threading.Event()
     seen_dest: set[str] = set()
-    for item, file in resolved:
-        check_cancel()
+    finished_files = 0
+    wave_size = max(2, min(8, connections))
+
+    def build_task(file: dict[str, Any]) -> BatchDownload | None:
         filename = Path(str(file.get("filename") or "")).name
         if not filename:
-            raise CurseForgePackError(
-                f"CurseForge 文件 {item.file_id} 的文件名无效"
-            )
+            raise CurseForgePackError("CurseForge 返回的文件名无效")
         destination = _inside(run_dir, mods_dir / filename)
         size = int(file.get("size") or 0)
         sha1 = str((file.get("hashes") or {}).get("sha1") or "")
-        if destination.is_file() and size and destination.stat().st_size == size:
-            skipped += 1
-            continue
+        if destination.is_file():
+            try:
+                same_size = not size or destination.stat().st_size == size
+            except OSError:
+                same_size = False
+            # 同名同大小不代表同一个文件，有 SHA-1 时必须核对后再跳过。
+            if same_size and (
+                not sha1 or _sha1_file(destination).lower() == sha1.lower()
+            ):
+                return None
         key = str(destination).lower()
         if key in seen_dest:
-            skipped += 1
-            continue
+            return None
         seen_dest.add(key)
 
         raw_url = str(file.get("url") or "")
@@ -656,41 +643,229 @@ def import_curseforge_pack(
         def candidates(url: str = raw_url) -> list[str]:
             return candidate_download_urls(url)
 
-        pending.append(
-            BatchDownload(
-                dest=destination,
-                urls=candidates,
-                sha1=sha1,
-                size=size,
-                label=f"mods/{filename}",
-                # 镜像与官方 CDN 由下载器内部分段轮转，切换线路时
-                # 不会把已经下载的分段作废。
-                parallel_urls=True,
-            )
+        return BatchDownload(
+            dest=destination,
+            urls=candidates,
+            sha1=sha1,
+            size=size,
+            label=f"mods/{filename}",
+            # 镜像与官方 CDN 由下载器内部分段轮转，切换线路时
+            # 不会把已经下载的分段作废。
+            parallel_urls=True,
         )
 
-    if pending:
-        start_percent = 48 + int(44 * skipped / total_files)
-        downloaded, failures = download_batch(
-            pending,
-            cancel_event=cancel,
-            connections=connections,
-            max_workers=min(24, max(6, int(threads) * 2)),
-            progress_cb=progress,
-            percent_range=(start_percent, 92),
-            log_cb=log,
-            label="下载整合包文件",
-            download_func=download_func,
-        )
-        imported += downloaded
-        imported_bytes += sum(max(0, int(task.size)) for task in pending)
-        if failures:
-            detail = failures[0]
-            raise CurseForgePackError(
-                f"{len(failures)} 个文件下载失败：{detail}"
+    def set_wave_progress(done: float, message: str) -> None:
+        nonlocal files_ratio
+        with stage_lock:
+            files_ratio = max(0.0, min(1.0, done / total_files))
+        combined_progress(message)
+
+    meta_times = {"start": 0.0, "finish": 0.0}
+    file_times = {"start": 0.0, "finish": 0.0}
+    hash_times = {"total": 0.0}
+
+    def run_files() -> None:
+        nonlocal files_ratio, finished_files
+        downloaded_local = 0
+        skipped_local = 0
+        bytes_total = 0
+        failures: list[str] = []
+        wave: list[BatchDownload] = []
+        meta_stop = threading.Event()
+
+        def flush_wave() -> None:
+            nonlocal downloaded_local, finished_files
+            if not wave:
+                return
+            check_cancel()
+            batch = list(wave)
+            wave.clear()
+            count, batch_failures = download_batch(
+                batch,
+                cancel_event=files_cancel,
+                connections=connections,
+                max_workers=min(24, max(6, int(threads) * 2)),
+                progress_cb=lambda percent, message, size=len(batch): (
+                    set_wave_progress(finished_files + size * percent / 100, message)
+                ),
+                percent_range=(0, 100),
+                log_cb=log,
+                label="下载整合包文件",
+                download_func=download_func,
             )
-    else:
-        downloaded = 0
+            downloaded_local += count
+            failures.extend(batch_failures)
+            finished_files += len(batch)
+            with stage_lock:
+                files_ratio = min(1.0, finished_files / total_files)
+            combined_progress("整合包文件下载中…")
+
+        try:
+            if not info.files:
+                files_result["downloaded"] = 0
+                files_result["skipped"] = 0
+                files_result["bytes"] = 0
+                files_result["failures"] = []
+                return
+
+            # 元数据在后台线程解析，完成一个就通过队列交给下载线程：
+            # 队列短暂空闲时先把已经拿到的文件下起来，不必等整包查完。
+            resolved_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
+
+            def produce() -> None:
+                meta_times["start"] = time.perf_counter()
+                try:
+                    metadata_workers = min(8, max(2, int(threads)), len(info.files))
+                    with ThreadPoolExecutor(max_workers=metadata_workers) as pool:
+                        futures = [pool.submit(resolve, item) for item in info.files]
+                        for future in as_completed(futures):
+                            if files_cancel.is_set() or meta_stop.is_set():
+                                raise DownloadCancelled()
+                            resolved_queue.put(("file", future.result()))
+                except BaseException as exc:
+                    resolved_queue.put(("error", exc))
+                finally:
+                    meta_times["finish"] = time.perf_counter()
+                    resolved_queue.put(("done", None))
+
+            producer = threading.Thread(target=produce, daemon=True)
+            producer.start()
+            wave_since = 0.0
+            while True:
+                if files_cancel.is_set():
+                    raise DownloadCancelled()
+                try:
+                    kind, payload = resolved_queue.get(timeout=0.2)
+                except queue.Empty:
+                    if wave and time.monotonic() - wave_since >= 0.6:
+                        flush_wave()
+                    continue
+                if kind == "done":
+                    break
+                if kind == "error":
+                    if isinstance(payload, BaseException):
+                        raise payload
+                    raise CurseForgePackError(str(payload))
+                hash_started = time.perf_counter()
+                task = build_task(payload)
+                hash_times["total"] += time.perf_counter() - hash_started
+                if task is None:
+                    skipped_local += 1
+                    finished_files += 1
+                    with stage_lock:
+                        files_ratio = min(1.0, finished_files / total_files)
+                    continue
+                bytes_total += max(0, int(task.size))
+                if not wave:
+                    wave_since = time.monotonic()
+                wave.append(task)
+                if len(wave) >= wave_size:
+                    flush_wave()
+            flush_wave()
+        except BaseException as exc:
+            files_result["error"] = exc
+        finally:
+            file_times["finish"] = time.perf_counter()
+            meta_stop.set()
+            files_result.setdefault("downloaded", downloaded_local)
+            files_result.setdefault("skipped", skipped_local)
+            files_result.setdefault("bytes", bytes_total)
+            files_result.setdefault("failures", failures)
+            with stage_lock:
+                if not files_result.get("error") and not files_result.get("failures"):
+                    files_ratio = 1.0
+            combined_progress("整合包文件下载结束")
+
+    def watch_cancel() -> None:
+        while not files_cancel.is_set():
+            if cancel.is_set():
+                files_cancel.set()
+                return
+            if files_result or not files_thread.is_alive():
+                return
+            time.sleep(0.1)
+
+    files_thread = threading.Thread(target=run_files, daemon=True)
+    watcher = threading.Thread(target=watch_cancel, daemon=True)
+    file_times["start"] = time.perf_counter()
+    files_thread.start()
+    watcher.start()
+
+    inherits_from = ""
+    try:
+        if loader_kind:
+            combined_progress(f"安装 Minecraft {mc_version} + {info.loader}…")
+            inherits_from = loader_installer(
+                game_dir,
+                mc_version,
+                loader_kind,
+                info.loader_version,
+                java_path=java_path,
+                source=source,
+                progress_cb=loader_progress,
+                log_cb=log,
+                cancel_event=cancel,
+            )
+            check_cancel()
+        else:
+            combined_progress(f"安装 Minecraft {mc_version}…")
+            target_installer = installer or Installer(
+                game_dir,
+                source=source,
+                progress_cb=loader_progress,
+                log_cb=log,
+                cancel_event=cancel,
+                threads=threads,
+            )
+            target_installer.install(mc_version)
+            check_cancel()
+            inherits_from = mc_version
+    except BaseException:
+        # 加载器安装失败或取消时先停掉并行下载，避免函数退出后
+        # 后台线程仍继续往版本目录里写文件。
+        files_cancel.set()
+        files_thread.join()
+        raise
+    timer.mark("加载器/原版安装")
+
+    if inherits_from == version_id:
+        files_cancel.set()
+        files_thread.join()
+        raise CurseForgePackError("导入名称不能和加载器版本名称相同，请换一个名称")
+    combined_progress("写入版本骨架…")
+    try:
+        _write_version_wrapper(game_dir, version_id, inherits_from)
+    except BaseException:
+        files_cancel.set()
+        files_thread.join()
+        raise
+    log(f"已创建版本 {version_id}，继承 {inherits_from}")
+
+    if cancel.is_set():
+        files_cancel.set()
+    files_thread.join()
+    if file_times["start"] and file_times["finish"] >= file_times["start"]:
+        timer.add("文件传输(并行)", file_times["finish"] - file_times["start"])
+    if meta_times["start"] and meta_times["finish"] >= meta_times["start"]:
+        timer.add("元数据流(并行)", meta_times["finish"] - meta_times["start"])
+    if hash_times["total"]:
+        timer.add("本地哈希校验", hash_times["total"])
+    error = files_result.get("error")
+    if isinstance(error, DownloadCancelled):
+        raise CurseForgePackError("导入已取消") from error
+    if error is not None:
+        if isinstance(error, CurseForgePackError):
+            raise error
+        raise CurseForgePackError(f"处理整合包文件失败：{error}") from error
+    check_cancel()
+    failures = list(files_result.get("failures") or [])
+    downloaded = int(files_result.get("downloaded") or 0)
+    imported += downloaded
+    imported_bytes += int(files_result.get("bytes") or 0)
+    skipped += int(files_result.get("skipped") or 0)
+    if failures:
+        detail = failures[0]
+        raise CurseForgePackError(f"{len(failures)} 个文件下载失败：{detail}")
 
     check_cancel()
     progress(100, "猫猫已经把 CurseForge 整合包搬进猫窝")
@@ -698,6 +873,9 @@ def import_curseforge_pack(
         f"导入完成：{version_id} · 下载 {downloaded} 个文件 · "
         f"新增 {imported} 个文件"
         + (f" · 跳过 {skipped} 个已存在文件" if skipped else "")
+    )
+    timer.log_summary(
+        f"下载 {downloaded} · 跳过 {skipped} · 总计 {timer.total():.0f} s"
     )
     return CurseForgeImportResult(
         version_id=version_id,

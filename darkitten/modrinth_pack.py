@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import threading
+import time
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -15,6 +16,7 @@ from urllib.parse import urlparse
 
 from .downloader import (
     BatchDownload,
+    DownloadCancelled,
     download_batch,
     download_to_file,
     http_open,
@@ -24,6 +26,7 @@ from .loaders import install_loader
 from .modrinth import download_candidates
 from .paths import version_game_dir
 from .packs import loader_stage_percent, normalize_version_id
+from .stage_timing import StageTimer
 from .versions import version_json_path
 from .zip_extract import (
     DEFAULT_EXTRACT_THREADS,
@@ -625,6 +628,7 @@ def import_modrinth_pack(
     url_resolver: Callable[[ModrinthFile], list[str]] | None = None,
 ) -> ModrinthImportResult:
     game_dir = Path(game_dir)
+    inspect_started = time.perf_counter()
     info = inspect_modrinth_pack(pack_path)
     version_id = normalize_version_id(version_id)
     version_dir = game_dir / "versions" / version_id
@@ -640,15 +644,12 @@ def import_modrinth_pack(
     loader_installer = loader_installer or install_loader
     download_func = download_func or download_to_file
     connections = min(8, max(2, max(1, int(threads)) // 2))
+    timer = StageTimer(log, "Modrinth 整合包")
+    timer.add("元数据", time.perf_counter() - inspect_started)
 
     def check_cancel() -> None:
         if cancel.is_set():
             raise ModrinthPackError("导入已取消")
-
-    def loader_progress(percent: int, message: str) -> None:
-        check_cancel()
-        # 自带文件解压占 3%–11%，加载器阶段接在后面到 46%。
-        progress(11 + int(loader_stage_percent(percent) * 0.78), message)
 
     mc_version = info.minecraft_version
     loader_kind = info.loader_kind
@@ -667,7 +668,6 @@ def import_modrinth_pack(
     imported_bytes = 0
     downloaded = 0
     reused = 0
-    total_files = max(1, len(info.files))
 
     # 先把整合包自带的 config / 地图 / 资源包直接解压到本地目标目录，
     # 这一步不联网。即使后面的 Mod 下载中断或取消，本地内容也已经就位。
@@ -756,49 +756,37 @@ def import_modrinth_pack(
             imported_bytes += size
     if stats.added:
         log(f"整合包自带文件已解压：{stats.added} 个")
+    timer.mark("解压自带文件")
     check_cancel()
 
-    inherits_from = ""
-    if loader_kind:
-        progress(11, f"安装 Minecraft {mc_version} + {info.loader}…")
-        inherits_from = loader_installer(
-            game_dir,
-            mc_version,
-            loader_kind,
-            info.loader_version,
-            java_path=java_path,
-            source=source,
-            progress_cb=loader_progress,
-            log_cb=log,
-            cancel_event=cancel,
-        )
-        check_cancel()
-    else:
-        progress(11, f"安装 Minecraft {mc_version}…")
-        target_installer = installer or Installer(
-            game_dir,
-            source=source,
-            progress_cb=loader_progress,
-            log_cb=log,
-            cancel_event=cancel,
-            threads=threads,
-        )
-        target_installer.install(mc_version)
-        check_cancel()
-        inherits_from = mc_version
+    # 加载器安装与文件下载同时推进，共用一个总进度：
+    # 加载器占 11%–46%，文件占 46%–92%，两边都完成才走到 92%。
+    stage_lock = threading.Lock()
+    loader_ratio = 0.0
+    files_ratio = 0.0
 
-    if inherits_from == version_id:
-        raise ModrinthPackError("导入名称不能和加载器版本名称相同，请换一个名称")
-    progress(46, "写入版本骨架…")
-    _write_version_wrapper(game_dir, version_id, inherits_from)
-    log(f"已创建版本 {version_id}，继承 {inherits_from}")
+    def combined_progress(message: str) -> None:
+        with stage_lock:
+            value = int(11 + 0.35 * loader_ratio + 0.46 * files_ratio)
+        progress(max(11, min(92, value)), message)
 
-    # 本地已有同哈希文件时直接复制，避免整包重新下载。
+    def loader_progress(percent: int, message: str) -> None:
+        nonlocal loader_ratio
+        check_cancel()
+        # 与旧版观感一致：加载器自身 0–100% 映射到总进度的 11%–46%。
+        value = 11 + int(loader_stage_percent(percent) * 0.78)
+        with stage_lock:
+            loader_ratio = max(0.0, min(1.0, (value - 11) / 35.0))
+        combined_progress(message)
+
+    # 先把要下载的文件清单整理出来。随后 Mod 下载与 Minecraft/加载器安装
+    # 同时进行：客户端 jar 很大时，Mod 小文件可以先把带宽用起来。
     wanted: dict[str, set[int]] = {}
     for item in info.files:
         wanted.setdefault(PurePosixPath(item.path).name.lower(), set()).add(
             max(0, int(item.size))
         )
+    hash_started = time.perf_counter()
     local_candidates = (
         _index_local_candidates(_local_scan_roots(game_dir, info.path), wanted)
         if wanted
@@ -825,19 +813,19 @@ def import_modrinth_pack(
             skipped += 1
             continue
 
-        source = _reuse_candidate(item, local_candidates, verified_sources)
-        if source is not None:
+        reuse_source = _reuse_candidate(item, local_candidates, verified_sources)
+        if reuse_source is not None:
             try:
                 destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(source, destination)
+                shutil.copy2(reuse_source, destination)
             except OSError as exc:
                 log(f"复用本地文件失败，改为下载：{item.path}（{exc}）")
             else:
                 reused += 1
                 imported += 1
                 imported_bytes += max(0, int(item.size))
-                progress(47, f"复用本地文件：{Path(item.path).name}")
-                log(f"复用本地文件：{source} → {item.path}")
+                combined_progress(f"复用本地文件：{Path(item.path).name}")
+                log(f"复用本地文件：{reuse_source} → {item.path}")
                 continue
 
         item_urls = list(item.urls or [])
@@ -876,37 +864,147 @@ def import_modrinth_pack(
                 parallel_urls=True,
             )
         )
+    timer.add("本地哈希与复用检查", time.perf_counter() - hash_started)
 
-    if pending:
-        start_percent = 48 + int(44 * (skipped + reused) / total_files)
-        downloaded, failures = download_batch(
-            pending,
-            cancel_event=cancel,
-            connections=connections,
-            max_workers=min(24, max(6, int(threads) * 2)),
-            progress_cb=progress,
-            percent_range=(start_percent, 92),
-            log_cb=log,
-            label="下载整合包文件",
-            download_func=download_func,
-        )
-        imported += downloaded
-        imported_bytes += sum(max(0, int(task.size)) for task in pending)
-        if failures:
-            detail = failures[0]
-            raise ModrinthPackError(
-                f"{len(failures)} 个文件下载失败：{detail}"
+    files_result: dict[str, Any] = {}
+    files_cancel = threading.Event()
+    files_started = 0.0
+    files_finished = 0.0
+
+    def run_files() -> None:
+        nonlocal files_ratio, files_finished
+        try:
+            if pending:
+                downloaded_count, failures = download_batch(
+                    pending,
+                    cancel_event=files_cancel,
+                    connections=connections,
+                    max_workers=min(24, max(6, int(threads) * 2)),
+                    progress_cb=lambda percent, message: (
+                        _set_files_ratio(percent, message)
+                    ),
+                    percent_range=(0, 100),
+                    log_cb=log,
+                    label="下载整合包文件",
+                    download_func=download_func,
+                )
+                files_result["downloaded"] = downloaded_count
+                files_result["failures"] = failures
+            else:
+                files_result["downloaded"] = 0
+                files_result["failures"] = []
+        except BaseException as exc:
+            files_result["error"] = exc
+        finally:
+            files_finished = time.perf_counter()
+            with stage_lock:
+                if not files_result.get("error") and not files_result.get("failures"):
+                    files_ratio = 1.0
+            combined_progress("整合包文件下载结束")
+
+    def _set_files_ratio(percent: int, message: str) -> None:
+        nonlocal files_ratio
+        with stage_lock:
+            files_ratio = max(0.0, min(1.0, float(percent) / 100.0))
+        combined_progress(message)
+
+    def watch_cancel() -> None:
+        while not files_cancel.is_set():
+            if cancel.is_set():
+                files_cancel.set()
+                return
+            if files_result or not files_thread.is_alive():
+                return
+            time.sleep(0.1)
+
+    files_thread = threading.Thread(target=run_files, daemon=True)
+    watcher = threading.Thread(target=watch_cancel, daemon=True)
+    files_started = time.perf_counter()
+    files_thread.start()
+    watcher.start()
+
+    inherits_from = ""
+    try:
+        if loader_kind:
+            combined_progress(f"安装 Minecraft {mc_version} + {info.loader}…")
+            inherits_from = loader_installer(
+                game_dir,
+                mc_version,
+                loader_kind,
+                info.loader_version,
+                java_path=java_path,
+                source=source,
+                progress_cb=loader_progress,
+                log_cb=log,
+                cancel_event=cancel,
             )
-    else:
-        downloaded = 0
+            check_cancel()
+        else:
+            combined_progress(f"安装 Minecraft {mc_version}…")
+            target_installer = installer or Installer(
+                game_dir,
+                source=source,
+                progress_cb=loader_progress,
+                log_cb=log,
+                cancel_event=cancel,
+                threads=threads,
+            )
+            target_installer.install(mc_version)
+            check_cancel()
+            inherits_from = mc_version
+    except BaseException:
+        # 加载器安装失败或取消时先停掉并行下载，避免函数退出后
+        # 后台线程仍继续往版本目录里写文件。
+        files_cancel.set()
+        files_thread.join()
+        raise
+    timer.mark("加载器/原版安装")
 
+    if inherits_from == version_id:
+        files_cancel.set()
+        files_thread.join()
+        raise ModrinthPackError("导入名称不能和加载器版本名称相同，请换一个名称")
+    combined_progress("写入版本骨架…")
+    try:
+        _write_version_wrapper(game_dir, version_id, inherits_from)
+    except BaseException:
+        files_cancel.set()
+        files_thread.join()
+        raise
+    log(f"已创建版本 {version_id}，继承 {inherits_from}")
+
+    # 文件下载从加载器安装开始就已在后台跑，这里等它收尾。
+    if cancel.is_set():
+        files_cancel.set()
+    files_thread.join()
+    if files_started and files_finished >= files_started:
+        timer.add("文件传输(并行)", files_finished - files_started)
+    error = files_result.get("error")
+    if isinstance(error, DownloadCancelled):
+        raise ModrinthPackError("导入已取消") from error
+    if error is not None:
+        if isinstance(error, ModrinthPackError):
+            raise error
+        raise ModrinthPackError(f"下载整合包文件失败：{error}") from error
     check_cancel()
+    failures = list(files_result.get("failures") or [])
+    downloaded = int(files_result.get("downloaded") or 0)
+    imported += downloaded
+    imported_bytes += sum(max(0, int(task.size)) for task in pending)
+    if failures:
+        detail = failures[0]
+        raise ModrinthPackError(f"{len(failures)} 个文件下载失败：{detail}")
+
     progress(100, "猫猫已经把 Modrinth 整合包搬进猫窝")
     log(
         f"导入完成：{version_id} · 下载 {downloaded} 个文件 · "
         f"新增 {imported} 个文件"
         + (f" · 复用本地 {reused} 个文件" if reused else "")
         + (f" · 跳过 {skipped} 个已存在文件" if skipped else "")
+    )
+    timer.log_summary(
+        f"下载 {downloaded} · 复用 {reused} · 跳过 {skipped} · "
+        f"总计 {timer.total():.0f} s"
     )
     return ModrinthImportResult(
         version_id=version_id,

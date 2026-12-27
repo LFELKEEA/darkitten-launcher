@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -10,6 +11,7 @@ from typing import Any, Callable
 from .installer import Installer
 from .packs import human_size, normalize_version_id
 from .paths import version_game_dir
+from .stage_timing import StageTimer
 from .versions import detect_loader, installation_ready, version_json_path
 from .zip_extract import (
     DEFAULT_EXTRACT_THREADS,
@@ -482,6 +484,7 @@ def import_version_zip(
 ) -> VersionZipImportResult:
     game_dir = Path(game_dir)
     version_id = normalize_version_id(version_id)
+    inspect_started = time.perf_counter()
     info = inspect_version_zip(zip_path)
     candidate = info.find(candidate_json)
     version_dir = game_dir / "versions" / version_id
@@ -493,6 +496,8 @@ def import_version_zip(
     progress = progress_cb or (lambda _p, _m: None)
     log = log_cb or (lambda _m: None)
     cancel = cancel_event or threading.Event()
+    timer = StageTimer(log, "ZIP 版本导入")
+    timer.add("元数据", time.perf_counter() - inspect_started)
     run_dir = version_game_dir(game_dir, version_id, isolated)
 
     progress(2, "读取 ZIP 版本信息…")
@@ -605,12 +610,14 @@ def import_version_zip(
         f"已解压 {added} 个文件"
         + (f"，跳过 {skipped} 个已存在文件" if skipped else "")
     )
+    timer.mark("解压版本文件")
 
     if complete and installation_ready(game_dir, version_id):
         # 包内已带齐 jar、依赖库和资源文件：只做本地校验，
         # 不发起测速或补全下载，避免弱网下导入被网络拖住。
         progress(99, "版本文件已完整，无需联网补齐")
         log("包内文件已完整，跳过联网补齐")
+        timer.mark("本地完整性检查")
     elif complete:
         progress(56, "补齐原版、依赖库与资源文件…")
 
@@ -629,11 +636,15 @@ def import_version_zip(
                 threads=threads,
             )
         installer.install(version_id)
+        timer.mark("补齐原版/依赖")
     if cancel.is_set():
         raise VersionZipError("导入已取消")
 
     progress(100, "版本已经放进猫窝")
     log(f"ZIP 版本导入完成：{version_id} · {human_size(added_bytes)}")
+    timer.log_summary(
+        f"新增 {added} · 跳过 {skipped} · 总计 {timer.total():.0f} s"
+    )
     return VersionZipImportResult(
         version_id=version_id,
         imported_files=added,

@@ -235,6 +235,17 @@ def fetch_project(project_id: str) -> dict[str, Any]:
     return data
 
 
+def fetch_version(version_id: str) -> dict[str, Any]:
+    """按版本 ID 读取单个版本，前置 Mod 指定了精确版本时直接用它。"""
+    version_id = str(version_id or "").strip()
+    if not version_id:
+        raise ModrinthError("缺少 Modrinth 版本 ID")
+    data = _get_json(f"{MODRINTH_API}/version/{urllib.parse.quote(version_id, safe='')}")
+    if not isinstance(data, dict) or not data.get("id"):
+        raise ModrinthError("Modrinth 版本详情无法识别")
+    return data
+
+
 def fetch_mod_versions(
     project_id: str,
     loader: str = "",

@@ -83,6 +83,28 @@ class DownloadTaskRowTests(unittest.TestCase):
         self.assertFalse(row.cancel_btn.isVisibleTo(row))
         self.assertTrue(row.folder_btn.isVisibleTo(row))
 
+    def test_export_button_only_for_imported_packs(self) -> None:
+        # 直接下载的整合包文件：完成后只有打开目录，没有“打包带走”。
+        task = make_task()
+        task.content_type = "modpack"
+        task.pack_mode = True
+        task.status = TASK_SUCCESS
+        task.filename = "demo.mrpack"
+        row = DownloadTaskRow(task)
+        row.update_task(task)
+        self.assertFalse(row.export_btn.isVisibleTo(row))
+
+        # 真正导入整合包的任务创建时带 pack_import 标记，完成后可再导出。
+        imported = make_task(task_id=2)
+        imported.content_type = "modpack"
+        imported.pack_mode = True
+        imported.metadata["pack_import"] = True
+        row2 = DownloadTaskRow(imported)
+        imported.status = TASK_SUCCESS
+        imported.filename = "demo"
+        row2.update_task(imported)
+        self.assertTrue(row2.export_btn.isVisibleTo(row2))
+
 
 class TopDownloadChipTests(unittest.TestCase):
     @classmethod

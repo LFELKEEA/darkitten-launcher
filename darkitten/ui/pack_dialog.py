@@ -153,6 +153,7 @@ class PackExportDialog(StyledDialog):
         self._worker: PackExportWorker | None = None
         self._busy = False
         self._result_path = ""
+        self._base_pack: Path | None = None
 
         run_dir = version_game_dir(
             self.main.config.game_path,
@@ -227,9 +228,46 @@ class PackExportDialog(StyledDialog):
         grid.addWidget(mods_note, 2, 0, 1, 3)
         self.body.addLayout(grid)
 
+        self.offline_box = QCheckBox(
+            "完整离线模式：把原版客户端、依赖库、资源文件和日志配置也装进纸箱"
+        )
+        self.offline_box.setToolTip(
+            "导入端可以完全离线还原。体积会明显变大（通常多出数百 MB）；"
+            "只包含这个版本运行需要的文件，不会打包整个 .minecraft。"
+        )
+        self.offline_box.toggled.connect(self._on_offline_toggled)
+        self.body.addWidget(self.offline_box)
+        self.offline_hint = QLabel(
+            "默认轻量模式：只带整合包内容，导入时再补齐原版依赖。"
+        )
+        self.offline_hint.setObjectName("Tiny")
+        self.offline_hint.setWordWrap(True)
+        self.body.addWidget(self.offline_hint)
+
+        base_row = QHBoxLayout()
+        base_row.setSpacing(8)
+        self.base_btn = QPushButton("选择基础包做增量")
+        self.base_btn.setObjectName("Soft")
+        self.base_btn.setCursor(Qt.PointingHandCursor)
+        self.base_btn.setIcon(icons.icon("folder", colors()["text2"], 14))
+        self.base_btn.clicked.connect(self._choose_base_pack)
+        self.base_label = QLabel("可选：只打包相对旧包新增或变化的文件")
+        self.base_label.setObjectName("Tiny")
+        self.base_label.setWordWrap(True)
+        self.base_clear_btn = QPushButton("取消")
+        self.base_clear_btn.setObjectName("Ghost")
+        self.base_clear_btn.setCursor(Qt.PointingHandCursor)
+        self.base_clear_btn.clicked.connect(self._clear_base_pack)
+        self.base_clear_btn.setVisible(False)
+        base_row.addWidget(self.base_btn)
+        base_row.addWidget(self.base_label, 1)
+        base_row.addWidget(self.base_clear_btn)
+        self.body.addLayout(base_row)
+
         note = QLabel(
             "不会打包账户令牌、启动器配置或下载缓存。"
-            "导入时会自动补齐原版客户端、依赖库和资源文件。"
+            "每个文件都会记录 SHA-256 和大小，导入时先校验包内文件与本地缓存。"
+            "使用增量包时，需要把基础包放在同一个文件夹里一起交给对方。"
         )
         note.setObjectName("Tiny")
         note.setWordWrap(True)
@@ -279,9 +317,56 @@ class PackExportDialog(StyledDialog):
         label.setObjectName("SegLabel")
         return label
 
+    def _on_offline_toggled(self, checked: bool) -> None:
+        if checked:
+            self.offline_hint.setText(
+                "完整离线：会扫描并打包这个版本真正用到的客户端 jar、"
+                "依赖库、资源对象与日志配置，导入端无需联网补齐。"
+            )
+        else:
+            self.offline_hint.setText(
+                "默认轻量模式：只带整合包内容，导入时再补齐原版依赖。"
+            )
+
+    def _choose_base_pack(self) -> None:
+        if self._busy:
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择作为增量基础的上一个整合包",
+            str(self.main.config.game_path),
+            f"Darkitten 整合包 (*{PACK_EXTENSION})",
+        )
+        if not path:
+            return
+        candidate = Path(path)
+        try:
+            info = inspect_pack(candidate)
+        except Exception as exc:
+            self._show_error(f"这个基础包无法使用：{exc}")
+            return
+        if not info.files or info.requires_base:
+            self._show_error("基础包必须是当前版本导出的、不依赖其他包的完整 DKL 包。")
+            return
+        self._base_pack = candidate
+        self.base_label.setText(
+            f"增量基础：{candidate.name}（{human_size(info.total_bytes)}，"
+            f"{len(info.files)} 个文件）"
+        )
+        self.base_clear_btn.setVisible(True)
+        self._hide_error()
+
+    def _clear_base_pack(self) -> None:
+        self._base_pack = None
+        self.base_label.setText("可选：只打包相对旧包新增或变化的文件")
+        self.base_clear_btn.setVisible(False)
+
     def _options(self) -> PackOptions:
         values = {key: box.isChecked() for key, box in self.option_boxes.items()}
-        return PackOptions(**values)
+        return PackOptions(
+            offline="full" if self.offline_box.isChecked() else "light",
+            **values,
+        )
 
     def _start_export(self) -> None:
         if self._busy:
@@ -310,6 +395,7 @@ class PackExportDialog(StyledDialog):
             description=self.desc_edit.text().strip(),
             options=self._options(),
             isolated=self.main.config.version_isolation,
+            base_pack=self._base_pack,
             parent=self,
         )
         self._worker = worker
@@ -325,6 +411,9 @@ class PackExportDialog(StyledDialog):
         self.desc_edit.setEnabled(False)
         for box in self.option_boxes.values():
             box.setEnabled(False)
+        self.offline_box.setEnabled(False)
+        self.base_btn.setEnabled(False)
+        self.base_clear_btn.setEnabled(False)
         self.progress.setValue(0)
         self.progress_box.setVisible(True)
         self.progress_text.setText("正在折纸箱…")
@@ -358,6 +447,9 @@ class PackExportDialog(StyledDialog):
         self.desc_edit.setEnabled(True)
         for box in self.option_boxes.values():
             box.setEnabled(True)
+        self.offline_box.setEnabled(True)
+        self.base_btn.setEnabled(True)
+        self.base_clear_btn.setEnabled(True)
         self.pack_btn.setEnabled(True)
         self.pack_btn.setText("重新打包")
         self.cancel_btn.setText("取消")
@@ -627,11 +719,29 @@ class PackImportDialog(StyledDialog):
                 if info.created_at
                 else "未知"
             )
+            mode_text = (
+                f"完整离线 · 版本文件 {info.runtime_files} 个 · "
+                f"{human_size(info.runtime_bytes)}"
+                if info.is_full_offline and info.runtime_files
+                else "轻量（导入时补齐原版依赖）"
+            )
             self.preview_meta.setText(
                 f"来自 {info.created_with or 'DKL'} · {created} · "
                 f"{info.total_files} 个文件 · 解压后 {human_size(info.total_bytes)} · "
-                f"压缩包 {human_size(info.archive_bytes)}"
+                f"压缩包 {human_size(info.archive_bytes)} · {mode_text}"
             )
+            if info.requires_base:
+                base_path = info.path.parent / info.base_name
+                if info.base_name and base_path.is_file():
+                    self.preview_meta.setText(
+                        self.preview_meta.text()
+                        + f" · 增量包（基础包 {info.base_name} 已找到）"
+                    )
+                else:
+                    self._show_error(
+                        f"这是增量整合包，需要把基础包 {info.base_name or '（旧版 DKL 包）'}"
+                        " 放在同一个文件夹里，导入才能继续。"
+                    )
         parts = []
         for key in ("mods", "config", "defaultconfigs", "resourcepacks", "shaderpacks", "saves"):
             count = int(info.counts.get(key) or 0)
@@ -801,57 +911,64 @@ class PackImportDialog(StyledDialog):
         # 不会被“目录已存在”挡在门外。
         self._attempted_version_id = target
         self._begin_busy("import")
-        if self._kind == "modrinth":
-            worker: (
-                PackImportWorker
-                | ModrinthPackImportWorker
-                | CurseForgePackImportWorker
-            ) = (
-                ModrinthPackImportWorker(
-                    self._info.path,
-                    self.main.config.game_path,
+        # 续传工厂只用局部变量，避免对话框关掉后还通过 self 取控件。
+        kind = self._kind
+        pack_path = self._info.path
+        game_dir = self.main.config.game_path
+        java_path = self.main.config.java_path
+        overwrite = self.overwrite.isChecked()
+        isolated = self.main.config.version_isolation
+        source = self.main.config.download_source
+        threads = self.main.config.download_threads
+
+        def make_worker(resume_import: bool):
+            if kind == "modrinth":
+                return ModrinthPackImportWorker(
+                    pack_path,
+                    game_dir,
                     target,
-                    java_path=self.main.config.java_path,
-                    overwrite=self.overwrite.isChecked(),
-                    resume=resume,
-                    isolated=self.main.config.version_isolation,
-                    source=self.main.config.download_source,
-                    threads=self.main.config.download_threads,
-                    parent=self,
+                    java_path=java_path,
+                    overwrite=overwrite,
+                    resume=resume_import,
+                    isolated=isolated,
+                    source=source,
+                    threads=threads,
                 )
-            )
-        elif self._kind == "curseforge":
-            worker = CurseForgePackImportWorker(
-                self._info.path,
-                self.main.config.game_path,
+            if kind == "curseforge":
+                return CurseForgePackImportWorker(
+                    pack_path,
+                    game_dir,
+                    target,
+                    java_path=java_path,
+                    overwrite=overwrite,
+                    resume=resume_import,
+                    isolated=isolated,
+                    source=source,
+                    threads=threads,
+                )
+            return PackImportWorker(
+                pack_path,
+                game_dir,
                 target,
-                java_path=self.main.config.java_path,
-                overwrite=self.overwrite.isChecked(),
-                resume=resume,
-                isolated=self.main.config.version_isolation,
-                source=self.main.config.download_source,
-                threads=self.main.config.download_threads,
-                parent=self,
+                overwrite=overwrite,
+                resume=resume_import,
+                isolated=isolated,
+                source=source,
+                threads=threads,
             )
-        else:
-            worker = PackImportWorker(
-                self._info.path,
-                self.main.config.game_path,
-                target,
-                overwrite=self.overwrite.isChecked(),
-                resume=resume,
-                isolated=self.main.config.version_isolation,
-                source=self.main.config.download_source,
-                threads=self.main.config.download_threads,
-                parent=self,
-            )
+
+        worker: (
+            PackImportWorker | ModrinthPackImportWorker | CurseForgePackImportWorker
+        ) = make_worker(resume)
         self._bind_download_center()
         self._task = self.main.download_center.start_worker(
             worker,
             title=f"导入整合包 · {target}",
             content_type="modpack",
-            source=self.main.config.download_source,
+            source=source,
             target=version_dir,
+            restart=lambda: make_worker(True),
+            metadata={"pack_import": True},
         )
 
     def _begin_busy(self, mode: str) -> None:

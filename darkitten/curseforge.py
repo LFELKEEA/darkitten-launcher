@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .config import APP_DIR, APP_VERSION
-from .downloader import DownloadCancelled, download_to_file, http_open
+from .downloader import DownloadCancelled, _sha1_file, download_to_file, http_open
 
 CURSEFORGE_API = "https://api.curseforge.com/v1"
 MCIM_CURSEFORGE_API = "https://mod.mcimirror.top/curseforge/v1"
@@ -1135,7 +1135,14 @@ def download_mod_file(
     size = _as_int(file.get("size"))
 
     if dest.exists():
-        if not size or dest.stat().st_size == size:
+        try:
+            same_size = not size or dest.stat().st_size == size
+        except OSError:
+            same_size = False
+        # 同名同大小不代表同一个文件，有 SHA-1 时必须校验后再跳过。
+        if same_size and (
+            not sha1 or _sha1_file(dest).lower() == sha1.lower()
+        ):
             progress(100, f"{filename} 已存在")
             return dest
 

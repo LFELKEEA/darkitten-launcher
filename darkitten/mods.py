@@ -796,6 +796,41 @@ def list_mods(mods_dir: Path) -> list[ModInfo]:
     return result
 
 
+def dependency_status(
+    mods_dir: Path, deps: list[dict]
+) -> dict[str, str]:
+    """检查前置 Mod 是否已经安装：installed / disabled / missing。
+
+    按项目 ID 匹配下载时写入的 .dkl-meta 元数据；同一项目装了多个版本
+    时，只要有一个启用就算已安装。没有元数据的旧文件无法可靠识别，
+    按缺失处理，避免把同名但不同项目的文件误判为满足前置。
+    """
+    result: dict[str, str] = {}
+    project_ids = [
+        str(dep.get("project_id") or "")
+        for dep in deps or []
+        if isinstance(dep, dict) and str(dep.get("project_id") or "")
+    ]
+    if not project_ids:
+        return result
+    by_project: dict[str, list[ModInfo]] = {}
+    try:
+        for info in list_mods(Path(mods_dir)):
+            if info.project_id:
+                by_project.setdefault(str(info.project_id), []).append(info)
+    except Exception:
+        return {project_id: "missing" for project_id in project_ids}
+    for project_id in project_ids:
+        entries = by_project.get(project_id) or []
+        if any(info.enabled for info in entries):
+            result[project_id] = "installed"
+        elif entries:
+            result[project_id] = "disabled"
+        else:
+            result[project_id] = "missing"
+    return result
+
+
 def toggle_mod(mod: ModInfo) -> Path:
     path = mod.path
     if path.name.lower().endswith(".jar.disabled"):

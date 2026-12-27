@@ -36,9 +36,11 @@ from ..descriptions import (
     project_zh_intro,
 )
 from ..modrinth import primary_file, required_dependencies
+from ..mods import dependency_status
 from ..versions import base_version, resolve_version
 from ..workers import (
     ImageFetchWorker,
+    ModDependencyWorker,
     ModProjectWorker,
     ModProjectsWorker,
     ModSearchWorker,
@@ -259,6 +261,7 @@ class GalleryPreview(QLabel):
 
 class ModResultRow(QFrame):
     clicked = Signal(str)
+    toggled = Signal(str)
 
     def __init__(
         self,
@@ -272,6 +275,8 @@ class ModResultRow(QFrame):
         self.hit = hit
         self.project_id = str(hit.get("project_id") or hit.get("slug") or "")
         self.source_label = source_label
+        self._batch_mode = False
+        self._checked = False
         intro_text = project_zh_intro(
             hit, content_type=content_type, loader=loader
         )
@@ -284,6 +289,12 @@ class ModResultRow(QFrame):
         layout = QHBoxLayout(self)
         layout.setContentsMargins(9, 6, 9, 6)
         layout.setSpacing(9)
+
+        self.check_label = QLabel("")
+        self.check_label.setFixedSize(16, 16)
+        self.check_label.setAlignment(Qt.AlignCenter)
+        self.check_label.setVisible(False)
+        layout.addWidget(self.check_label)
 
         self.icon_label = QLabel()
         self.icon_label.setFixedSize(40, 40)
@@ -337,8 +348,36 @@ class ModResultRow(QFrame):
         self.setProperty("selected", "true" if selected else "false")
         repolish(self)
 
+    def set_batch_mode(self, enabled: bool) -> None:
+        self._batch_mode = bool(enabled)
+        self.check_label.setVisible(self._batch_mode)
+        self.set_checked(self._checked if self._batch_mode else False)
+
+    def set_checked(self, checked: bool) -> None:
+        self._checked = bool(checked)
+        if not self._batch_mode:
+            self.check_label.setText("")
+            self.check_label.setStyleSheet("")
+            return
+        accent = colors()["accent"]
+        if self._checked:
+            self.check_label.setText("✓")
+            self.check_label.setStyleSheet(
+                f"background: {accent}; color: #FFFFFF; border-radius: 4px;"
+                "font-size: 11px; font-weight: 700;"
+            )
+        else:
+            self.check_label.setText("")
+            self.check_label.setStyleSheet(
+                f"border: 1px solid {colors()['text2']}; border-radius: 4px;"
+            )
+
     def mouseReleaseEvent(self, event) -> None:
         if event.button() == Qt.LeftButton and self.project_id:
+            if self._batch_mode:
+                self.toggled.emit(self.project_id)
+                event.accept()
+                return
             self.clicked.emit(self.project_id)
         super().mouseReleaseEvent(event)
 
@@ -358,6 +397,9 @@ class ModBrowserDialog(StyledDialog):
         self._image_waiters: dict[str, list] = {}
         self._hits: list[dict] = []
         self._rows: list[ModResultRow] = []
+        self._batch_mode = False
+        self._batch_selected: dict[str, dict] = {}
+        self._batch_dialog = None
         self._page = 0
         self._page_size = self._preferred_page_size()
         self._total = 0
@@ -698,6 +740,11 @@ class ModBrowserDialog(StyledDialog):
         self._hit = None
         self._hits = []
         self._total = 0
+        self._batch_selected.clear()
+        if self.batch_btn.isChecked():
+            self.batch_btn.setChecked(False)
+        else:
+            self._set_batch_mode(False)
         self._nav_stack.clear()
         self._dep_projects.clear()
         self._dep_projects_pending.clear()
@@ -742,8 +789,16 @@ class ModBrowserDialog(StyledDialog):
         result_title.setStyleSheet("font-weight: 700; font-size: 12px;")
         self.result_count = QLabel("")
         self.result_count.setObjectName("Tiny")
+        self.batch_btn = QPushButton("批量")
+        self.batch_btn.setObjectName("Ghost")
+        self.batch_btn.setCursor(Qt.PointingHandCursor)
+        self.batch_btn.setCheckable(True)
+        self.batch_btn.setToolTip("进入批量选择，勾选多个 Mod 后一次下载")
+        self.batch_btn.setStyleSheet("font-size: 11px; padding: 2px 7px;")
+        self.batch_btn.toggled.connect(self._set_batch_mode)
         result_header.addWidget(result_title)
         result_header.addWidget(self.result_count)
+        result_header.addWidget(self.batch_btn)
         result_header.addStretch(1)
         self.status_label = QLabel("")
         self.status_label.setObjectName("Tiny")
@@ -751,6 +806,32 @@ class ModBrowserDialog(StyledDialog):
         self.status_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         result_header.addWidget(self.status_label)
         results_layout.addLayout(result_header)
+
+        self.batch_bar = QWidget()
+        batch_layout = QHBoxLayout(self.batch_bar)
+        batch_layout.setContentsMargins(0, 0, 0, 0)
+        batch_layout.setSpacing(6)
+        self.batch_label = QLabel("已选 0 个")
+        self.batch_label.setObjectName("Tiny")
+        self.batch_clear_btn = QPushButton("清空")
+        self.batch_clear_btn.setObjectName("Ghost")
+        self.batch_clear_btn.setCursor(Qt.PointingHandCursor)
+        self.batch_clear_btn.setStyleSheet("font-size: 11px; padding: 2px 7px;")
+        self.batch_clear_btn.clicked.connect(self._clear_batch_selection)
+        self.batch_download_btn = QPushButton("下载已选")
+        self.batch_download_btn.setObjectName("Primary")
+        self.batch_download_btn.setCursor(Qt.PointingHandCursor)
+        self.batch_download_btn.setStyleSheet(
+            "font-size: 11px; padding: 3px 9px;"
+        )
+        self.batch_download_btn.setIcon(icons.icon("download", "#FFFFFF", 12))
+        self.batch_download_btn.setEnabled(False)
+        self.batch_download_btn.clicked.connect(self._download_batch)
+        batch_layout.addWidget(self.batch_label, 1)
+        batch_layout.addWidget(self.batch_clear_btn)
+        batch_layout.addWidget(self.batch_download_btn)
+        self.batch_bar.setVisible(False)
+        results_layout.addWidget(self.batch_bar)
 
         self.results_scroll = QScrollArea()
         self.results_scroll.setWidgetResizable(True)
@@ -842,6 +923,9 @@ class ModBrowserDialog(StyledDialog):
 
         self.dep_bar = DependencyBar()
         self.dep_bar.dependency_clicked.connect(self._open_dependency)
+        self.dep_bar.missing_clicked.connect(
+            self._download_missing_dependencies
+        )
         self.dep_bar.back_clicked.connect(self._go_back_dependency)
         action_layout.addWidget(self.dep_bar)
 
@@ -1445,6 +1529,96 @@ class ModBrowserDialog(StyledDialog):
             self._hit = None
             self._clear_detail("这一页没有可显示的项目。")
 
+    def _set_batch_mode(self, enabled: bool) -> None:
+        self._batch_mode = bool(enabled)
+        self.batch_bar.setVisible(self._batch_mode)
+        for row in self._rows:
+            row.set_batch_mode(self._batch_mode)
+            row.set_checked(row.project_id in self._batch_selected)
+        self._sync_batch_bar()
+
+    def _toggle_batch_item(self, project_id: str) -> None:
+        project_id = str(project_id)
+        if not project_id:
+            return
+        if project_id in self._batch_selected:
+            self._batch_selected.pop(project_id, None)
+        else:
+            hit = next(
+                (
+                    dict(item)
+                    for item in self._hits
+                    if str(item.get("project_id") or item.get("slug") or "")
+                    == project_id
+                ),
+                None,
+            )
+            if hit is None and self._hit:
+                if str(self._hit.get("project_id") or "") == project_id:
+                    hit = dict(self._hit)
+            if hit is None:
+                return
+            self._batch_selected[project_id] = hit
+        for row in self._rows:
+            if row.project_id == project_id:
+                row.set_checked(project_id in self._batch_selected)
+        self._sync_batch_bar()
+
+    def _clear_batch_selection(self) -> None:
+        self._batch_selected.clear()
+        for row in self._rows:
+            row.set_checked(False)
+        self._sync_batch_bar()
+
+    def _sync_batch_bar(self) -> None:
+        count = len(self._batch_selected)
+        self.batch_label.setText(f"已选 {count} 个")
+        self.batch_download_btn.setEnabled(count > 0)
+        self.batch_btn.setText(f"批量（{count}）" if count else "批量")
+
+    def _download_batch(self) -> None:
+        items = list(self._batch_selected.values())
+        if not items:
+            return
+        if self._content_type != "mod":
+            self.main.toast("批量下载目前只支持 Mod", "info")
+            return
+        if self._downloading():
+            self.main.toast("请先等待当前下载结束，再进行批量下载", "info")
+            return
+        if (
+            self._target_mode != "folder"
+            and self.main.config.version_isolation
+            and not self._target_version_id
+        ):
+            self.main.toast(
+                "请先选择已安装的游戏版本，或切到“仅下载文件”选择文件夹",
+                "error",
+            )
+            return
+        target_dir = self._target_dir()
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self.main.toast(f"无法创建下载文件夹：{exc}", "error")
+            return
+        from .batch_mod_dialog import BatchModDownloadDialog
+
+        dialog = BatchModDownloadDialog(
+            self.main,
+            items,
+            target_dir,
+            loader=self.loader_tabs.current(),
+            game_version=self.mc_combo.currentText().strip(),
+            source=self._source,
+            projects=self._dep_projects,
+        )
+        self._batch_dialog = dialog
+        dialog.finished.connect(
+            lambda _result=0: setattr(self, "_batch_dialog", None)
+        )
+        dialog.show()
+
     def _render_results(self, loading: bool = False, message: str = "") -> None:
         while self.results_layout.count() > 1:
             item = self.results_layout.takeAt(0)
@@ -1486,9 +1660,15 @@ class ModBrowserDialog(StyledDialog):
                 row.clicked.connect(
                     lambda project_id, h=hit: self._select_project(project_id, h)
                 )
+                row.toggled.connect(self._toggle_batch_item)
                 row.set_selected(
                     str(hit.get("project_id") or hit.get("slug") or "")
                     == self._selected_project
+                )
+                row.set_batch_mode(self._batch_mode)
+                row.set_checked(
+                    str(hit.get("project_id") or hit.get("slug") or "")
+                    in self._batch_selected
                 )
                 self.results_layout.insertWidget(self.results_layout.count() - 1, row)
                 self._rows.append(row)
@@ -2061,6 +2241,7 @@ class ModBrowserDialog(StyledDialog):
         file = primary_file(version) or raw_file
         size = int(file.get("size") or 0)
         downloadable = bool(file.get("url"))
+        statuses: dict[str, str] = {}
         parts = []
         if size:
             parts.append(f"{size / 1024 / 1024:.1f} MB")
@@ -2079,7 +2260,32 @@ class ModBrowserDialog(StyledDialog):
                         f"下载到 {CONTENT_FOLDERS.get(self._content_type, 'mods')} 文件夹"
                     )
         elif visible:
-            parts.append(f"需要 {len(visible)} 个前置 Mod，点击下方按钮直接下载")
+            try:
+                statuses = dependency_status(self._target_dir(), visible)
+            except Exception:
+                statuses = {}
+            installed = sum(
+                1 for item in visible
+                if statuses.get(str(item.get("project_id") or "")) == "installed"
+            )
+            disabled = sum(
+                1 for item in visible
+                if statuses.get(str(item.get("project_id") or "")) == "disabled"
+            )
+            missing = sum(
+                1 for item in visible
+                if statuses.get(str(item.get("project_id") or "")) == "missing"
+            )
+            if missing:
+                detail = f"已安装 {installed}"
+                if disabled:
+                    detail += f" · 已禁用 {disabled}"
+                detail += f" · 缺失 {missing}"
+                parts.append(f"前置 {len(visible)} 个：{detail}")
+            elif disabled:
+                parts.append(f"前置已安装，其中 {disabled} 个被禁用")
+            else:
+                parts.append(f"前置 {len(visible)} 个，全部已安装")
         elif deps:
             parts.append(f"声明了 {len(deps)} 个必需前置，请确认已安装")
         elif downloadable:
@@ -2096,7 +2302,74 @@ class ModBrowserDialog(StyledDialog):
             visible,
             show_back=bool(self._nav_stack),
             projects=self._dep_projects,
+            statuses=statuses if visible else {},
         )
+
+    def _download_missing_dependencies(self, deps) -> None:
+        """把界面上标记为缺失的前置一次性补全。
+
+        只处理必需前置，并且工作线程启动后会重新扫描目标文件夹：
+        已安装或已禁用的项目会被跳过，避免用户反复点击补全后出现重复 jar。
+        """
+        if self._content_type != "mod":
+            return
+        items = [
+            dict(dep)
+            for dep in (deps or [])
+            if isinstance(dep, dict) and str(dep.get("project_id") or "")
+        ]
+        if not items:
+            self.main.toast("没有需要补全的前置 Mod", "info")
+            return
+        if self._downloading():
+            self.main.toast("请先等待当前下载结束，再补全前置", "info")
+            return
+        if (
+            self._target_mode != "folder"
+            and self.main.config.version_isolation
+            and not self._target_version_id
+        ):
+            self.main.toast(
+                "请先选择已安装的游戏版本，或切到“仅下载文件”选择文件夹",
+                "error",
+            )
+            return
+        target_dir = self._target_dir()
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self.main.toast(f"无法创建下载文件夹：{exc}", "error")
+            return
+        worker = ModDependencyWorker(
+            items,
+            target_dir,
+            loader=self.loader_tabs.current(),
+            game_version=self.mc_combo.currentText().strip(),
+            source=self._source,
+            threads=self.main.config.download_threads,
+            projects=self._dep_projects,
+        )
+        worker.finished.connect(self._on_dependency_download_finished)
+        self.main.download_center.start_worker(
+            worker,
+            title="补全 Mod 前置",
+            content_type="mod",
+            target=target_dir,
+            source=self._source,
+            metadata={"ui_handled": True},
+        )
+        self.main.toast(f"已开始补全 {len(items)} 个缺失前置", "info")
+
+    def _on_dependency_download_finished(
+        self, success: bool, message: str, _filename: str
+    ) -> None:
+        # 信号从工作线程发出，绑定在对话框上的槽会排队回主线程执行。
+        self._update_dependencies()
+        if hasattr(self.main, "mods_page"):
+            self.main.mods_page.refresh_mods()
+        text = str(message or "").strip()
+        if text and ("禁用" in text or "失败" in text or not success):
+            self.main.toast(text, "info" if success else "error")
 
     def _request_dependency_projects(self, deps: list[dict]) -> None:
         ids = [

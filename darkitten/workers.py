@@ -55,11 +55,15 @@ from .modrinth import (
     fetch_project,
     fetch_projects,
     fetch_server_addon_versions,
+    fetch_version,
+    primary_file,
+    required_dependencies,
     search_mods,
     search_server_addons,
 )
 from .curseforge import (
     download_mod_file as download_curseforge_mod_file,
+    fetch_file as fetch_curseforge_file,
     fetch_mod_versions as fetch_curseforge_mod_versions,
     fetch_project as fetch_curseforge_project,
     fetch_projects as fetch_curseforge_projects,
@@ -859,6 +863,7 @@ class PackExportWorker(QObject):
         description: str = "",
         options: PackOptions | None = None,
         isolated: bool = True,
+        base_pack: Path | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -869,6 +874,7 @@ class PackExportWorker(QObject):
         self.description = description
         self.options = options or PackOptions()
         self.isolated = isolated
+        self.base_pack = Path(base_pack) if base_pack else None
         self.cancel_event = threading.Event()
 
     def start(self) -> None:
@@ -887,6 +893,7 @@ class PackExportWorker(QObject):
                 description=self.description,
                 options=self.options,
                 isolated=self.isolated,
+                base_pack=self.base_pack,
                 progress_cb=lambda p, m: self.progress.emit(p, m),
                 log_cb=lambda m: self.log_line.emit(m),
                 cancel_event=self.cancel_event,
@@ -915,6 +922,7 @@ class PackImportWorker(QObject):
         isolated: bool = True,
         source: str = "official",
         threads: int = 8,
+        base_pack: Path | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -926,6 +934,7 @@ class PackImportWorker(QObject):
         self.isolated = bool(isolated)
         self.source = source
         self.threads = max(1, min(64, int(threads)))
+        self.base_pack = Path(base_pack) if base_pack else None
         self.cancel_event = threading.Event()
 
     def start(self) -> None:
@@ -945,6 +954,7 @@ class PackImportWorker(QObject):
                 isolated=self.isolated,
                 source=self.source,
                 threads=self.threads,
+                base_pack=self.base_pack,
                 progress_cb=lambda p, m: self.progress.emit(p, m),
                 log_cb=lambda m: self.log_line.emit(m),
                 cancel_event=self.cancel_event,
@@ -2522,6 +2532,750 @@ class ModDownloadWorker(QObject):
         self.cancel_event.set()
 
 
+class ModDependencyWorker(QObject):
+    """一次性补全缺失的必需前置 Mod。
+
+    只下载真正缺失的项目：已安装或已禁用的会在启动时重新扫描并跳过，
+    避免用户点一次补全就多装一份重复 jar。同一个项目只处理一次，
+    多个前置互相依赖时也不会重复下载。
+    """
+
+    progress = Signal(int, str)
+    finished = Signal(bool, str, str)
+
+    def __init__(
+        self,
+        deps: list[dict],
+        mods_dir: Path,
+        *,
+        loader: str = "",
+        game_version: str = "",
+        source: str = "modrinth",
+        threads: int = 8,
+        projects: dict[str, dict] | None = None,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.deps = [dict(dep) for dep in deps if isinstance(dep, dict)]
+        self.mods_dir = Path(mods_dir)
+        self.loader = str(loader or "")
+        self.game_version = str(game_version or "")
+        self.source = "curseforge" if str(source).lower() == "curseforge" else "modrinth"
+        self.threads = max(1, min(32, int(threads or 8)))
+        self.projects = dict(projects or {})
+        self.cancel_event = threading.Event()
+
+    def start(self) -> None:
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+
+    def _project_info(self, project_id: str) -> dict:
+        info = self.projects.get(project_id)
+        return dict(info) if isinstance(info, dict) else {}
+
+    def _name_for(self, project_id: str, dep: dict) -> str:
+        info = self._project_info(project_id)
+        name = str(
+            info.get("title")
+            or info.get("slug")
+            or dep.get("file_name")
+            or project_id
+        ).strip()
+        if name.lower().endswith(".jar"):
+            name = name[:-4]
+        return name or project_id
+
+    def _version_for(self, project_id: str, version_id: str) -> dict:
+        if self.source == "curseforge":
+            if version_id:
+                return fetch_curseforge_file(project_id, version_id)
+            versions = fetch_curseforge_mod_versions(
+                project_id, self.loader, self.game_version
+            )
+        else:
+            if version_id:
+                return fetch_version(version_id)
+            versions = fetch_mod_versions(
+                project_id, self.loader, self.game_version
+            )
+        if not versions:
+            raise RuntimeError("没有适配当前游戏版本与加载器的文件")
+        return versions[0]
+
+    def _metadata(
+        self, project_id: str, dep: dict, version: dict
+    ) -> tuple[dict, str]:
+        from .modrinth import primary_file
+
+        project = self._project_info(project_id)
+        file = primary_file(version) or {}
+        filename = str(file.get("filename") or "")
+        hashes = file.get("hashes") if isinstance(file.get("hashes"), dict) else {}
+        metadata = {
+            **project,
+            "project_id": project_id,
+            "title": str(
+                project.get("title")
+                or project.get("slug")
+                or self._name_for(project_id, dep)
+            ),
+            "source": self.source,
+            "source_label": (
+                "CurseForge" if self.source == "curseforge" else "Modrinth"
+            ),
+            "version_id": str(version.get("id") or ""),
+            "file_id": str(version.get("id") or ""),
+            "file_name": filename,
+            "sha1": str(hashes.get("sha1") or ""),
+            "content_type": "mod",
+            "game_version": self.game_version,
+            "loader": self.loader,
+        }
+        return metadata, filename
+
+    def _run(self) -> None:
+        from .mods import dependency_status, remember_downloaded_mod
+
+        try:
+            status = dependency_status(self.mods_dir, self.deps)
+            pending: list[dict] = []
+            seen: set[str] = set()
+            disabled: list[str] = []
+            for dep in self.deps:
+                project_id = str(dep.get("project_id") or "")
+                if not project_id or project_id in seen:
+                    continue
+                seen.add(project_id)
+                state = status.get(project_id, "missing")
+                if state == "missing":
+                    pending.append(dep)
+                elif state == "disabled":
+                    disabled.append(self._name_for(project_id, dep))
+            if not pending:
+                if disabled:
+                    message = (
+                        "前置均已安装，但以下前置处于禁用状态，"
+                        "请在 Mod 管理里启用：" + "、".join(disabled)
+                    )
+                else:
+                    message = "前置均已安装，无需补全"
+                self.finished.emit(True, message, "")
+                return
+
+            download = (
+                download_curseforge_mod_file
+                if self.source == "curseforge"
+                else download_mod_file
+            )
+            total = len(pending)
+            installed: list[str] = []
+            errors: list[str] = []
+            for index, dep in enumerate(pending):
+                if self.cancel_event.is_set():
+                    self.finished.emit(False, "已取消补全前置", "")
+                    return
+                project_id = str(dep.get("project_id") or "")
+                version_id = str(dep.get("version_id") or "")
+                name = self._name_for(project_id, dep)
+                base = index / max(1, total)
+                self.progress.emit(
+                    int(base * 100), f"解析前置 {name}（{index + 1}/{total}）…"
+                )
+                try:
+                    version = self._version_for(project_id, version_id)
+                    metadata, _filename = self._metadata(
+                        project_id, dep, version
+                    )
+
+                    def on_progress(
+                        percent: int,
+                        message: str,
+                        *,
+                        _index=index,
+                        _name=name,
+                    ) -> None:
+                        value = int(
+                            ((_index + max(0, min(100, percent)) / 100.0)
+                             / max(1, total))
+                            * 100
+                        )
+                        self.progress.emit(
+                            max(0, min(100, value)),
+                            f"下载前置 {_name}：{message}",
+                        )
+
+                    path = download(
+                        version,
+                        self.mods_dir,
+                        progress_cb=on_progress,
+                        cancel_event=self.cancel_event,
+                        threads=self.threads,
+                    )
+                    try:
+                        remember_downloaded_mod(self.mods_dir, path, metadata)
+                    except Exception:
+                        pass
+                    installed.append(name)
+                except DownloadCancelled:
+                    self.finished.emit(False, "已取消补全前置", "")
+                    return
+                except Exception as exc:
+                    errors.append(f"{name}：{exc}")
+
+            parts: list[str] = []
+            if installed:
+                parts.append("已补全：" + "、".join(installed))
+            if disabled:
+                parts.append("已安装但禁用：" + "、".join(disabled))
+            if errors:
+                parts.append("失败：" + "；".join(errors))
+            success = not errors
+            self.progress.emit(100, "前置补全完成" if success else "部分前置未能补全")
+            self.finished.emit(
+                success, "\n".join(parts) or "没有需要补全的前置", ""
+            )
+        except Exception as exc:
+            self.finished.emit(False, f"补全前置失败：{exc}", "")
+
+
+def _dependency_report(
+    states: dict[str, str], names: dict[str, str]
+) -> tuple[str, str]:
+    """把前置状态整理成（统计行，逐项明细）。"""
+    labels = (
+        ("selected", "编入本批"),
+        ("installed", "已安装"),
+        ("disabled", "已禁用"),
+        ("missing", "缺失（自动补全）"),
+    )
+    counts: list[str] = []
+    for state, label in labels:
+        value = sum(1 for item in states.values() if item == state)
+        if value:
+            counts.append(f"{label} {value}")
+    detail = {
+        "selected": "已选，随本批安装",
+        "installed": "已安装",
+        "disabled": "已安装但被禁用",
+        "missing": "缺失，将自动补全",
+    }
+    lines = [
+        f"{names.get(dep_id, dep_id)}：{detail.get(state, state)}"
+        for dep_id, state in states.items()
+    ]
+    return f"前置 {len(states)} 个：" + " · ".join(counts), "\n".join(lines)
+
+
+class ModBatchDownloadWorker(QObject):
+    """批量下载用户勾选的 Mod。
+
+    流程：批量解析每个项目适配当前加载器/游戏版本的文件 -> 汇总必需前置
+    -> 只下载缺失前置（同一批只下一次）-> 并行下载勾选项目。
+    已安装且文件哈希一致的项目直接标记为跳过，不占用网络。
+    """
+
+    item_changed = Signal(str, str, str, int)
+    dependencies_checked = Signal(str, str)
+    progress = Signal(int, str)
+    finished = Signal(bool, str, str)
+
+    def __init__(
+        self,
+        items: list[dict],
+        target_dir: Path,
+        *,
+        loader: str = "",
+        game_version: str = "",
+        source: str = "modrinth",
+        threads: int = 8,
+        projects: dict[str, dict] | None = None,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        seen: set[str] = set()
+        unique: list[dict] = []
+        for item in items or []:
+            if not isinstance(item, dict):
+                continue
+            project_id = str(item.get("project_id") or "")
+            if not project_id or project_id in seen:
+                continue
+            seen.add(project_id)
+            unique.append(dict(item))
+        self.items = unique
+        self.target_dir = Path(target_dir)
+        self.loader = str(loader or "")
+        self.game_version = str(game_version or "")
+        self.source = (
+            "curseforge" if str(source).lower() == "curseforge" else "modrinth"
+        )
+        self.threads = max(1, min(32, int(threads or 8)))
+        self.projects = dict(projects or {})
+        self.cancel_event = threading.Event()
+        self._emit_lock = threading.Lock()
+        self._last_emit: dict[str, tuple[float, int]] = {}
+
+    def start(self) -> None:
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+
+    # ------------------------------------------------------------------
+    # 基础数据
+
+    def _project_info(self, project_id: str, item: dict | None = None) -> dict:
+        info = self.projects.get(project_id)
+        if isinstance(info, dict) and info:
+            return dict(info)
+        return dict(item or {})
+
+    def _name_for(self, project_id: str, item: dict | None = None) -> str:
+        info = self._project_info(project_id, item)
+        return str(
+            info.get("title")
+            or info.get("slug")
+            or item.get("file_name")
+            or project_id
+        ).strip() or project_id
+
+    def _emit_item(
+        self, project_id: str, state: str, message: str, percent: int = 0
+    ) -> None:
+        self.item_changed.emit(
+            str(project_id), str(state), str(message), max(0, min(100, int(percent)))
+        )
+
+    def _emit_download_progress(
+        self, project_id: str, percent: int, message: str
+    ) -> None:
+        """下载回调频率很高，按百分比与时间节流后再发到界面。"""
+        value = max(0, min(100, int(percent)))
+        now = time.monotonic()
+        with self._emit_lock:
+            last = self._last_emit.get(project_id)
+            if last is not None:
+                last_time, last_value = last
+                if now - last_time < 0.25 and value - last_value < 4:
+                    return
+            self._last_emit[project_id] = (now, value)
+        self._emit_item(project_id, "downloading", message, value)
+
+    def _versions_for(self, project_id: str) -> list[dict]:
+        if self.source == "curseforge":
+            return fetch_curseforge_mod_versions(
+                project_id, self.loader, self.game_version
+            )
+        return fetch_mod_versions(project_id, self.loader, self.game_version)
+
+    def _version_for(self, project_id: str, version_id: str = "") -> dict:
+        if version_id:
+            if self.source == "curseforge":
+                return fetch_curseforge_file(project_id, version_id)
+            return fetch_version(version_id)
+        versions = self._versions_for(project_id)
+        if not versions:
+            raise RuntimeError("没有适配当前游戏版本与加载器的文件")
+        return versions[0]
+
+    def _metadata(
+        self, project_id: str, item: dict | None, version: dict
+    ) -> dict:
+        project = self._project_info(project_id, item)
+        file = primary_file(version) or {}
+        hashes = file.get("hashes") if isinstance(file.get("hashes"), dict) else {}
+        return {
+            **project,
+            "project_id": project_id,
+            "title": str(
+                project.get("title")
+                or project.get("slug")
+                or self._name_for(project_id, item)
+            ),
+            "source": self.source,
+            "source_label": (
+                "CurseForge" if self.source == "curseforge" else "Modrinth"
+            ),
+            "version_id": str(version.get("id") or ""),
+            "file_id": str(version.get("id") or ""),
+            "file_name": str(file.get("filename") or ""),
+            "sha1": str(hashes.get("sha1") or ""),
+            "content_type": "mod",
+            "game_version": self.game_version,
+            "loader": self.loader,
+        }
+
+    def _download(self, version: dict):
+        download = (
+            download_curseforge_mod_file
+            if self.source == "curseforge"
+            else download_mod_file
+        )
+        return download
+
+    # ------------------------------------------------------------------
+    # 跳过判断
+
+    @staticmethod
+    def _installed_state(
+        infos: list, project_id: str, sha1: str, size: int
+    ) -> str:
+        """返回 skip/disabled/other 或空字符串。"""
+        from .downloader import _sha1_file
+
+        matches = [info for info in infos if info.project_id == project_id]
+        if not matches:
+            return ""
+        for info in matches:
+            if not info.enabled:
+                continue
+            if sha1 and info.sha1 and info.sha1.lower() == sha1.lower():
+                try:
+                    if _sha1_file(info.path).lower() == sha1.lower():
+                        return "skip"
+                except OSError:
+                    continue
+            elif not sha1 and size and info.size == size:
+                return "skip"
+        if any(not info.enabled for info in matches):
+            return "disabled"
+        return "other"
+
+    # ------------------------------------------------------------------
+    # 主流程
+
+    def _run(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        from .mods import (
+            dependency_status,
+            list_mods,
+            remember_downloaded_mod,
+        )
+
+        try:
+            if not self.items:
+                self.finished.emit(True, "没有需要下载的 Mod", "")
+                return
+            self.target_dir.mkdir(parents=True, exist_ok=True)
+            total = len(self.items)
+            # 搜索结果里已经带了标题和图标；这里再补一次项目信息，
+            # 保证下载后写入 .dkl-meta 的中文简介与详情页一致。
+            try:
+                ids = [str(item.get("project_id") or "") for item in self.items]
+                if self.source == "curseforge":
+                    info = fetch_curseforge_projects(ids)
+                else:
+                    info = fetch_projects(ids)
+                if isinstance(info, dict):
+                    self.projects.update(info)
+            except Exception:
+                pass
+
+            installed = []
+            try:
+                installed = list_mods(self.target_dir)
+            except Exception:
+                installed = []
+
+            plans: list[tuple[dict, dict]] = []
+            failed: dict[str, str] = {}
+
+            def resolve(item: dict) -> tuple[dict, dict]:
+                project_id = str(item.get("project_id") or "")
+                return item, self._version_for(project_id)
+
+            for item in self.items:
+                self._emit_item(
+                    str(item.get("project_id") or ""), "resolving", "解析适配文件…"
+                )
+            done_count = 0
+            if total == 1:
+                try:
+                    item, version = resolve(self.items[0])
+                    plans.append((item, version))
+                except DownloadCancelled:
+                    raise
+                except Exception as exc:
+                    project_id = str(self.items[0].get("project_id") or "")
+                    failed[project_id] = str(exc)
+                    self._emit_item(project_id, "failed", str(exc))
+                done_count = 1
+                self.progress.emit(5, "已解析 1/1")
+            else:
+                with ThreadPoolExecutor(max_workers=min(4, total)) as pool:
+                    futures = {
+                        pool.submit(resolve, item): item for item in self.items
+                    }
+                    for future in as_completed(futures):
+                        item = futures[future]
+                        project_id = str(item.get("project_id") or "")
+                        if self.cancel_event.is_set():
+                            self._emit_item(project_id, "cancelled", "已取消")
+                            continue
+                        try:
+                            resolved_item, version = future.result()
+                            plans.append((resolved_item, version))
+                        except Exception as exc:
+                            failed[project_id] = str(exc)
+                            self._emit_item(project_id, "failed", str(exc))
+                        done_count += 1
+                        self.progress.emit(
+                            int(5 + done_count / max(1, total) * 20),
+                            f"已解析 {done_count}/{total}",
+                        )
+            if self.cancel_event.is_set():
+                for item in self.items:
+                    project_id = str(item.get("project_id") or "")
+                    if project_id not in failed:
+                        self._emit_item(project_id, "cancelled", "已取消")
+                self.finished.emit(False, "已取消批量下载", "")
+                return
+
+            # 汇总必需前置：勾选项目之间互相依赖时只算一次。
+            selected_ids = {str(item.get("project_id") or "") for item in self.items}
+            dep_map: dict[str, dict] = {}
+            dep_selected: list[str] = []
+            for _item, version in plans:
+                for dep in required_dependencies(version):
+                    dep_id = str(dep.get("project_id") or "")
+                    if not dep_id or dep_id in dep_map:
+                        continue
+                    if dep_id in selected_ids:
+                        dep_selected.append(dep_id)
+                        continue
+                    dep_map[dep_id] = dict(dep)
+
+            dep_pending: list[dict] = []
+            dep_disabled: list[str] = []
+            dep_states: dict[str, str] = {}
+            dep_names: dict[str, str] = {}
+            if dep_map:
+                try:
+                    status = dependency_status(
+                        self.target_dir, list(dep_map.values())
+                    )
+                except Exception:
+                    status = {key: "missing" for key in dep_map}
+                for dep_id, dep in dep_map.items():
+                    state = status.get(dep_id, "missing")
+                    dep_states[dep_id] = state
+                    dep_names[dep_id] = self._name_for(dep_id, dep)
+                    if state == "missing":
+                        dep_pending.append(dep)
+                    elif state == "disabled":
+                        dep_disabled.append(dep_names[dep_id])
+                if dep_map:
+                    try:
+                        dep_ids = [str(dep.get("project_id") or "") for dep in dep_map.values()]
+                        info = (
+                            fetch_curseforge_projects(dep_ids)
+                            if self.source == "curseforge"
+                            else fetch_projects(dep_ids)
+                        )
+                        self.projects.update(info)
+                        for dep_id, dep in dep_map.items():
+                            dep_names[dep_id] = self._name_for(dep_id, dep)
+                    except Exception:
+                        pass
+            for dep_id in dict.fromkeys(dep_selected):
+                dep_states[dep_id] = "selected"
+                dep_names[dep_id] = self._name_for(dep_id)
+
+            if not plans:
+                self.dependencies_checked.emit("前置检查：没有可解析的 Mod", "")
+            elif not dep_states:
+                self.dependencies_checked.emit(
+                    "前置检查：勾选的 Mod 未声明必需前置", ""
+                )
+            else:
+                summary, detail = _dependency_report(dep_states, dep_names)
+                self.dependencies_checked.emit(summary, detail)
+
+            download = self._download(None)
+            dep_errors: list[str] = []
+            for index, dep in enumerate(dep_pending):
+                if self.cancel_event.is_set():
+                    break
+                dep_id = str(dep.get("project_id") or "")
+                name = self._name_for(dep_id, dep)
+                self.progress.emit(
+                    int(25 + index / max(1, len(dep_pending)) * 15),
+                    f"补全前置 {name}（{index + 1}/{len(dep_pending)}）…",
+                )
+                try:
+                    version = self._version_for(
+                        dep_id, str(dep.get("version_id") or "")
+                    )
+                    metadata = self._metadata(dep_id, dep, version)
+
+                    def dep_progress(
+                        percent: int, message: str, *, _name=name
+                    ) -> None:
+                        self.progress.emit(
+                            int(25 + index / max(1, len(dep_pending)) * 15),
+                            f"前置 {_name}：{message}",
+                        )
+
+                    path = download(
+                        version,
+                        self.target_dir,
+                        progress_cb=dep_progress,
+                        cancel_event=self.cancel_event,
+                        threads=self.threads,
+                    )
+                    try:
+                        remember_downloaded_mod(
+                            self.target_dir, path, metadata
+                        )
+                    except Exception:
+                        pass
+                except DownloadCancelled:
+                    break
+                except Exception as exc:
+                    dep_errors.append(f"{name}：{exc}")
+
+            # 勾选项目的跳过判断与下载。
+            plan_by_id = {
+                str(item.get("project_id") or ""): (item, version)
+                for item, version in plans
+            }
+            pending: list[tuple[dict, dict]] = []
+            for project_id, (item, version) in plan_by_id.items():
+                file = primary_file(version) or {}
+                sha1 = str((file.get("hashes") or {}).get("sha1") or "")
+                size = int(file.get("size") or 0)
+                state = self._installed_state(
+                    installed, project_id, sha1, size
+                )
+                if state == "skip":
+                    self._emit_item(project_id, "skipped", "已安装且文件一致", 100)
+                elif state == "disabled":
+                    self._emit_item(
+                        project_id, "skipped", "已安装但被禁用，请先在 Mod 管理启用", 100
+                    )
+                elif state == "other":
+                    self._emit_item(
+                        project_id,
+                        "skipped",
+                        "已安装其他版本，请在详情页升级",
+                        100,
+                    )
+                else:
+                    pending.append((item, version))
+
+            if self.cancel_event.is_set():
+                for item, _version in pending:
+                    self._emit_item(
+                        str(item.get("project_id") or ""), "cancelled", "已取消"
+                    )
+                self.finished.emit(False, "已取消批量下载", "")
+                return
+
+            done = 0
+            failed_count = 0
+            done_total = len(pending)
+            for item, _version in pending:
+                self._emit_item(
+                    str(item.get("project_id") or ""), "queued", "等待下载…"
+                )
+            lock = threading.Lock()
+
+            def run_one(item: dict, version: dict) -> tuple[str, str, str]:
+                project_id = str(item.get("project_id") or "")
+                name = self._name_for(project_id, item)
+                metadata = self._metadata(project_id, item, version)
+
+                def on_progress(percent: int, message: str) -> None:
+                    self._emit_download_progress(project_id, percent, message)
+
+                path = download(
+                    version,
+                    self.target_dir,
+                    progress_cb=on_progress,
+                    cancel_event=self.cancel_event,
+                    threads=self.threads,
+                )
+                try:
+                    remember_downloaded_mod(self.target_dir, path, metadata)
+                except Exception:
+                    pass
+                return project_id, "done", path.name
+
+            if done_total:
+                workers = 1 if done_total == 1 else min(3, done_total)
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = {
+                        pool.submit(run_one, item, version): str(
+                            item.get("project_id") or ""
+                        )
+                        for item, version in pending
+                    }
+                    for future in as_completed(futures):
+                        project_id = futures[future]
+                        with lock:
+                            done += 1
+                        try:
+                            pid, state, filename = future.result()
+                            self._emit_item(pid, state, f"已保存 {filename}", 100)
+                        except DownloadCancelled:
+                            self._emit_item(
+                                project_id, "cancelled", "已取消"
+                            )
+                        except Exception as exc:
+                            failed_count += 1
+                            failed[project_id] = str(exc)
+                            self._emit_item(
+                                project_id, "failed", str(exc)
+                            )
+                        self.progress.emit(
+                            int(
+                                40
+                                + done / max(1, done_total) * 60
+                            ),
+                            f"下载中 {done}/{done_total}",
+                        )
+
+            skipped = sum(
+                1
+                for item, _version in plans
+                if str(item.get("project_id") or "")
+                not in {
+                    str(p.get("project_id") or "")
+                    for p, _v in pending
+                }
+            )
+            parts: list[str] = []
+            completed = max(0, len(plans) - skipped - failed_count)
+            if completed:
+                parts.append(f"完成 {completed} 个")
+            if skipped:
+                parts.append(f"跳过 {skipped} 个")
+            if dep_pending:
+                parts.append(f"补全前置 {len(dep_pending) - len(dep_errors)} 个")
+            if dep_disabled:
+                parts.append("前置已禁用：" + "、".join(dep_disabled))
+            if dep_errors:
+                parts.append("前置失败：" + "；".join(dep_errors))
+            if failed:
+                parts.append(
+                    "失败：" + "；".join(
+                        f"{self._name_for(pid)}（{message}）"
+                        for pid, message in failed.items()
+                    )
+                )
+            success = not failed_count and not dep_errors
+            self.progress.emit(100, "批量下载完成" if success else "部分 Mod 未能下载")
+            self.finished.emit(
+                success, "，".join(parts) or "没有需要下载的内容", ""
+            )
+        except DownloadCancelled:
+            self.finished.emit(False, "已取消批量下载", "")
+        except Exception as exc:
+            self.finished.emit(False, f"批量下载失败：{exc}", "")
+
+
 class ServerInstallWorker(QObject):
     progress = Signal(int, str)
     log_line = Signal(str)
@@ -3906,3 +4660,35 @@ class CompanionInstallWorker(QObject):
             detail = "\n".join(problems)
             message = report.message if report.installed or report.errors else "所有项目都已就绪"
             safe_emit(self.finished, report.ok, message, detail)
+
+
+class RouteDiagnosisWorker(QObject):
+    """一键线路诊断，只访问公开测试地址，结果留在本机。"""
+
+    progress = Signal(int, str)
+    finished = Signal(object, str)
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.cancel_event = threading.Event()
+
+    def start(self) -> None:
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+
+    def _run(self) -> None:
+        try:
+            from .net_diagnosis import diagnose_routes
+
+            report = diagnose_routes(
+                progress_cb=lambda percent, message: safe_emit(
+                    self.progress, max(0, min(100, int(percent))), message
+                ),
+                cancel_event=self.cancel_event,
+            )
+        except Exception as exc:
+            safe_emit(self.finished, None, str(exc))
+        else:
+            safe_emit(self.finished, report, "")

@@ -18,12 +18,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..stage_timing import format_duration
 from ..workers import ModDownloadWorker
 from . import icons
 from .dialogs import StyledDialog
 from .widgets import badge, colors, repolish, transparent_children
 
+TASK_QUEUED = "queued"
 TASK_RUNNING = "running"
+TASK_PAUSED = "paused"
 TASK_SUCCESS = "success"
 TASK_ERROR = "error"
 TASK_CANCELLED = "cancelled"
@@ -31,6 +34,10 @@ TASK_CANCELLED = "cancelled"
 
 IMPORT_TYPES = {"modpack", "version-import", "local-import"}
 INSTALL_TYPES = {"version-install", "loader-install", "server-install"}
+HEAVY_TYPES = IMPORT_TYPES | INSTALL_TYPES
+# 大任务只放一个进门，避免两个整合包互相拖慢；小任务可以并行。
+HEAVY_LIMIT = 1
+LIGHT_LIMIT = 4
 
 
 @dataclass
@@ -49,12 +56,26 @@ class DownloadTask:
     metadata: dict = field(default_factory=dict)
     worker: QObject | None = None
     cancel_cb: Callable[[], None] | None = None
+    restart: Callable[[], QObject] | None = None
+    forward_log: bool = True
+    pause_requested: bool = False
     created_at: float = field(default_factory=time.time)
     finished_at: float = 0.0
+    queued_at: float = 0.0
+    started_at: float = 0.0
+    active_seconds: float = 0.0
 
     @property
     def running(self) -> bool:
         return self.status == TASK_RUNNING
+
+    @property
+    def waiting(self) -> bool:
+        return self.status in (TASK_QUEUED, TASK_PAUSED)
+
+    @property
+    def heavy(self) -> bool:
+        return self.content_type in HEAVY_TYPES
 
     @property
     def action_text(self) -> str:
@@ -67,7 +88,9 @@ class DownloadTask:
     @property
     def status_text(self) -> str:
         return {
+            TASK_QUEUED: "排队中",
             TASK_RUNNING: self.action_text,
+            TASK_PAUSED: "已暂停",
             TASK_SUCCESS: "已完成",
             TASK_ERROR: "失败",
             TASK_CANCELLED: "已取消",
@@ -120,8 +143,11 @@ class DownloadCenter(QObject):
         self.main = main
         self._tasks: dict[int, DownloadTask] = {}
         self._order: list[int] = []
+        self._queue: list[int] = []
         self._relays: dict[int, _TaskRelay] = {}
+        self._stint_started: dict[int, float] = {}
         self._next_id = 1
+        self._pumping = False
         # 进度信号每 0.12 秒一次。如果每次都通知全局，顶栏 chip、下载窗口
         # 和底栏导入状态会一直重排重绘，启动器明显发卡。行内进度仍走
         # task_progress 实时更新，这里只节流全局刷新。
@@ -154,23 +180,27 @@ class DownloadCenter(QObject):
             pack_mode=bool(pack_mode),
             metadata=dict(metadata or {}),
         )
-        worker = ModDownloadWorker(
-            version,
-            target,
-            threads=threads,
-            parent=self,
-            source=source,
-            metadata=task.metadata if task.content_type == "mod" else None,
-        )
-        task.worker = worker
+        version_data = dict(version)
+        mod_metadata = task.metadata if task.content_type == "mod" else None
+
+        def make_worker() -> ModDownloadWorker:
+            # 暂停后继续时重新建一个 worker，下载器会接着 .part 分片走。
+            return ModDownloadWorker(
+                version_data,
+                target,
+                threads=threads,
+                parent=None,
+                source=source,
+                metadata=mod_metadata,
+            )
+
+        task.restart = make_worker
         self._tasks[task_id] = task
         self._order.append(task_id)
         relay = _TaskRelay(self, task_id)
         self._relays[task_id] = relay
-        worker.progress.connect(relay.on_progress)
-        worker.finished.connect(relay.on_finished)
-        self.tasks_changed.emit()
-        worker.start()
+        self._attach_worker(task, make_worker())
+        self._admit(task)
         return task
 
     def start_worker(
@@ -185,6 +215,7 @@ class DownloadCenter(QObject):
         metadata: dict | None = None,
         finished_adapter: Callable[..., tuple[bool, str, str]] | None = None,
         cancel_cb: Callable[[], None] | None = None,
+        restart: Callable[[], QObject] | None = None,
         forward_log: bool = True,
     ) -> DownloadTask:
         """接管任意带 progress/finished/cancel 的工作线程。
@@ -192,6 +223,9 @@ class DownloadCenter(QObject):
         finished_adapter 负责把不同 worker 的 finished 参数归一成
         (success, message, filename)。worker 会改由下载中心持有，
         因此发起它的对话框关闭后任务仍会继续。
+
+        restart 是可选的续传工厂：提供后任务会进入队列，可以暂停、
+        继续和调整顺序；不提供的旧任务保持立即启动的行为。
         """
         task_id = self._next_id
         self._next_id += 1
@@ -204,26 +238,201 @@ class DownloadCenter(QObject):
             target=target_path,
             pack_mode=bool(pack_mode),
             metadata=dict(metadata or {}),
-            worker=worker,
             cancel_cb=cancel_cb,
+            restart=restart,
+            forward_log=forward_log,
         )
-        worker.setParent(self)
         self._tasks[task_id] = task
         self._order.append(task_id)
         relay = _TaskRelay(self, task_id, finished_adapter)
         self._relays[task_id] = relay
-        progress = getattr(worker, "progress", None)
-        if progress is not None:
-            progress.connect(relay.on_progress)
-        finished = getattr(worker, "finished", None)
-        if finished is not None:
-            finished.connect(relay.on_finished)
-        log_line = getattr(worker, "log_line", None)
-        if forward_log and log_line is not None:
-            log_line.connect(self.main.log)
+        self._attach_worker(task, worker)
+        self._admit(task)
+        return task
+
+    # ------------------------------------------------------------------
+    # 队列与调度
+
+    def _attach_worker(self, task: DownloadTask, worker: QObject) -> None:
+        worker.setParent(self)
+        task.worker = worker
+        relay = self._relays.get(task.id)
+        if relay is not None:
+            progress = getattr(worker, "progress", None)
+            if progress is not None:
+                progress.connect(relay.on_progress)
+            finished = getattr(worker, "finished", None)
+            if finished is not None:
+                finished.connect(relay.on_finished)
+        if task.forward_log:
+            log_line = getattr(worker, "log_line", None)
+            if log_line is not None:
+                log_line.connect(self.main.log)
+
+    def _admit(self, task: DownloadTask) -> None:
+        # 没有续传工厂的任务无法安全重启，保持旧行为立即运行。
+        if task.restart is None:
+            task.status = TASK_RUNNING
+            self.tasks_changed.emit()
+            self._launch(task)
+            return
+        task.status = TASK_QUEUED
+        task.message = "已加入下载队列"
+        task.queued_at = time.monotonic()
+        self._queue.append(task.id)
+        self.tasks_changed.emit()
+        self._pump()
+
+    def _launch(self, task: DownloadTask) -> bool:
+        worker = task.worker
+        if worker is None:
+            if task.restart is None:
+                return False
+            try:
+                worker = task.restart()
+            except Exception as exc:
+                task.status = TASK_ERROR
+                task.error = str(exc)
+                task.message = f"无法继续任务：{exc}"
+                task.finished_at = time.time()
+                self.task_finished.emit(task)
+                self.tasks_changed.emit()
+                return False
+            if worker is None:
+                return False
+            self._attach_worker(task, worker)
+        launch_at = time.monotonic()
+        if not task.started_at:
+            task.started_at = launch_at
+        self._stint_started[task.id] = launch_at
+        if task.queued_at and launch_at - task.queued_at >= 1.0:
+            self.main.log(
+                f"开始任务：{task.title} · 排队 "
+                f"{format_duration(launch_at - task.queued_at)}"
+            )
+        task.status = TASK_RUNNING
+        task.pause_requested = False
+        task.error = ""
+        task.message = (
+            "准备开始…" if task.progress <= 0 else f"继续任务（{task.progress}%）"
+        )
         self.tasks_changed.emit()
         worker.start()
-        return task
+        return True
+
+    @staticmethod
+    def _heavy_split(tasks: list[DownloadTask]) -> tuple[int, int]:
+        heavy = sum(1 for task in tasks if task.heavy)
+        return heavy, len(tasks) - heavy
+
+    def _has_slot(self, task: DownloadTask) -> bool:
+        running = [item for item in self._tasks.values() if item.running]
+        heavy, light = self._heavy_split(running)
+        return heavy < HEAVY_LIMIT if task.heavy else light < LIGHT_LIMIT
+
+    def _pump(self) -> None:
+        if self._pumping:
+            return
+        self._pumping = True
+        try:
+            while True:
+                running = [item for item in self._tasks.values() if item.running]
+                heavy, light = self._heavy_split(running)
+                chosen: DownloadTask | None = None
+                for task_id in list(self._queue):
+                    task = self._tasks.get(task_id)
+                    if task is None or task.status != TASK_QUEUED:
+                        try:
+                            self._queue.remove(task_id)
+                        except ValueError:
+                            pass
+                        continue
+                    if task.heavy and heavy >= HEAVY_LIMIT:
+                        continue
+                    if not task.heavy and light >= LIGHT_LIMIT:
+                        continue
+                    chosen = task
+                    break
+                if chosen is None:
+                    break
+                try:
+                    self._queue.remove(chosen.id)
+                except ValueError:
+                    pass
+                self._launch(chosen)
+        finally:
+            self._pumping = False
+
+    def pause(self, task_id: int) -> None:
+        task = self._tasks.get(int(task_id))
+        if task is None or not task.running or task.restart is None:
+            return
+        if task.pause_requested:
+            return
+        task.pause_requested = True
+        task.message = "正在暂停，已下载的数据会保留…"
+        cancel = getattr(task.worker, "cancel", None) if task.worker else None
+        if callable(cancel):
+            cancel()
+        self.tasks_changed.emit()
+
+    def resume(self, task_id: int) -> None:
+        task = self._tasks.get(int(task_id))
+        if task is None or task.status != TASK_PAUSED:
+            return
+        task.status = TASK_QUEUED
+        task.pause_requested = False
+        task.message = "等待继续…"
+        if task.id in self._queue:
+            self._queue.remove(task.id)
+        self._queue.insert(0, task.id)
+        self.tasks_changed.emit()
+        self._pump()
+
+    def promote(self, task_id: int) -> None:
+        task = self._tasks.get(int(task_id))
+        if task is None:
+            return
+        if task.status == TASK_PAUSED:
+            self.resume(task.id)
+        if task.status != TASK_QUEUED:
+            return
+        if task.id in self._queue:
+            self._queue.remove(task.id)
+        self._queue.insert(0, task.id)
+        # 用户点“置顶”时如果槽位被占，暂停一个可以续传的任务让路。
+        if not self._has_slot(task):
+            for other in list(self._tasks.values()):
+                if other.id == task.id or not other.running:
+                    continue
+                if other.restart is None or other.pause_requested:
+                    continue
+                self.pause(other.id)
+                break
+        self.tasks_changed.emit()
+        self._pump()
+
+    def move_up(self, task_id: int) -> None:
+        task = self._tasks.get(int(task_id))
+        if task is None or task.status != TASK_QUEUED:
+            return
+        try:
+            index = self._queue.index(task.id)
+        except ValueError:
+            return
+        if index <= 0:
+            return
+        self._queue[index - 1], self._queue[index] = (
+            self._queue[index],
+            self._queue[index - 1],
+        )
+        self.tasks_changed.emit()
+
+    def queue_index(self, task_id: int) -> int:
+        try:
+            return self._queue.index(int(task_id))
+        except ValueError:
+            return -1
 
     def task(self, task_id: int) -> DownloadTask | None:
         return self._tasks.get(int(task_id))
@@ -233,6 +442,13 @@ class DownloadCenter(QObject):
             self._tasks[task_id]
             for task_id in self._order
             if self._tasks[task_id].running
+        ]
+
+    def waiting_tasks(self) -> list[DownloadTask]:
+        return [
+            self._tasks[task_id]
+            for task_id in self._order
+            if self._tasks[task_id].waiting
         ]
 
     def latest_task(self) -> DownloadTask | None:
@@ -257,8 +473,24 @@ class DownloadCenter(QObject):
 
     def cancel(self, task_id: int) -> None:
         task = self._tasks.get(int(task_id))
-        if task is None or not task.running:
+        if task is None:
             return
+        if task.status in (TASK_QUEUED, TASK_PAUSED):
+            if task.id in self._queue:
+                self._queue.remove(task.id)
+            self._stint_started.pop(task.id, 0.0)
+            self._drop_worker(task)
+            task.pause_requested = False
+            task.status = TASK_CANCELLED
+            task.message = "任务已取消"
+            task.finished_at = time.time()
+            self.task_finished.emit(task)
+            self.tasks_changed.emit()
+            self._pump()
+            return
+        if not task.running:
+            return
+        task.pause_requested = False
         task.message = "正在取消，请稍候…"
         cancel = task.cancel_cb
         if cancel is None and task.worker is not None:
@@ -267,11 +499,26 @@ class DownloadCenter(QObject):
             cancel()
         self.tasks_changed.emit()
 
+    def _drop_worker(self, task: DownloadTask) -> None:
+        worker = task.worker
+        task.worker = None
+        if worker is not None:
+            try:
+                worker.deleteLater()
+            except RuntimeError:
+                pass
+
     def clear_finished(self) -> None:
         for task_id in list(self._order):
             task = self._tasks.get(task_id)
-            if task is None or task.running:
+            if task is None or task.status not in (
+                TASK_SUCCESS,
+                TASK_ERROR,
+                TASK_CANCELLED,
+            ):
                 continue
+            self._stint_started.pop(task_id, 0.0)
+            self._drop_worker(task)
             self._tasks.pop(task_id, None)
             self._order.remove(task_id)
             relay = self._relays.pop(task_id, None)
@@ -301,7 +548,18 @@ class DownloadCenter(QObject):
         task = self._tasks.get(task_id)
         if task is None:
             return
-        task.worker = None
+        stint = self._stint_started.pop(task.id, 0.0)
+        if stint:
+            task.active_seconds += max(0.0, time.monotonic() - stint)
+        self._drop_worker(task)
+        if task.pause_requested and not success:
+            # 暂停走的是 worker.cancel，但数据留在 .part 和版本目录里。
+            task.pause_requested = False
+            task.status = TASK_PAUSED
+            task.message = "已暂停，已下载的数据会保留，可继续"
+            self.tasks_changed.emit()
+            self._pump()
+            return
         task.filename = str(filename or "")
         task.finished_at = time.time()
         if success:
@@ -313,6 +571,16 @@ class DownloadCenter(QObject):
                 task.message = "安装完成"
             else:
                 task.message = "下载完成"
+            queue_wait = (
+                max(0.0, task.started_at - task.queued_at)
+                if task.started_at and task.queued_at
+                else 0.0
+            )
+            self.main.log(
+                f"任务完成：{task.title} · 执行 "
+                f"{format_duration(task.active_seconds)}"
+                + (f" · 排队 {format_duration(queue_wait)}" if queue_wait >= 1.0 else "")
+            )
         elif "取消" in str(message):
             task.status = TASK_CANCELLED
             task.message = "任务已取消"
@@ -320,8 +588,11 @@ class DownloadCenter(QObject):
             task.status = TASK_ERROR
             task.error = str(message or "任务失败")
             task.message = task.error
+        if task.pause_requested:
+            task.pause_requested = False
         self.task_finished.emit(task)
         self.tasks_changed.emit()
+        self._pump()
 
 
 class _ChipLabel(QLabel):
@@ -351,8 +622,13 @@ class _ChipLabel(QLabel):
 
 class DownloadTaskRow(QFrame):
     cancel_requested = Signal(int)
+    pause_requested = Signal(int)
+    resume_requested = Signal(int)
+    promote_requested = Signal(int)
+    up_requested = Signal(int)
     import_requested = Signal(object)
     folder_requested = Signal(str)
+    export_requested = Signal(str)
 
     def __init__(self, task: DownloadTask, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -408,7 +684,32 @@ class DownloadTaskRow(QFrame):
         layout.addLayout(info, 1)
 
         actions = QVBoxLayout()
-        actions.setSpacing(4)
+        actions.setSpacing(3)
+        queue_row = QHBoxLayout()
+        queue_row.setSpacing(4)
+        self.up_btn = QPushButton("上移")
+        self.up_btn.setObjectName("Ghost")
+        self.up_btn.setCursor(Qt.PointingHandCursor)
+        self.up_btn.clicked.connect(lambda _=False: self.up_requested.emit(self.task.id))
+        self.promote_btn = QPushButton("置顶")
+        self.promote_btn.setObjectName("Ghost")
+        self.promote_btn.setCursor(Qt.PointingHandCursor)
+        self.promote_btn.clicked.connect(
+            lambda _=False: self.promote_requested.emit(self.task.id)
+        )
+        queue_row.addWidget(self.up_btn)
+        queue_row.addWidget(self.promote_btn)
+        actions.addLayout(queue_row)
+        self.pause_btn = QPushButton("暂停")
+        self.pause_btn.setObjectName("Ghost")
+        self.pause_btn.setCursor(Qt.PointingHandCursor)
+        self.pause_btn.clicked.connect(lambda _=False: self.pause_requested.emit(self.task.id))
+        self.resume_btn = QPushButton("继续")
+        self.resume_btn.setObjectName("Secondary")
+        self.resume_btn.setCursor(Qt.PointingHandCursor)
+        self.resume_btn.clicked.connect(
+            lambda _=False: self.resume_requested.emit(self.task.id)
+        )
         self.cancel_btn = QPushButton("取消")
         self.cancel_btn.setObjectName("Ghost")
         self.cancel_btn.setCursor(Qt.PointingHandCursor)
@@ -423,14 +724,31 @@ class DownloadTaskRow(QFrame):
         self.import_btn.setObjectName("Primary")
         self.import_btn.setCursor(Qt.PointingHandCursor)
         self.import_btn.clicked.connect(lambda _=False: self.import_requested.emit(self.task))
+        self.export_btn = QPushButton("打包带走")
+        self.export_btn.setObjectName("Soft")
+        self.export_btn.setCursor(Qt.PointingHandCursor)
+        self.export_btn.clicked.connect(
+            lambda _=False: self.export_requested.emit(self.task.filename)
+        )
+        actions.addWidget(self.pause_btn)
+        actions.addWidget(self.resume_btn)
         actions.addWidget(self.cancel_btn)
         actions.addWidget(self.import_btn)
+        actions.addWidget(self.export_btn)
         actions.addWidget(self.folder_btn)
         layout.addLayout(actions)
         transparent_children(self)
-        self.cancel_btn.setAttribute(Qt.WA_TransparentForMouseEvents, False)
-        self.folder_btn.setAttribute(Qt.WA_TransparentForMouseEvents, False)
-        self.import_btn.setAttribute(Qt.WA_TransparentForMouseEvents, False)
+        for button in (
+            self.up_btn,
+            self.promote_btn,
+            self.pause_btn,
+            self.resume_btn,
+            self.cancel_btn,
+            self.folder_btn,
+            self.import_btn,
+            self.export_btn,
+        ):
+            button.setAttribute(Qt.WA_TransparentForMouseEvents, False)
         self._status_drawn = ""
         self.update_task(task)
 
@@ -448,7 +766,9 @@ class DownloadTaskRow(QFrame):
             return
         self._status_drawn = task.status
         color = {
+            TASK_QUEUED: "gray",
             TASK_RUNNING: "blue",
+            TASK_PAUSED: "orange",
             TASK_SUCCESS: "green",
             TASK_ERROR: "red",
             TASK_CANCELLED: "gray",
@@ -457,18 +777,29 @@ class DownloadTaskRow(QFrame):
         self.status_badge.setProperty("badge", color)
         repolish(self.status_badge)
         running = task.running
-        self.cancel_btn.setVisible(running)
-        self.cancel_btn.setEnabled(running)
+        queued = task.status == TASK_QUEUED
+        paused = task.status == TASK_PAUSED
+        self.pause_btn.setVisible(running and task.restart is not None)
+        self.resume_btn.setVisible(paused)
+        self.up_btn.setVisible(queued)
+        self.promote_btn.setVisible(queued)
+        self.cancel_btn.setVisible(running or queued or paused)
         self.import_btn.setVisible(
             task.status == TASK_SUCCESS and task.pack_mode and bool(task.filename)
         )
-        self.folder_btn.setVisible(not running and task.status == TASK_SUCCESS)
+        self.export_btn.setVisible(
+            task.status == TASK_SUCCESS
+            and task.content_type == "modpack"
+            and bool(task.metadata.get("pack_import"))
+            and bool(task.filename)
+        )
+        self.folder_btn.setVisible(task.status == TASK_SUCCESS)
         if task.status == TASK_SUCCESS:
             self.icon_box.setPixmap(icons.pixmap("check", colors()["green"], 18))
             self.icon_box.setStyleSheet(
                 f"background: {colors()['green_soft']}; border-radius: 9px;"
             )
-        elif task.status in (TASK_ERROR, TASK_CANCELLED):
+        elif task.status in (TASK_ERROR, TASK_CANCELLED, TASK_PAUSED):
             self.icon_box.setPixmap(icons.pixmap("warning", colors()["orange"], 18))
             self.icon_box.setStyleSheet(
                 f"background: {colors()['orange_soft']}; border-radius: 9px;"
@@ -535,11 +866,20 @@ class DownloadTasksDialog(StyledDialog):
     def refresh(self) -> None:
         tasks = self.center.recent_tasks(12)
         active = self.center.active_tasks()
-        self.summary.setText(
-            f"{len(active)} 个任务正在进行，关闭此窗口不会中断。"
-            if active
-            else "下载、导入和安装任务会在启动器顶栏显示进度，关闭原窗口不会取消任务。"
-        )
+        waiting = self.center.waiting_tasks()
+        if active or waiting:
+            parts = []
+            if active:
+                parts.append(f"{len(active)} 个任务正在进行")
+            if waiting:
+                parts.append(f"{len(waiting)} 个在队列或暂停")
+            self.summary.setText(
+                "，".join(parts) + "。关闭此窗口不会中断，可暂停或调整顺序。"
+            )
+        else:
+            self.summary.setText(
+                "下载、导入和安装任务会在启动器顶栏显示进度，关闭原窗口不会取消任务。"
+            )
         if not tasks:
             self._clear_rows()
             self.empty.setVisible(True)
@@ -548,7 +888,12 @@ class DownloadTasksDialog(StyledDialog):
             return
         self.empty.setVisible(False)
         self.scroll.setVisible(True)
-        self.clear_btn.setEnabled(any(not item.running for item in tasks))
+        self.clear_btn.setEnabled(
+            any(
+                item.status in (TASK_SUCCESS, TASK_ERROR, TASK_CANCELLED)
+                for item in tasks
+            )
+        )
         existing = set()
         for index, task in enumerate(tasks):
             existing.add(task.id)
@@ -556,8 +901,13 @@ class DownloadTasksDialog(StyledDialog):
             if row is None:
                 row = DownloadTaskRow(task, self.holder)
                 row.cancel_requested.connect(self.center.cancel)
+                row.pause_requested.connect(self.center.pause)
+                row.resume_requested.connect(self.center.resume)
+                row.promote_requested.connect(self.center.promote)
+                row.up_requested.connect(self.center.move_up)
                 row.import_requested.connect(self._import_pack)
                 row.folder_requested.connect(self.main.open_path)
+                row.export_requested.connect(self._export_pack)
                 self._rows[task.id] = row
             else:
                 row.update_task(task)
@@ -589,6 +939,13 @@ class DownloadTasksDialog(StyledDialog):
             self.main.toast("文件没有保存成功，请重新下载", "error")
             return
         self.main.open_local_import(path)
+        self.refresh()
+
+    def _export_pack(self, version_id: str) -> None:
+        if not version_id:
+            self.main.toast("找不到刚导入的版本名称", "error")
+            return
+        self.main.export_version(version_id)
         self.refresh()
 
 
@@ -772,7 +1129,7 @@ class TopDownloadChip(QFrame):
         )
         if task.status == TASK_SUCCESS:
             self._set_icon("check", "green", "green_soft")
-        elif task.status in (TASK_ERROR, TASK_CANCELLED):
+        elif task.status in (TASK_ERROR, TASK_CANCELLED, TASK_PAUSED):
             self._set_icon("warning", "orange", "orange_soft")
         else:
             self._set_icon("download", "accent", "accent_soft")

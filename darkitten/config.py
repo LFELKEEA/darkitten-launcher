@@ -16,7 +16,7 @@ APP_SHORT_NAME = "DKL"
 APP_TAGLINE = "恶魔小猫的秘密基地"
 APP_AUTHOR = "LFELKEEA"
 APP_EMAIL = "lfel278623@outlook.com"
-APP_VERSION = "1.29.3"
+APP_VERSION = "2.0.0"
 APP_ID = "DarkittenLauncher"
 DEFAULT_UPDATE_URL = "https://lfelkeea.github.io/darkitten-launcher/update.json"
 
@@ -117,6 +117,16 @@ class Config:
     version_jvm_args: dict[str, str] = field(default_factory=dict)
     download_source: str = "auto"
     download_threads: int = 8
+    # 下载调度：auto 跟随网络档位，其余为固定档位；cap 只限制总连接数。
+    download_mode: str = "auto"
+    download_connection_cap: int = 0
+    # 内容缓存：按 SHA-1 复用已下载文件，跨版本安装与整合包导入共用。
+    content_cache_enabled: bool = True
+    content_cache_limit_mb: int = 8192
+    # 局域网内容缓存：默认关闭；开启后分享本机缓存并尝试复用邻居缓存。
+    lan_cache_enabled: bool = False
+    lan_cache_port: int = 39271
+    lan_cache_peers: str = ""
     theme: str = "dark"
     # 模组搜索每页条数；镜像单请求限速，页越大越依赖并发分段。
     mod_page_size: int = 20
@@ -345,6 +355,33 @@ class Config:
             cfg.download_threads = max(1, min(64, int(cfg.download_threads)))
         except Exception:
             cfg.download_threads = 8
+        if cfg.download_mode not in (
+            "auto",
+            "gentle",
+            "balanced",
+            "speed",
+            "custom",
+        ):
+            cfg.download_mode = "auto"
+        try:
+            cfg.download_connection_cap = max(
+                0, min(128, int(cfg.download_connection_cap))
+            )
+        except Exception:
+            cfg.download_connection_cap = 0
+        cfg.content_cache_enabled = bool(cfg.content_cache_enabled)
+        try:
+            cfg.content_cache_limit_mb = max(
+                0, min(102400, int(cfg.content_cache_limit_mb))
+            )
+        except Exception:
+            cfg.content_cache_limit_mb = 8192
+        cfg.lan_cache_enabled = bool(cfg.lan_cache_enabled)
+        try:
+            cfg.lan_cache_port = max(1024, min(65535, int(cfg.lan_cache_port)))
+        except Exception:
+            cfg.lan_cache_port = 39271
+        cfg.lan_cache_peers = str(cfg.lan_cache_peers or "")[:2000]
         cfg.version_isolation = bool(cfg.version_isolation)
         cfg.shortcut_offered = bool(cfg.shortcut_offered)
         cfg.microsoft_client_id = str(cfg.microsoft_client_id or "").strip()

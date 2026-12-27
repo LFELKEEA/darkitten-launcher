@@ -71,6 +71,10 @@ BUILDTOOLS_URL = (
     "lastSuccessfulBuild/artifact/target/BuildTools.jar"
 )
 PAPER_API = "https://fill.papermc.io/v3/projects/paper"
+# Paperclip 的启动缓存通常只有一两个文件；设上限是为了防止异常清单
+# 让安装阶段替用户预下载一大串无关内容。超出部分交给首次启动按需下载。
+PAPER_PRESEED_MAX_FILES = 4
+PAPER_PRESEED_MAX_BYTES = 256 * 1024 * 1024
 EULA_URL = "https://aka.ms/MinecraftEULA"
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
@@ -694,9 +698,26 @@ def _preseed_paper_cache(
     if not contexts:
         return
     cache_dir = info.path / "cache"
+    seeded_bytes = 0
     for index, (digest, url, filename) in enumerate(contexts):
+        if index >= PAPER_PRESEED_MAX_FILES:
+            log_cb(
+                f"Paper 启动缓存超过 {PAPER_PRESEED_MAX_FILES} 个文件，"
+                "其余文件交给 Paperclip 首次启动时按需下载。"
+            )
+            break
+        if seeded_bytes >= PAPER_PRESEED_MAX_BYTES:
+            log_cb(
+                "Paper 启动缓存已达到 256 MB 预下载上限，"
+                "其余文件交给 Paperclip 首次启动时按需下载。"
+            )
+            break
         cache_file = cache_dir / filename
         if cache_file.exists() and _sha256_file(cache_file).lower() == digest:
+            try:
+                seeded_bytes += max(0, cache_file.stat().st_size)
+            except OSError:
+                pass
             continue
         if cache_file.exists():
             try:
@@ -738,6 +759,10 @@ def _preseed_paper_cache(
             except OSError:
                 pass
         if seeded:
+            try:
+                seeded_bytes += max(0, cache_file.stat().st_size)
+            except OSError:
+                pass
             log_cb(f"Paper 启动缓存已准备：{filename}")
         else:
             log_cb(

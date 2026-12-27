@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from darkitten import downloader, net_tune  # noqa: E402
+from darkitten import content_cache, downloader, net_tune  # noqa: E402
 
 
 def _free_port() -> int:
@@ -130,6 +130,8 @@ class DynamicSegmentTests(unittest.TestCase):
             mock.patch.object(net_tune, "ensure_profile", lambda *a, **k: None),
             mock.patch.object(net_tune, "note_failure", lambda *a, **k: None),
             mock.patch.object(net_tune, "note_success", lambda *a, **k: None),
+            # 这些用例断言真实的 HTTP 分段请求，不能被内容缓存短路。
+            mock.patch.object(content_cache, "enabled", return_value=False),
         ):
             patcher.start()
             self.addCleanup(mock.patch.stopall)

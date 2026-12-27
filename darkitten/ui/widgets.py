@@ -1715,6 +1715,7 @@ class DependencyBar(QWidget):
     """必需前置 Mod 的导航条：显示可点击的前置项目与返回按钮。"""
 
     dependency_clicked = Signal(str, str)
+    missing_clicked = Signal(object)
     back_clicked = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -1724,6 +1725,7 @@ class DependencyBar(QWidget):
         self._layout.setSpacing(4)
         self._deps: list[dict] = []
         self._projects: dict[str, dict] = {}
+        self._statuses: dict[str, str] = {}
         self._show_back = False
         self._loading = False
         self.setVisible(False)
@@ -1747,6 +1749,7 @@ class DependencyBar(QWidget):
         show_back: bool = False,
         projects: dict[str, dict] | None = None,
         loading: bool = False,
+        statuses: dict[str, str] | None = None,
     ) -> None:
         self._deps = [
             dep
@@ -1757,6 +1760,14 @@ class DependencyBar(QWidget):
         self._loading = bool(loading)
         if projects:
             self._projects.update(projects)
+        if statuses is not None:
+            self._statuses = {
+                str(key): str(value)
+                for key, value in statuses.items()
+                if str(key)
+            }
+        elif not self._deps:
+            self._statuses = {}
         self._rebuild()
 
     def update_projects(self, projects: dict[str, dict]) -> None:
@@ -1770,6 +1781,7 @@ class DependencyBar(QWidget):
         self._deps = []
         self._loading = False
         self._show_back = False
+        self._statuses = {}
         self.setVisible(False)
         self._clear_widgets()
 
@@ -1794,17 +1806,43 @@ class DependencyBar(QWidget):
             self._layout.addWidget(back)
 
         if self._deps:
+            status_labels = {
+                "installed": "已安装",
+                "disabled": "已禁用",
+                "missing": "缺失",
+            }
+            status_colors = {
+                "installed": colors()["green"],
+                "disabled": colors()["orange"],
+                "missing": colors()["red"],
+            }
+            missing: list[dict] = []
             for dep in self._deps:
                 project_id = str(dep.get("project_id") or "")
                 version_id = str(dep.get("version_id") or "")
+                status = self._statuses.get(project_id, "")
+                if status == "missing":
+                    missing.append(dep)
                 name = self.dependency_name(dep, self._projects)
                 label = name if len(name) <= 22 else name[:21] + "…"
-                button = QPushButton(f"前置：{label}")
+                suffix = (
+                    f" · {status_labels[status]}" if status in status_labels else ""
+                )
+                button = QPushButton(f"前置：{label}{suffix}")
                 button.setObjectName("Ghost")
                 button.setCursor(Qt.PointingHandCursor)
-                button.setIcon(icons.icon("download", colors()["text2"], 12))
-                button.setStyleSheet("font-size: 11px; padding: 3px 8px;")
+                icon_color = status_colors.get(status, colors()["text2"])
+                button.setIcon(icons.icon("download", icon_color, 12))
+                button.setStyleSheet(
+                    f"font-size: 11px; padding: 3px 8px; color: {icon_color};"
+                )
                 tip = f"点击查看并下载前置 Mod：{name}"
+                if status == "installed":
+                    tip = f"已安装：{name}\n点击查看详情或切换版本"
+                elif status == "disabled":
+                    tip = f"已安装但被禁用：{name}\n请在 Mod 管理里启用"
+                elif status == "missing":
+                    tip = f"尚未安装：{name}\n点击查看并下载"
                 if dep.get("file_name"):
                     tip += f"\n当前文件要求：{dep.get('file_name')}"
                 button.setToolTip(tip)
@@ -1812,6 +1850,17 @@ class DependencyBar(QWidget):
                     lambda _=False, pid=project_id, vid=version_id: self.dependency_clicked.emit(pid, vid)
                 )
                 self._layout.addWidget(button)
+            if missing:
+                fill = QPushButton(f"补全缺失（{len(missing)}）")
+                fill.setObjectName("Primary")
+                fill.setCursor(Qt.PointingHandCursor)
+                fill.setIcon(icons.icon("download", "#FFFFFF", 12))
+                fill.setStyleSheet("font-size: 11px; padding: 3px 10px;")
+                fill.setToolTip("一次性下载所有尚未安装的必需前置 Mod")
+                fill.clicked.connect(
+                    lambda _=False, items=list(missing): self.missing_clicked.emit(items)
+                )
+                self._layout.addWidget(fill)
         elif self._loading:
             hint = QLabel("正在读取前置 Mod…")
             hint.setObjectName("Tiny")

@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .. import content_cache, lan_cache, scheduler
 from ..accounts import (
     Account,
     account_key,
@@ -290,6 +291,20 @@ class MainWindow(QWidget):
     def __init__(self, config: Config | None = None) -> None:
         super().__init__()
         self.config = config or Config.load()
+        scheduler.configure(
+            self.config.download_mode, self.config.download_connection_cap
+        )
+        content_cache.configure(
+            enabled=self.config.content_cache_enabled,
+            limit_mb=self.config.content_cache_limit_mb,
+        )
+        lan_cache.configure(
+            enabled=self.config.lan_cache_enabled,
+            port=self.config.lan_cache_port,
+            peers=self.config.lan_cache_peers,
+        )
+        if self.config.lan_cache_enabled:
+            lan_cache.start()
         account = primary_account(self.config)
         self.social_store = load_store()
         self.social_store.ensure_profile(account.display_name or "Steve")
@@ -1360,6 +1375,7 @@ class MainWindow(QWidget):
                 session.log_file = None
         if self._force_quit:
             self._teardown_tray()
+            lan_cache.stop()
             # 窗口可能本来就隐藏着，不能依赖“最后一个窗口关闭”来结束进程。
             QTimer.singleShot(0, self._quit_application)
         event.accept()
