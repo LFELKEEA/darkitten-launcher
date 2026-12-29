@@ -30,6 +30,8 @@ from PySide6.QtWidgets import (
     QMenu,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
+    QSpacerItem,
     QStackedWidget,
     QSystemTrayIcon,
     QVBoxLayout,
@@ -262,6 +264,22 @@ class AccountChip(QFrame):
             self.setMaximumWidth(16777215)
         self._sync_tooltip()
         self.updateGeometry()
+
+    def full_width(self) -> int:
+        """完整展开时需要的宽度；紧凑态下也能算，供顶栏挑选密度用。"""
+        if not self._compact:
+            return self.sizeHint().width()
+        self.name.ensurePolished()
+        self.mode.ensurePolished()
+        name_w = max(
+            self.name.minimumWidth(),
+            self.name.fontMetrics().horizontalAdvance(self._display_name),
+        )
+        mode_w = self.mode.fontMetrics().horizontalAdvance(self._mode_text)
+        width = 6 + 11 + self.avatar.width() + 7 * 2 + name_w + mode_w
+        if self._developer:
+            width += 7 + self.dev_badge.sizeHint().width()
+        return width
 
     def _sync_tooltip(self) -> None:
         lines = [f"{self._display_name} · {self._mode_text}"]
@@ -499,11 +517,14 @@ class MainWindow(QWidget):
         brand.addWidget(name)
         brand.addWidget(tag)
         layout.addLayout(brand)
-        layout.addSpacing(18)
+        # 品牌隐藏时这块间距要一起收起，否则窄窗口白白浪费 18px。
+        self._brand_gap = QSpacerItem(18, 0, QSizePolicy.Fixed, QSizePolicy.Minimum)
+        layout.addItem(self._brand_gap)
         self.brand_name = name
         self.brand_tag = tag
 
         self.nav_buttons: dict[str, NavButton] = {}
+        self._nav_gaps: list[QSpacerItem] = []
         nav_specs = [
             ("home", "启动", "play", "#E23A5E"),
             ("download", "游戏版本", "download", "#E8683F"),
@@ -520,7 +541,9 @@ class MainWindow(QWidget):
             button.clicked.connect(lambda _=False, k=key: self.switch_page(k))
             self.nav_buttons[key] = button
             layout.addWidget(button)
-            layout.addSpacing(2)
+            gap = QSpacerItem(2, 0, QSizePolicy.Fixed, QSizePolicy.Minimum)
+            layout.addItem(gap)
+            self._nav_gaps.append(gap)
 
         layout.addStretch(1)
         self.command_btn = icon_button(
@@ -697,6 +720,8 @@ class MainWindow(QWidget):
                 theme.stylesheet(name, palette_id, accent, surface, custom)
             )
         self._applied_theme_key = key
+        # 字体可能随主题变化，导航宽度要重新量。
+        self._nav_need_cache = None
         if style_only:
             # 只改面板不透明度时 QSS 已经重新应用，行控件不用重建。
             self.update()
@@ -706,6 +731,7 @@ class MainWindow(QWidget):
         refresh_themed_icons()
         self._update_nav(self.current_page)
         self._update_window_icons()
+        self._apply_titlebar_mode()
         if hasattr(self, "home_page"):
             self.home_page.refresh_versions()
         if hasattr(self, "download_page"):
@@ -783,23 +809,72 @@ class MainWindow(QWidget):
         if event.type() == QEvent.WindowStateChange and hasattr(self, "max_btn"):
             self._update_window_icons()
 
+    def _nav_need(self, level: int) -> int:
+        """指定内边距档位下，全部导航按钮加间距需要的总宽度。"""
+        cached = getattr(self, "_nav_need_cache", None)
+        if cached is None:
+            needs = []
+            for density in (0, 1, 2):
+                total = 0
+                for button in self.nav_buttons.values():
+                    button.set_density(density)
+                    total += button.sizeHint().width()
+                total += (2 if density < 2 else 0) * len(self.nav_buttons)
+                needs.append(total)
+            cached = tuple(needs)
+            self._nav_need_cache = cached
+        return cached[level]
+
     def _apply_titlebar_mode(self) -> None:
-        """窄窗口收缩品牌、账户与下载胶囊，保证导航标签不被裁切或重叠。"""
+        """按实测宽度挑选最宽松且能完整显示标签的顶栏组合。
+
+        窗口最窄（980px 逻辑宽）时，常规内边距装不下 9 个导航标签，
+        过去 Qt 会把按钮压到文字之外、标签被硬裁（如“游戏版本”只剩
+        “游戏版”）。这里逐级收起品牌、账户文字、下载胶囊和导航内边距，
+        每一级都先用实际 sizeHint 验证装得下，保证标签完整显示。
+        """
+        if not hasattr(self, "nav_buttons") or not self.nav_buttons:
+            return
         width = self.width()
-        show_brand = width >= 1180
-        full_account = width >= 1400
-        tight_nav = width < 1400
-        compact_download = width < 1500
-        if hasattr(self, "brand_name"):
-            self.brand_name.setVisible(show_brand)
-            self.brand_tag.setVisible(show_brand)
-        if hasattr(self, "account_chip"):
-            self.account_chip.set_compact(not full_account)
-        if hasattr(self, "download_chip"):
-            self.download_chip.set_compact(compact_download)
-        if hasattr(self, "nav_buttons"):
-            for button in self.nav_buttons.values():
-                button.set_tight(tight_nav)
+        brand_w = self.brand_name.minimumWidth()
+        left_base = 14 + 10 + 32 + 7
+        right_fixed = 32 + 4 + 32 + 4 + 8 + 10 + 3 * 34
+
+        def need(
+            brand: bool, full_account: bool, full_download: bool, level: int
+        ) -> int:
+            left = left_base + ((18 + brand_w) if brand else 0)
+            account = self.account_chip.full_width() if full_account else 47
+            download = 196 if full_download else 48
+            return left + right_fixed + download + account + self._nav_need(level)
+
+        # 从最宽松到最紧凑；下载胶囊展开按最大 196px 预留，任务进行中也不挤导航。
+        combos = (
+            (True, True, True, 0),
+            (True, True, False, 0),
+            (True, False, False, 0),
+            (True, False, False, 1),
+            (False, False, False, 1),
+            (False, False, False, 2),
+        )
+        chosen = combos[-1]
+        for combo in combos:
+            if width >= need(*combo):
+                chosen = combo
+                break
+        brand, full_account, full_download, level = chosen
+
+        self.brand_name.setVisible(brand)
+        self.brand_tag.setVisible(brand)
+        self._brand_gap.changeSize(18 if brand else 0, 0)
+        gap_size = 2 if level < 2 else 0
+        for gap in self._nav_gaps:
+            gap.changeSize(gap_size, 0)
+        for button in self.nav_buttons.values():
+            button.set_density(level)
+        self.account_chip.set_compact(not full_account)
+        self.download_chip.set_compact(not full_download)
+        self.titlebar.layout().invalidate()
 
     def paintEvent(self, event) -> None:
         super().paintEvent(event)

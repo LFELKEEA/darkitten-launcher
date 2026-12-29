@@ -184,6 +184,38 @@ def tiny(text: str = "") -> QLabel:
     return label
 
 
+class ElidedLabel(QLabel):
+    """按可用宽度省略文字的标签，窄栏里不会把字硬裁掉。"""
+
+    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._full_text = ""
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.setText(text)
+
+    def setText(self, text: str) -> None:
+        self._full_text = " ".join(str(text or "").split())
+        self._refresh()
+
+    def full_text(self) -> str:
+        return self._full_text
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._refresh()
+
+    def _refresh(self) -> None:
+        width = self.contentsRect().width()
+        if width <= 0:
+            QLabel.setText(self, self._full_text)
+            return
+        elided = self.fontMetrics().elidedText(
+            self._full_text, Qt.ElideRight, width
+        )
+        if QLabel.text(self) != elided:
+            QLabel.setText(self, elided)
+
+
 def hline() -> QFrame:
     line = QFrame()
     line.setObjectName("Divider")
@@ -208,19 +240,23 @@ class NavButton(QPushButton):
         self._icon_name = icon_name
         self._accent = accent
         self._active = False
-        self._tight = False
+        self._density = 0
         self.setCheckable(False)
         self.setCursor(Qt.PointingHandCursor)
         self.setFixedHeight(34)
         self.setIconSize(QSize(16, 16))
         self.set_active(False)
 
-    def set_tight(self, tight: bool) -> None:
-        """窄窗口收窄左右内边距，让全部导航标签仍能完整显示。"""
-        tight = bool(tight)
-        if tight == self._tight:
+    def set_density(self, level: int) -> None:
+        """切换左右内边距档位：0 常规、1 紧凑、2 最紧凑。
+
+        窗口窄到常规内边距装不下全部标签时逐级收窄，
+        保证标签始终按完整文字排版，而不是被按钮边界裁掉。
+        """
+        level = max(0, min(2, int(level)))
+        if level == self._density:
             return
-        self._tight = tight
+        self._density = level
         self._refresh_style()
 
     def set_active(self, active: bool) -> None:
@@ -234,7 +270,7 @@ class NavButton(QPushButton):
         self._refresh_style()
 
     def _refresh_style(self) -> None:
-        padding = "padding: 0 10px;" if self._tight else ""
+        padding = ("", "padding: 0 10px;", "padding: 0 6px;")[self._density]
         if self._active:
             tint = QColor(self._accent)
             self.setStyleSheet(
@@ -243,7 +279,7 @@ class NavButton(QPushButton):
                 f"QPushButton#Nav:hover {{ background: rgba({tint.red()},"
                 f"{tint.green()},{tint.blue()},46); color: {self._accent}; }}"
             )
-        elif self._tight:
+        elif padding:
             self.setStyleSheet(f"QPushButton#Nav {{ {padding} }}")
         else:
             self.setStyleSheet("")

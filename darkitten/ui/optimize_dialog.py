@@ -224,6 +224,7 @@ class OptimizeDialog(StyledDialog):
             ("60", "60"),
             ("120", "120"),
             ("144", "144"),
+            ("不限制", "unlimited"),
             ("自定义", "custom"),
         ):
             self.fps_tabs.add_item(text, value)
@@ -357,6 +358,7 @@ class OptimizeDialog(StyledDialog):
         config = self.main.config
         versions = self.main.versions
         target_fps = self._selected_fps()
+        unlimited_fps = self._unlimited_fps()
         preference = self.pref_tabs.current()
 
         def build():
@@ -374,6 +376,7 @@ class OptimizeDialog(StyledDialog):
                 target_fps=target_fps,
                 preference=preference,
                 mod_count=opt_plan.mod_count,
+                unlimited_fps=unlimited_fps,
             )
             return opt_plan, graphics_plan
 
@@ -569,6 +572,10 @@ class OptimizeDialog(StyledDialog):
             return int(value)
         return 0
 
+    def _unlimited_fps(self) -> bool:
+        """“不限制”要显式写入 maxFps=0，与“自动跟随档位”区分开。"""
+        return self.fps_tabs.current() == "unlimited"
+
     def _on_fps_changed(self, value: str) -> None:
         self.fps_spin.setVisible(value == "custom")
         self._reload_advice()
@@ -596,6 +603,7 @@ class OptimizeDialog(StyledDialog):
                 target_fps=self._selected_fps(),
                 preference=self.pref_tabs.current(),
                 mod_count=self._opt_plan.mod_count,
+                unlimited_fps=self._unlimited_fps(),
             )
         except Exception as exc:
             self.main.toast(str(exc), "error")
@@ -620,6 +628,7 @@ class OptimizeDialog(StyledDialog):
                 target_fps=self._selected_fps(),
                 preference=self.pref_tabs.current(),
                 mod_count=self._opt_plan.mod_count if self._opt_plan else None,
+                unlimited_fps=self._unlimited_fps(),
             )
         except Exception as exc:
             self.main.toast(str(exc), "error")

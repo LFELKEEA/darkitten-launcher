@@ -35,6 +35,7 @@ from ..dialogs import TextInputDialog
 from ..widgets import (
     Avatar,
     Card,
+    ElidedLabel,
     HeroArt,
     SegmentedControl,
     VersionRow,
@@ -119,10 +120,11 @@ class QuickAction(QFrame):
         self.setObjectName("SelectRow")
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.setCursor(Qt.PointingHandCursor)
-        self.setMinimumHeight(66)
-        layout = QHBoxLayout(self)
+        self.setMinimumHeight(84)
+        self.setToolTip(f"{title} · {subtitle}")
+        layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 9, 8, 9)
-        layout.setSpacing(8)
+        layout.setSpacing(2)
 
         icon_box = QLabel()
         icon_box.setFixedSize(30, 30)
@@ -134,21 +136,16 @@ class QuickAction(QFrame):
             "border-radius: 8px;"
         )
 
-        texts = QVBoxLayout()
-        texts.setSpacing(1)
-        name = QLabel(title)
+        name = ElidedLabel(title)
+        name.setAlignment(Qt.AlignCenter)
         name.setStyleSheet("font-weight: 700; font-size: 12px;")
-        sub = QLabel(subtitle)
+        sub = ElidedLabel(subtitle)
         sub.setObjectName("Tiny")
-        sub.setToolTip(subtitle)
-        for label in (name, sub):
-            label.setMinimumWidth(0)
-            label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        texts.addWidget(name)
-        texts.addWidget(sub)
+        sub.setAlignment(Qt.AlignCenter)
 
-        layout.addWidget(icon_box)
-        layout.addLayout(texts, 1)
+        layout.addWidget(icon_box, 0, Qt.AlignHCenter)
+        layout.addWidget(name)
+        layout.addWidget(sub)
         transparent_children(self)
 
     def mouseReleaseEvent(self, event) -> None:
@@ -434,46 +431,44 @@ class HomePage(QWidget):
     def _build_quick_card(self) -> QWidget:
         card = Card()
         layout = QVBoxLayout(card)
-        layout.setContentsMargins(18, 15, 18, 15)
-        layout.setSpacing(9)
+        layout.setContentsMargins(18, 14, 18, 14)
+        layout.setSpacing(6)
         title = QLabel("猫爪快捷方式")
         title.setObjectName("H2")
+        title.setToolTip(
+            "迁移、打包、补全和游戏目录在「猫窝档案」的版本行与右上角按钮里；"
+            "模组、联机和下载中心在顶部导航或标题栏。"
+        )
         layout.addWidget(title)
 
+        # 只保留别处没有的入口；迁移、打包、补全、游戏目录都在「猫窝档案」里，
+        # 模组、联机、下载中心各有主导航或标题栏按钮，重复放这里只会挤掉文字。
+        actions = [
+            ("paw", "桌宠", "LFELKEEA 桌面猫猫", "#C98A4B", self.main.open_pet_dialog),
+            ("cube", "恶魔小猫工坊", "写 Mod 与整合包", "#8B7CFF", self.main.open_mod_agent_dialog),
+            ("bolt", "游戏优化", "内存、画面与光影", "#E23A5E", lambda: self.main.open_optimize_dialog(self._selected)),
+            (
+                "download",
+                "后台预下载",
+                "空闲时补齐版本",
+                "#3FB3AA",
+                lambda: self.main.begin_prefetch(self._selected),
+            ),
+        ]
         grid = QHBoxLayout()
         grid.setSpacing(8)
         col1 = QVBoxLayout()
         col1.setSpacing(8)
         col2 = QVBoxLayout()
         col2.setSpacing(8)
-
-        actions = [
-            ("paw", "桌宠 LFELKEEA", "下载并召唤桌面猫猫", "#C98A4B", self.main.open_pet_dialog),
-            ("cube", "恶魔小猫工坊", "写 Fabric / NeoForge 模组", "#8B7CFF", self.main.open_mod_agent_dialog),
-            ("folder", "游戏目录", "打开游戏文件夹", "#E23A5E", self.main.open_game_dir),
-            ("package", "导入本地文件", "版本与 Mod", "#E8683F", self.main.open_local_import),
-            ("migrate", "版本迁移", "搬走存档与 Mod", "#3FB3AA", lambda: self.main.open_migration_dialog(self._selected)),
-            ("users", "好友与联机", "邀请卡直达房间", "#3FB3AA", self.main.open_social_dialog),
-            ("cube", "模组管理", "管理已装 Mod", "#B15BE0", lambda: self.main.switch_page("mods")),
-            ("download", "补全文件", "修复缺失依赖", "#C98A4B", self.main.complete_selected),
-            (
-                "download",
-                "后台预下载",
-                "空闲时提前补齐版本",
-                "#8B7CFF",
-                lambda: self.main.begin_prefetch(self._selected),
-            ),
-            ("bolt", "游戏优化", "内存、画面与优化 Mod", "#E23A5E", lambda: self.main.open_optimize_dialog(self._selected)),
-            ("download", "下载中心", "查看后台任务", "#3FB3AA", self.main.open_download_tasks),
-        ]
         for index, (icon_name, title_text, sub, accent, callback) in enumerate(actions):
             action = QuickAction(icon_name, title_text, sub, accent)
             action.clicked.connect(callback)
             (col1 if index % 2 == 0 else col2).addWidget(action)
-
         grid.addLayout(col1, 1)
         grid.addLayout(col2, 1)
-        layout.addLayout(grid, 1)
+        layout.addLayout(grid)
+        layout.addStretch(1)
         return card
 
     # ------------------------------------------------------------------

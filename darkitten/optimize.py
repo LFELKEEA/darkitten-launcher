@@ -913,6 +913,7 @@ def adjust_graphics_options(
     target_fps: int = 0,
     render_distance: int = 0,
     mc_version: str = "",
+    unlimited_fps: bool = False,
 ) -> dict[str, str]:
     options = dict(profile.options)
     base_distance = int(options.get("renderDistance") or 10)
@@ -926,7 +927,11 @@ def adjust_graphics_options(
             simulation = distance
         simulation = max(4, min(distance, simulation + (distance - base_distance)))
         options["simulationDistance"] = str(simulation)
-    if target_fps and int(target_fps) > 0:
+    if unlimited_fps:
+        # 0 是 Minecraft 表示“不限制”的写法，按用户要求明确写入，
+        # 不受画面档位自带上限（流畅 120 / 均衡 144）影响。
+        options["maxFps"] = "0"
+    elif target_fps and int(target_fps) > 0:
         options["maxFps"] = str(int(target_fps))
     return graphics_options_for_version(options, mc_version)
 
@@ -2210,6 +2215,7 @@ def build_graphics_plan(
     target_fps: int = 0,
     preference: str = "auto",
     mod_count: int | None = None,
+    unlimited_fps: bool = False,
 ) -> GraphicsPlan:
     context = resolve_context(version_id, versions, config)
     gpu_list = list(gpus if gpus is not None else detect_gpus())
@@ -2232,6 +2238,8 @@ def build_graphics_plan(
         target_fps=target_fps,
         preference=preference,
     )
+    if unlimited_fps:
+        advice = replace(advice, reasons=(*advice.reasons, "帧率不设上限"))
     recommended = advice.profile
     key = profile_key or recommended
     tier = gpu_tier(primary_gpu(gpu_list))
@@ -2250,6 +2258,7 @@ def build_graphics_plan(
             target_fps=target_fps,
             render_distance=distance,
             mc_version=context.mc_version,
+            unlimited_fps=unlimited_fps,
         ),
     )
     optifine = is_optifine_installed(context.mods_dir)

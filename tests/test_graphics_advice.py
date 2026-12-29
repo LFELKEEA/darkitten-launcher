@@ -199,6 +199,19 @@ class AdjustOptionsTests(unittest.TestCase):
         )
         self.assertEqual(options["maxFps"], "60")
 
+    def test_unlimited_fps_forces_zero_on_capped_profile(self) -> None:
+        # 流畅档默认上限 120，选择“不限制”后要明确写成 0。
+        options = adjust_graphics_options(
+            graphics_profile("performance"), unlimited_fps=True
+        )
+        self.assertEqual(options["maxFps"], "0")
+
+    def test_unlimited_fps_wins_over_numeric_target(self) -> None:
+        options = adjust_graphics_options(
+            graphics_profile("balanced"), target_fps=60, unlimited_fps=True
+        )
+        self.assertEqual(options["maxFps"], "0")
+
     def test_render_distance_adjusts_simulation(self) -> None:
         options = adjust_graphics_options(
             graphics_profile("balanced"), render_distance=8
@@ -332,6 +345,11 @@ class BuildGraphicsPlanTests(unittest.TestCase):
         self.assertEqual(plan.profile.key, "performance")
         self.assertEqual(plan.profile.options["maxFps"], "144")
         self.assertEqual(plan.profile.options["renderDistance"], "6")
+
+    def test_unlimited_fps_plan_writes_zero_and_explains(self) -> None:
+        plan = self._plan("performance", unlimited_fps=True)
+        self.assertEqual(plan.profile.options["maxFps"], "0")
+        self.assertIn("帧率不设上限", plan.advice.reasons)
 
     def test_shaders_are_detected_from_iris_config(self) -> None:
         path = self.root / "config" / "iris.properties"
