@@ -120,11 +120,11 @@ class QuickAction(QFrame):
         self.setObjectName("SelectRow")
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.setCursor(Qt.PointingHandCursor)
-        self.setMinimumHeight(84)
+        self.setMinimumHeight(66)
         self.setToolTip(f"{title} · {subtitle}")
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(8, 9, 8, 9)
-        layout.setSpacing(2)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(7, 8, 7, 8)
+        layout.setSpacing(7)
 
         icon_box = QLabel()
         icon_box.setFixedSize(30, 30)
@@ -136,16 +136,19 @@ class QuickAction(QFrame):
             "border-radius: 8px;"
         )
 
+        texts = QVBoxLayout()
+        texts.setSpacing(1)
         name = ElidedLabel(title)
-        name.setAlignment(Qt.AlignCenter)
         name.setStyleSheet("font-weight: 700; font-size: 12px;")
+        name.setToolTip(title)
         sub = ElidedLabel(subtitle)
         sub.setObjectName("Tiny")
-        sub.setAlignment(Qt.AlignCenter)
+        sub.setToolTip(subtitle)
+        texts.addWidget(name)
+        texts.addWidget(sub)
 
-        layout.addWidget(icon_box, 0, Qt.AlignHCenter)
-        layout.addWidget(name)
-        layout.addWidget(sub)
+        layout.addWidget(icon_box)
+        layout.addLayout(texts, 1)
         transparent_children(self)
 
     def mouseReleaseEvent(self, event) -> None:
@@ -431,8 +434,8 @@ class HomePage(QWidget):
     def _build_quick_card(self) -> QWidget:
         card = Card()
         layout = QVBoxLayout(card)
-        layout.setContentsMargins(18, 14, 18, 14)
-        layout.setSpacing(6)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(8)
         title = QLabel("猫爪快捷方式")
         title.setObjectName("H2")
         title.setToolTip(
@@ -444,8 +447,8 @@ class HomePage(QWidget):
         # 只保留别处没有的入口；迁移、打包、补全、游戏目录都在「猫窝档案」里，
         # 模组、联机、下载中心各有主导航或标题栏按钮，重复放这里只会挤掉文字。
         actions = [
-            ("paw", "桌宠", "LFELKEEA 桌面猫猫", "#C98A4B", self.main.open_pet_dialog),
-            ("cube", "恶魔小猫工坊", "写 Mod 与整合包", "#8B7CFF", self.main.open_mod_agent_dialog),
+            ("paw", "桌宠", "召唤桌面猫猫", "#C98A4B", self.main.open_pet_dialog),
+            ("cube", "恶魔小猫工坊", "Mod 与整合包", "#8B7CFF", self.main.open_mod_agent_dialog),
             ("bolt", "游戏优化", "内存、画面与光影", "#E23A5E", lambda: self.main.open_optimize_dialog(self._selected)),
             (
                 "download",
@@ -456,19 +459,18 @@ class HomePage(QWidget):
             ),
         ]
         grid = QHBoxLayout()
-        grid.setSpacing(8)
+        grid.setSpacing(6)
         col1 = QVBoxLayout()
-        col1.setSpacing(8)
+        col1.setSpacing(6)
         col2 = QVBoxLayout()
-        col2.setSpacing(8)
+        col2.setSpacing(6)
         for index, (icon_name, title_text, sub, accent, callback) in enumerate(actions):
             action = QuickAction(icon_name, title_text, sub, accent)
             action.clicked.connect(callback)
             (col1 if index % 2 == 0 else col2).addWidget(action)
         grid.addLayout(col1, 1)
         grid.addLayout(col2, 1)
-        layout.addLayout(grid)
-        layout.addStretch(1)
+        layout.addLayout(grid, 1)
         return card
 
     # ------------------------------------------------------------------
