@@ -144,11 +144,16 @@ class QuickAction(QFrame):
         sub = ElidedLabel(subtitle)
         sub.setObjectName("Tiny")
         sub.setToolTip(subtitle)
+        # 行高会被卡片拉伸，标题和说明保持单行固定高度并整体垂直居中，
+        # 否则两行文字会分别顶到上下边，看起来离得很远。
+        for label in (name, sub):
+            label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         texts.addWidget(name)
         texts.addWidget(sub)
 
         layout.addWidget(icon_box)
         layout.addLayout(texts, 1)
+        layout.setAlignment(texts, Qt.AlignVCenter)
         transparent_children(self)
 
     def mouseReleaseEvent(self, event) -> None:
@@ -200,7 +205,9 @@ class HomePage(QWidget):
         right = QVBoxLayout()
         right.setSpacing(16)
         right.addWidget(self._build_account_card())
-        right.addWidget(self._build_quick_card(), 1)
+        # 快捷卡片按内容高度收住，不再随窗口拉高，避免标题和说明被撑得很远。
+        right.addWidget(self._build_quick_card())
+        right.addStretch(1)
         wrapper = QWidget()
         wrapper.setLayout(right)
         wrapper.setFixedWidth(340)
