@@ -18,7 +18,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from darkitten import content_cache, net_tune  # noqa: E402
-from darkitten.curseforge_pack import import_curseforge_pack  # noqa: E402
+from darkitten.curseforge_pack import (  # noqa: E402
+    CurseForgePackError,
+    import_curseforge_pack,
+)
 
 
 def _reset_net() -> None:
@@ -189,6 +192,33 @@ class CurseForgePackImportTests(unittest.TestCase):
         self.assertEqual(result.downloaded_files, 1)
         self.assertEqual(len(calls), 1)
         self.assertEqual(target.read_bytes(), payload)
+
+    def test_cancel_stops_starting_new_metadata_tasks(self) -> None:
+        _build_pack(self.pack, list(range(1, 31)))
+        cancel = threading.Event()
+        started: list[int] = []
+        lock = threading.Lock()
+
+        def fetcher(project, file_id, **kwargs):
+            number = int(project)
+            with lock:
+                started.append(number)
+            # 第一批元数据返回前就取消：在途请求会结束，
+            # 但不应该继续把剩下的二十多个任务提交出去。
+            cancel.set()
+            time.sleep(0.05)
+            return _metadata(number, b"x")
+
+        def download(url, dest, **kwargs):
+            self.fail("取消后不应再开始下载")
+
+        with self.assertRaises(CurseForgePackError):
+            self._import(fetcher, download, cancel_event=cancel)
+
+        count = len(started)
+        self.assertLessEqual(count, 8)
+        time.sleep(0.2)
+        self.assertEqual(len(started), count)
 
     def test_existing_same_hash_is_skipped(self) -> None:
         _build_pack(self.pack, [1])

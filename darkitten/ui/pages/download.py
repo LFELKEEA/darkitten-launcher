@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import time
+
 from PySide6.QtCore import QTimer, Qt, Signal
 from PySide6.QtWidgets import (
     QFrame,
@@ -15,6 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from ...packs import PackError, unique_version_id
+from ...stage_timing import StageEtaTracker, estimate_remaining, format_eta
 from ...versions import VersionError, clone_version_folder
 from ...workers import ManifestWorker
 from .. import icons
@@ -121,6 +124,8 @@ class DownloadPage(QWidget):
         self._limit = 70
         self._worker: ManifestWorker | None = None
         self._loading = False
+        self._progress_samples: list[tuple[float, float]] = []
+        self._stage_eta = StageEtaTracker()
         self._build()
         self.main.versions_changed.connect(self._on_local_versions_changed)
         self.main.install_started.connect(self._on_install_started)
@@ -673,6 +678,9 @@ class DownloadPage(QWidget):
             self.progress_box.setVisible(True)
             self.progress.setValue(0)
             self.progress_text.setText("准备安装…")
+            self._progress_samples.clear()
+            self._stage_eta.reset()
+            self.speed_text.setText("")
             self.install_btn.setEnabled(False)
             self.duplicate_btn.setEnabled(False)
         self._update_cancel_button()
@@ -695,9 +703,47 @@ class DownloadPage(QWidget):
     def _on_install_progress(self, percent: int, message: str) -> None:
         self.progress.setValue(percent)
         self.progress_text.setText(message)
+        now = time.monotonic()
+        stage_before = self._stage_eta.stage
+        stage_note = self._stage_eta.describe(message, now=now)
+        if self._stage_eta.stage != stage_before:
+            # 新阶段的速度和上一阶段往往差一个数量级。把旧样本留给
+            # “总剩余”会算出跨阶段的斜率，宁可先清空并显示正在计算。
+            self._progress_samples.clear()
+        if (
+            self._progress_samples
+            and float(percent) + 0.01 < self._progress_samples[-1][1]
+        ):
+            # 进度回退（重试、重新校验）后旧样本同样不再可用。
+            self._progress_samples.clear()
+        self._progress_samples.append((now, float(percent)))
+        cutoff = now - 45.0
+        while self._progress_samples and self._progress_samples[0][0] < cutoff:
+            self._progress_samples.pop(0)
         worker = self.main.install_worker
+        speed = ""
+        average = ""
         if worker and worker.installer:
-            self.speed_text.setText(worker.installer.speed_text)
+            speed = worker.installer.speed_text
+            average = worker.installer.average_speed_text
+        parts: list[str] = []
+        if speed:
+            parts.append(f"当前 {speed}")
+        if average and average != speed:
+            parts.append(f"平均 {average}")
+        if stage_note:
+            parts.append(stage_note)
+        if 0 < percent < 100:
+            estimate = estimate_remaining(self._progress_samples, now=now)
+            if estimate is not None:
+                low, high = estimate
+                if high > low * 1.6 and high - low >= 5:
+                    parts.append(f"总剩余 {format_eta(low)} – {format_eta(high)}")
+                else:
+                    parts.append(f"总剩余 {format_eta((low + high) / 2)}")
+            elif len(self._progress_samples) >= 2:
+                parts.append("总剩余正在计算")
+        self.speed_text.setText(" · ".join(parts))
 
     def _on_task_log(self, line: str) -> None:
         if self.progress_box.isVisible():

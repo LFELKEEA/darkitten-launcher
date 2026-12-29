@@ -145,23 +145,59 @@ def should_use_safe_mode(version_id: str) -> bool:
     return crash_count(version_id) >= SAFE_MODE_THRESHOLD
 
 
-def clamp_memory(memory_mb: int) -> tuple[int, str]:
+_UNKNOWN_MEMORY = -1
+
+
+def _known_mb(value: int | None, probe: str) -> int:
+    """返回 MB 数；明确传 0 表示真实为零，探测失败用 -1 表示未知。"""
+    if value is not None:
+        try:
+            return max(0, int(value))
+        except (TypeError, ValueError):
+            return _UNKNOWN_MEMORY
+    try:
+        from . import optimize
+
+        detected = int(getattr(optimize, probe)() or 0)
+    except Exception:
+        detected = 0
+    return detected if detected > 0 else _UNKNOWN_MEMORY
+
+
+def clamp_memory(
+    memory_mb: int,
+    *,
+    total_mb: int | None = None,
+    available_mb: int | None = None,
+) -> tuple[int, str]:
     """把堆内存夹到本机实际可用范围内，返回（实际值，提示）。"""
     try:
         requested = max(512, int(memory_mb or 0))
     except (TypeError, ValueError):
         requested = 4096
-    total = 0
-    try:
-        from .optimize import system_memory_mb
-
-        total = int(system_memory_mb() or 0)
-    except Exception:
-        total = 0
-    if total <= 0:
-        return requested, ""
+    total = _known_mb(total_mb, "system_memory_mb")
+    available = _known_mb(available_mb, "available_memory_mb")
     # 给系统和其他程序留出余量；超过四分之三的设置很容易把整机拖进交换区。
-    ceiling = max(2048, int(total * 0.75) // 512 * 512)
+    ceiling: int | None = None
+    if total >= 0:
+        ceiling = (
+            512
+            if total == 0
+            else max(2048, int(total * 0.75) // 512 * 512)
+        )
+    if available >= 0:
+        # 当前可用内存已经扣掉了正在运行的程序；这里只允许用到其中的
+        # 四分之三，其余留给系统、浏览器与语音，避免游戏一开就进交换区。
+        available_ceiling = max(
+            512, int(available * 0.75) // 512 * 512
+        )
+        ceiling = (
+            available_ceiling
+            if ceiling is None
+            else min(ceiling, available_ceiling)
+        )
+    if ceiling is None:
+        return requested, ""
     if requested <= ceiling:
         return requested, ""
     note = (
@@ -177,7 +213,8 @@ def disk_warning(path: Path) -> str:
         free_mb = int(shutil.disk_usage(str(path)).free // (1024 * 1024))
     except Exception:
         return ""
-    if free_mb and free_mb < MIN_FREE_MB:
+    # free_mb 为 0 是磁盘写满的真实状态，不能当成“未知”跳过提示。
+    if free_mb < MIN_FREE_MB:
         return f"游戏所在磁盘只剩 {free_mb} MB，可能影响存档和更新"
     return ""
 

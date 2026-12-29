@@ -60,7 +60,7 @@ from ..developer import developer_mode, feedback_table_url, set_developer_mode
 from ..feedback import FeedbackListWorker
 from ..updater import restart_executable, schedule_apply
 from ..java import pick_java
-from .. import game_guard
+from .. import game_guard, game_perf
 from ..mod_repair import mark_repair_finished, mark_repair_launched
 from ..launch import (
     GameProcess,
@@ -364,6 +364,8 @@ class MainWindow(QWidget):
         self.update_state_text = "尚未检查更新"
         self.update_state_kind = "idle"
         self.download_center = DownloadCenter(self)
+        # 上次退出时没下完的单文件 Mod 任务恢复为暂停，等用户点继续。
+        self.download_center.restore_resume_tasks()
         self._download_tasks_dialog: DownloadTasksDialog | None = None
         self._migration_dialog = None
         self._feedback_reminder_worker: FeedbackListWorker | None = None
@@ -1272,6 +1274,11 @@ class MainWindow(QWidget):
         )
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        app = QApplication.instance()
+        if app is not None and bool(app.property("dkl_force_quit")):
+            # app.quit() 由重启/截图等程序化路径发起时，关闭事件是退出流程的
+            # 一部分，不能再弹“关闭到托盘”的选择框把退出拦住。
+            self._force_quit = True
         if self._force_quit:
             # 托盘菜单或更新器发起的退出，继续走下面的安全确认流程。
             if self._close_choice_dialog is not None:
@@ -2074,6 +2081,54 @@ class MainWindow(QWidget):
         self.log_panel.open_panel()
         self.log_btn.setText("收起日志")
 
+    def begin_prefetch(self, version_id: str = "") -> None:
+        """把缺失的版本文件加入后台预下载，空闲时才占用带宽。"""
+        version_id = version_id or self.selected_version
+        if not version_id:
+            self.toast("请先选择一个版本", "info")
+            return
+        if self.install_active:
+            self.toast("已有安装任务正在进行，请稍候", "info")
+            return
+        if self.launch_active:
+            self.toast("游戏正在启动，请稍候", "info")
+            return
+        if self.game_sessions:
+            self.toast("游戏正在运行，退出后再预下载", "info")
+            return
+        profile_id, _instance_id = self.launch_profile(version_id)
+        try:
+            resolve_version(self.config.game_path, profile_id)
+        except Exception as exc:
+            self.toast(f"无法读取版本：{exc}", "error")
+            return
+
+        def make_worker() -> InstallWorker:
+            return InstallWorker(
+                self.config.game_path,
+                profile_id,
+                source=self.config.download_source,
+                verify=True,
+                threads=self.config.download_threads,
+            )
+
+        worker = make_worker()
+        self.download_center.start_worker(
+            worker,
+            title=f"后台预下载 · {version_id}",
+            content_type="version-prefetch",
+            target=self.config.version_game_path(version_id),
+            source=self.config.download_source,
+            metadata={"version_id": version_id},
+            cancel_cb=worker.cancel,
+            restart=make_worker,
+            background=True,
+        )
+        self.log(f"已加入后台预下载：{version_id}（前台任务优先）")
+        self.toast(
+            "已加入后台预下载，前台下载或安装结束后空闲时开始", "info"
+        )
+
     def open_version_settings(self, version_id: str = "") -> None:
         version_id = version_id or self.selected_version
         if not version_id:
@@ -2171,6 +2226,23 @@ class MainWindow(QWidget):
         if content_type == "version-install":
             # 安装流程自己的 _on_install_finished 已经负责提示、刷新和回调，
             # 这里只让任务留在下载中心，避免重复弹出提示。
+            return
+        if content_type == "version-prefetch":
+            version_id = str(
+                getattr(task, "metadata", {}).get("version_id")
+                or getattr(task, "title", "")
+            )
+            if status == "success":
+                self.refresh_versions()
+                self.log(f"后台预下载完成：{version_id}")
+                self.toast(f"后台预下载完成：{version_id}", "success")
+            elif status == "cancelled":
+                self.log(f"后台预下载已取消：{version_id}")
+            else:
+                message = str(
+                    getattr(task, "error", "") or getattr(task, "message", "")
+                )
+                self.toast(f"后台预下载失败：{message}", "error")
             return
         if content_type == "loader-install":
             if bool(getattr(task, "metadata", {}).get("ui_handled")):
@@ -3688,6 +3760,34 @@ class MainWindow(QWidget):
                 mark_repair_finished(
                     self.config.mods_path(session.instance_id), code, runtime
                 )
+            except Exception:
+                pass
+        perf = dict(getattr(session.process, "perf", None) or {})
+        if perf:
+            try:
+                game_perf.record_session(
+                    session.instance_id,
+                    runtime=runtime,
+                    exit_code=code,
+                    peak_ram_mb=int(perf.get("peak_ram_mb") or 0),
+                    avg_cpu_percent=float(
+                        perf.get("avg_cpu_percent") or 0
+                    ),
+                    window_seconds=float(perf.get("window_seconds") or 0),
+                    samples=int(perf.get("samples") or 0),
+                )
+            except Exception:
+                pass
+            try:
+                detail = game_perf.format_perf(perf)
+            except Exception:
+                detail = ""
+            if detail:
+                self.log(f"{session.version} 本次性能：{detail}")
+            try:
+                line = game_perf.stats_line(session.instance_id)
+                if line:
+                    self.log(line)
             except Exception:
                 pass
         crash_count = 0

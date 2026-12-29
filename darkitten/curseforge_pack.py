@@ -6,7 +6,7 @@ import re
 import threading
 import time
 import zipfile
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
@@ -583,7 +583,10 @@ def import_curseforge_pack(
         combined_progress(message)
 
     def resolve(item: CurseForgeFile) -> dict[str, Any]:
-        check_cancel()
+        # 取消后不再发起新的元数据请求；已经在途的请求返回后
+        # 也不再进入下载队列。
+        if cancel.is_set() or files_cancel.is_set() or meta_stop.is_set():
+            raise DownloadCancelled()
         try:
             version = fetch_meta(
                 item.project_id, item.file_id, content_type="mod"
@@ -592,6 +595,8 @@ def import_curseforge_pack(
             raise CurseForgePackError(
                 f"读取 CurseForge 文件 {item.project_id}/{item.file_id} 失败：{exc}"
             ) from exc
+        if cancel.is_set() or files_cancel.is_set() or meta_stop.is_set():
+            raise DownloadCancelled()
         files = [
             entry
             for entry in version.get("files") or []
@@ -610,6 +615,8 @@ def import_curseforge_pack(
 
     files_result: dict[str, Any] = {}
     files_cancel = threading.Event()
+    meta_stop = threading.Event()
+    producer_box: dict[str, threading.Thread] = {}
     seen_dest: set[str] = set()
     finished_files = 0
     wave_size = max(2, min(8, connections))
@@ -671,7 +678,6 @@ def import_curseforge_pack(
         bytes_total = 0
         failures: list[str] = []
         wave: list[BatchDownload] = []
-        meta_stop = threading.Event()
 
         def flush_wave() -> None:
             nonlocal downloaded_local, finished_files
@@ -714,21 +720,60 @@ def import_curseforge_pack(
 
             def produce() -> None:
                 meta_times["start"] = time.perf_counter()
+                metadata_workers = min(8, max(2, int(threads)), len(info.files))
+                pool = ThreadPoolExecutor(max_workers=metadata_workers)
+                pending: set[Any] = set()
+                items = iter(info.files)
+
+                def stopped() -> bool:
+                    return (
+                        cancel.is_set()
+                        or files_cancel.is_set()
+                        or meta_stop.is_set()
+                    )
+
+                def submit_one() -> bool:
+                    # 完成一个才补一个，在途请求始终不超过工作线程数；
+                    # 取消时不会留下几十个排队任务继续跑。
+                    if stopped():
+                        return False
+                    for item in items:
+                        pending.add(pool.submit(resolve, item))
+                        return True
+                    return False
+
                 try:
-                    metadata_workers = min(8, max(2, int(threads)), len(info.files))
-                    with ThreadPoolExecutor(max_workers=metadata_workers) as pool:
-                        futures = [pool.submit(resolve, item) for item in info.files]
-                        for future in as_completed(futures):
-                            if files_cancel.is_set() or meta_stop.is_set():
+                    while len(pending) < metadata_workers:
+                        if stopped():
+                            raise DownloadCancelled()
+                        if not submit_one():
+                            break
+                    while pending:
+                        if stopped():
+                            raise DownloadCancelled()
+                        done, pending = wait(
+                            pending,
+                            timeout=0.2,
+                            return_when=FIRST_COMPLETED,
+                        )
+                        for future in done:
+                            if stopped():
                                 raise DownloadCancelled()
                             resolved_queue.put(("file", future.result()))
+                            if stopped():
+                                raise DownloadCancelled()
+                            submit_one()
                 except BaseException as exc:
                     resolved_queue.put(("error", exc))
                 finally:
+                    # 取消时不等待尚未开始的任务，生产者线程可以立即退出；
+                    # 已在途的少量请求会自行超时结束，不再扩大范围。
+                    pool.shutdown(wait=False, cancel_futures=True)
                     meta_times["finish"] = time.perf_counter()
                     resolved_queue.put(("done", None))
 
             producer = threading.Thread(target=produce, daemon=True)
+            producer_box["thread"] = producer
             producer.start()
             wave_since = 0.0
             while True:
@@ -791,6 +836,16 @@ def import_curseforge_pack(
     files_thread.start()
     watcher.start()
 
+    def join_background(cancel_downloads: bool) -> None:
+        if cancel_downloads:
+            files_cancel.set()
+        files_thread.join()
+        producer = producer_box.get("thread")
+        if producer is not None:
+            # 生产线程只负责调度；排队任务会被它自己取消，
+            # 这里等它退出，函数返回后不再发起新的元数据请求。
+            producer.join(timeout=5.0)
+
     inherits_from = ""
     try:
         if loader_kind:
@@ -822,28 +877,23 @@ def import_curseforge_pack(
             inherits_from = mc_version
     except BaseException:
         # 加载器安装失败或取消时先停掉并行下载，避免函数退出后
-        # 后台线程仍继续往版本目录里写文件。
-        files_cancel.set()
-        files_thread.join()
+        # 后台线程仍继续往版本目录里写文件、继续查询元数据。
+        join_background(True)
         raise
     timer.mark("加载器/原版安装")
 
     if inherits_from == version_id:
-        files_cancel.set()
-        files_thread.join()
+        join_background(True)
         raise CurseForgePackError("导入名称不能和加载器版本名称相同，请换一个名称")
     combined_progress("写入版本骨架…")
     try:
         _write_version_wrapper(game_dir, version_id, inherits_from)
     except BaseException:
-        files_cancel.set()
-        files_thread.join()
+        join_background(True)
         raise
     log(f"已创建版本 {version_id}，继承 {inherits_from}")
 
-    if cancel.is_set():
-        files_cancel.set()
-    files_thread.join()
+    join_background(cancel.is_set())
     if file_times["start"] and file_times["finish"] >= file_times["start"]:
         timer.add("文件传输(并行)", file_times["finish"] - file_times["start"])
     if meta_times["start"] and meta_times["finish"] >= meta_times["start"]:

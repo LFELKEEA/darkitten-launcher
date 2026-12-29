@@ -864,6 +864,9 @@ class PackExportWorker(QObject):
         options: PackOptions | None = None,
         isolated: bool = True,
         base_pack: Path | None = None,
+        repair_missing: bool = False,
+        source: str = "official",
+        threads: int = 8,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -875,6 +878,9 @@ class PackExportWorker(QObject):
         self.options = options or PackOptions()
         self.isolated = isolated
         self.base_pack = Path(base_pack) if base_pack else None
+        self.repair_missing = bool(repair_missing)
+        self.source = source
+        self.threads = max(1, min(64, int(threads)))
         self.cancel_event = threading.Event()
 
     def start(self) -> None:
@@ -885,6 +891,24 @@ class PackExportWorker(QObject):
 
     def _run(self) -> None:
         try:
+            if self.repair_missing:
+                self.progress.emit(1, "补齐完整离线所需文件…")
+                self.log_line.emit(
+                    "完整离线检查未通过，先补齐客户端、依赖库和资源文件…"
+                )
+                installer = Installer(
+                    self.game_dir,
+                    source=self.source,
+                    progress_cb=lambda p, m: self.progress.emit(p, m),
+                    log_cb=lambda m: self.log_line.emit(m),
+                    cancel_event=self.cancel_event,
+                    threads=self.threads,
+                )
+                installer.install(
+                    self.version_id,
+                    verify=False,
+                    check_assets=True,
+                )
             path = export_pack(
                 self.game_dir,
                 self.version_id,

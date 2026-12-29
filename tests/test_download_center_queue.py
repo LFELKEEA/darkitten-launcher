@@ -19,6 +19,7 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 from darkitten.ui.download_center import (  # noqa: E402
     DownloadCenter,
     TASK_CANCELLED,
+    TASK_ERROR,
     TASK_PAUSED,
     TASK_QUEUED,
     TASK_RUNNING,
@@ -71,7 +72,13 @@ class QueueTests(unittest.TestCase):
         self.workers.append(worker)
         return worker
 
-    def add(self, title: str, content_type: str = "modpack"):
+    def add(
+        self,
+        title: str,
+        content_type: str = "modpack",
+        *,
+        background: bool = False,
+    ):
         worker = self.make_worker()
         return self.center.start_worker(
             worker,
@@ -79,6 +86,7 @@ class QueueTests(unittest.TestCase):
             content_type=content_type,
             target=Path("C:/tmp/dkl-queue"),
             restart=self.make_worker,
+            background=background,
         )
 
     def test_heavy_tasks_wait_for_the_running_slot(self) -> None:
@@ -102,6 +110,35 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(first.status, TASK_PAUSED)
         self.assertEqual(second.status, TASK_RUNNING)
         self.assertEqual(self.workers[1].started, 1)
+
+    def test_start_failure_frees_slot_and_reports_error(self) -> None:
+        first = self.add("整合包 A")
+        failing_worker = self.make_worker()
+
+        def explode() -> None:
+            raise RuntimeError("线程创建失败")
+
+        failing_worker.start = explode
+        second = self.center.start_worker(
+            failing_worker,
+            title="整合包 B",
+            content_type="modpack",
+            target=Path("C:/tmp/dkl-queue"),
+            restart=self.make_worker,
+        )
+        third = self.add("整合包 C")
+        self.assertEqual(second.status, TASK_QUEUED)
+        self.assertEqual(third.status, TASK_QUEUED)
+
+        self.workers[0].finished.emit(True, "完成", "")
+        # 启动失败必须收尾成错误，不能让任务永远停在 RUNNING 占槽。
+        self.assertEqual(second.status, TASK_ERROR)
+        self.assertIn("无法启动任务", second.message)
+        self.assertIsNone(second.worker)
+        # 槽位应立刻释放，后面的任务继续启动。
+        self.assertEqual(third.status, TASK_RUNNING)
+        self.assertEqual(self.workers[-1].started, 1)
+        self.assertEqual(first.status, TASK_SUCCESS)
 
     def test_pause_keeps_progress_and_resume_rebuilds_worker(self) -> None:
         task = self.add("Mod 下载", content_type="mod")
@@ -146,6 +183,88 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(self.center.queue_index(second.id), 1)
         self.center.move_up(first.id)
         self.assertEqual(self.center.queue_index(third.id), 0)
+
+    def test_background_waits_for_idle_then_starts(self) -> None:
+        task = self.add(
+            "后台预下载", content_type="version-prefetch", background=True
+        )
+        self.assertEqual(task.status, TASK_QUEUED)
+        self.assertEqual(self.workers[0].started, 0)
+        self.center._background_ready_at = 0
+        self.center._pump()
+        self.assertEqual(task.status, TASK_RUNNING)
+        self.assertEqual(self.workers[0].started, 1)
+
+    def test_background_does_not_start_while_foreground_runs(self) -> None:
+        foreground = self.add("整合包 A")
+        background = self.add(
+            "后台预下载", content_type="version-prefetch", background=True
+        )
+        self.center._background_ready_at = 0
+        self.center._pump()
+        self.assertEqual(foreground.status, TASK_RUNNING)
+        self.assertEqual(background.status, TASK_QUEUED)
+        self.assertEqual(self.workers[1].started, 0)
+
+    def test_foreground_preempts_background_and_resumes_when_idle(self) -> None:
+        background = self.add(
+            "后台预下载", content_type="version-prefetch", background=True
+        )
+        self.center._background_ready_at = 0
+        self.center._pump()
+        self.assertEqual(background.status, TASK_RUNNING)
+        bg_worker = self.workers[0]
+
+        foreground = self.add("整合包 A")
+        self.assertTrue(background.pause_requested)
+        self.assertEqual(bg_worker.cancelled, 1)
+        self.assertEqual(foreground.status, TASK_QUEUED)
+
+        bg_worker.finished.emit(False, "下载已取消", "")
+        self.assertEqual(background.status, TASK_PAUSED)
+        self.assertTrue(background.auto_resume)
+        self.assertEqual(foreground.status, TASK_RUNNING)
+        self.assertEqual(self.workers[1].started, 1)
+
+        self.workers[1].finished.emit(True, "完成", "")
+        self.center._background_ready_at = 0
+        self.center._pump()
+        self.assertEqual(background.status, TASK_RUNNING)
+        self.assertEqual(self.workers[2].started, 1)
+        self.assertFalse(background.auto_resume)
+
+    def test_paused_background_resume_is_scheduled_without_extra_events(self) -> None:
+        """前台结束后空闲窗口未到，也要挂定时器把后台任务接回来。"""
+        background = self.add(
+            "后台预下载", content_type="version-prefetch", background=True
+        )
+        self.center._background_ready_at = 0
+        self.center._pump()
+        bg_worker = self.workers[0]
+
+        self.add("整合包 A")
+        bg_worker.finished.emit(False, "下载已取消", "")
+        self.assertEqual(background.status, TASK_PAUSED)
+        self.assertTrue(background.auto_resume)
+
+        self.workers[1].finished.emit(True, "完成", "")
+        self.assertTrue(self.center._background_timer.isActive())
+        self.center._background_timer.stop()
+        self.center._background_ready_at = 0
+        self.center._pump()
+        self.assertEqual(background.status, TASK_RUNNING)
+        self.assertEqual(self.workers[2].started, 1)
+
+    def test_paused_background_stays_paused_when_user_pauses(self) -> None:
+        task = self.add(
+            "后台预下载", content_type="version-prefetch", background=True
+        )
+        self.center._background_ready_at = 0
+        self.center._pump()
+        self.center.pause(task.id)
+        self.workers[0].finished.emit(False, "下载已取消", "")
+        self.assertEqual(task.status, TASK_PAUSED)
+        self.assertFalse(task.auto_resume)
 
 
 if __name__ == "__main__":

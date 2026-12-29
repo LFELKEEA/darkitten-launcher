@@ -216,6 +216,16 @@ def collect_game_context(
     except Exception:
         pass
 
+    # 本机记录的性能表现能给诊断提供线索（比如峰值内存长期贴着上限）。
+    try:
+        from . import game_perf
+
+        perf_line = game_perf.stats_line(version_id)
+        if perf_line:
+            issues.append("最近性能：" + perf_line)
+    except Exception:
+        pass
+
     return DiagnosisContext(
         kind="game",
         name=version_id or "当前游戏版本",

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import socket
+import sys
 import tempfile
 import threading
 import unittest
@@ -10,7 +11,11 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from darkitten import content_cache, lan_cache
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from darkitten import content_cache, lan_cache  # noqa: E402
 
 PAYLOAD = (b"darkitten-lan-cache-" * 20000)[: 300 * 1024]
 

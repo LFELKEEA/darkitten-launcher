@@ -13,6 +13,7 @@ from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from .config import APP_DIR
+from . import disk_tune
 from . import net_tune
 from .downloader import (
     DownloadCancelled,
@@ -301,6 +302,7 @@ class Installer:
         self._speed_mark_time = time.time()
         self._speed_mark_bytes = 0
         self._speed = 0.0
+        self._install_started = time.time()
         self._speed_lock = threading.Lock()
         self._progress_lock = threading.Lock()
 
@@ -380,7 +382,21 @@ class Installer:
             speed = self._speed
         if speed <= 0:
             return ""
-        if speed >= 1024 * 1024:
+        if speed / 1024 >= 1023.5:
+            return f"{speed / 1024 / 1024:.1f} MB/s"
+        return f"{speed / 1024:.0f} KB/s"
+
+    @property
+    def average_speed_text(self) -> str:
+        """本次安装从开始到现在的平均下载速度。"""
+        with self._speed_lock:
+            total = self._downloaded_bytes
+            started = self._install_started
+        elapsed = time.time() - started
+        if total <= 0 or elapsed < 2.0:
+            return ""
+        speed = total / elapsed
+        if speed / 1024 >= 1023.5:
             return f"{speed / 1024 / 1024:.1f} MB/s"
         return f"{speed / 1024:.0f} KB/s"
 
@@ -547,6 +563,12 @@ class Installer:
         verify: bool = False,
         check_assets: bool = True,
     ) -> None:
+        with self._speed_lock:
+            self._downloaded_bytes = 0
+            self._speed_mark_time = time.time()
+            self._speed_mark_bytes = 0
+            self._speed = 0.0
+            self._install_started = time.time()
         self._set_progress(1, "准备安装…")
         self.log(f"开始处理版本 {version_id}")
         self._resolve_source()
@@ -583,8 +605,7 @@ class Installer:
             )
 
         self._install_libraries(resolved, verify=verify)
-        self._install_natives(resolved)
-        self._install_assets(resolved, verify=verify)
+        self._install_runtime_stages(resolved, verify)
         self._install_logging(resolved, verify=verify)
 
         remaining = check_installation(
@@ -769,7 +790,28 @@ class Installer:
             )
         self._set_progress(self.STAGE_LIBS[1], "依赖库就绪")
 
-    def _install_natives(self, resolved: ResolvedVersion) -> None:
+    def _install_runtime_stages(
+        self, resolved: ResolvedVersion, verify: bool = False
+    ) -> None:
+        """运行库解压与资源下载并行：一个吃磁盘，一个吃网络。"""
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            natives_future = pool.submit(
+                self._install_natives, resolved, False
+            )
+            assets_future = pool.submit(
+                self._install_assets, resolved, verify
+            )
+            try:
+                natives_future.result()
+                assets_future.result()
+            except BaseException:
+                natives_future.cancel()
+                assets_future.cancel()
+                raise
+
+    def _install_natives(
+        self, resolved: ResolvedVersion, report_progress: bool = True
+    ) -> None:
         natives = active_natives(resolved)
         target = natives_dir(self.game_dir, resolved)
         target.mkdir(parents=True, exist_ok=True)
@@ -811,7 +853,10 @@ class Installer:
                             shutil.copyfileobj(src, out)
             except Exception as exc:
                 raise DownloadError(f"解压运行库失败：{exc}") from exc
-        self._set_progress(self.STAGE_LIBS[1], "运行库就绪")
+        if report_progress:
+            self._set_progress(self.STAGE_LIBS[1], "运行库就绪")
+        else:
+            self.log("运行库已解压")
 
     # ------------------------------------------------------------------
     # 资源文件
@@ -878,6 +923,15 @@ class Installer:
         completed = 0
         if specs:
             check_workers = net_tune.workers(min(16, max(4, self.threads * 2)))
+            check_bytes = (
+                sum(spec[1] for spec in specs) if verify else 0
+            )
+            check_workers = disk_tune.plan_hash_workers(
+                self.game_dir,
+                check_workers,
+                files=len(specs),
+                total_bytes=check_bytes,
+            )
             if check_workers > 1 and len(specs) >= 64:
                 chunks = [
                     specs[index::check_workers]

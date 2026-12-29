@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QFrame,
     QHBoxLayout,
@@ -9,10 +10,12 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
+from .. import game_perf
 from ..optimize import (
     GRAPHICS_PROFILES,
     build_graphics_plan,
@@ -23,6 +26,7 @@ from ..optimize import (
 )
 from ..workers import GraphicsWorker, OptimizeWorker, PlanWorker
 from .dialogs import ConfirmDialog, StyledDialog
+from .performance_dialog import PerformanceCompareDialog
 from .widgets import SegmentedControl, badge, colors, repolish
 
 
@@ -61,6 +65,20 @@ def _options_text(options: dict[str, str]) -> str:
     )
 
 
+def _screen_pixels() -> tuple[int, int]:
+    """按设备像素比还原主显示器物理分辨率。"""
+    app = QApplication.instance()
+    screen = app.primaryScreen() if app is not None else None
+    if screen is None:
+        return (0, 0)
+    size = screen.size()
+    ratio = float(screen.devicePixelRatio() or 1.0)
+    return (
+        int(round(size.width() * ratio)),
+        int(round(size.height() * ratio)),
+    )
+
+
 def _section() -> tuple[QFrame, QVBoxLayout]:
     box = QFrame()
     box.setObjectName("SoftCard")
@@ -91,6 +109,7 @@ class OptimizeDialog(StyledDialog):
         self._opt_plan = None
         self._graphics_plan = None
         self._closing = False
+        self._screen = _screen_pixels()
 
         intro = QLabel(
             "只调整当前游戏版本：写入推荐内存与 JVM 参数，安装适配加载器的优化 Mod，"
@@ -193,6 +212,56 @@ class OptimizeDialog(StyledDialog):
         profile_row.addStretch(1)
         graphics_layout.addLayout(profile_row)
 
+        fps_row = QHBoxLayout()
+        fps_row.setSpacing(8)
+        fps_caption = QLabel("目标帧率")
+        fps_caption.setStyleSheet("font-weight: 600;")
+        fps_row.addWidget(fps_caption)
+        self.fps_tabs = SegmentedControl()
+        for text, value in (
+            ("自动", "auto"),
+            ("30", "30"),
+            ("60", "60"),
+            ("120", "120"),
+            ("144", "144"),
+            ("自定义", "custom"),
+        ):
+            self.fps_tabs.add_item(text, value)
+        self.fps_tabs.changed.connect(self._on_fps_changed)
+        fps_row.addWidget(self.fps_tabs)
+        self.fps_spin = QSpinBox()
+        self.fps_spin.setRange(15, 480)
+        self.fps_spin.setValue(90)
+        self.fps_spin.setSuffix(" FPS")
+        self.fps_spin.setFixedWidth(96)
+        self.fps_spin.setVisible(False)
+        self.fps_spin.valueChanged.connect(self._on_fps_value)
+        fps_row.addWidget(self.fps_spin)
+        fps_row.addStretch(1)
+        graphics_layout.addLayout(fps_row)
+
+        pref_row = QHBoxLayout()
+        pref_row.setSpacing(8)
+        pref_caption = QLabel("调节偏好")
+        pref_caption.setStyleSheet("font-weight: 600;")
+        pref_row.addWidget(pref_caption)
+        self.pref_tabs = SegmentedControl()
+        for text, value in (
+            ("自动", "auto"),
+            ("画质优先", "quality"),
+            ("流畅优先", "smooth"),
+        ):
+            self.pref_tabs.add_item(text, value)
+        self.pref_tabs.changed.connect(self._on_preference_changed)
+        pref_row.addWidget(self.pref_tabs)
+        pref_row.addStretch(1)
+        graphics_layout.addLayout(pref_row)
+
+        self.advice_label = QLabel("")
+        self.advice_label.setObjectName("Tiny")
+        self.advice_label.setWordWrap(True)
+        graphics_layout.addWidget(self.advice_label)
+
         self.graphics_detail = QLabel("")
         self.graphics_detail.setObjectName("Tiny")
         self.graphics_detail.setWordWrap(True)
@@ -253,6 +322,7 @@ class OptimizeDialog(StyledDialog):
         self.body.addWidget(self.progress_box)
 
         self.add_button("打开版本目录", "Secondary", self._open_folder)
+        self.add_button("性能对比", "Secondary", self._show_performance)
         self.restore_btn = self.add_button("撤销优化", "Secondary", self._restore)
         self.close_btn = self.add_button("关闭", "Secondary", self.reject)
 
@@ -286,6 +356,8 @@ class OptimizeDialog(StyledDialog):
         version_id = self.version_id
         config = self.main.config
         versions = self.main.versions
+        target_fps = self._selected_fps()
+        preference = self.pref_tabs.current()
 
         def build():
             # 硬件探测（PowerShell）和目录扫描都放在后台线程里做，
@@ -297,6 +369,11 @@ class OptimizeDialog(StyledDialog):
                 versions,
                 profile_key,
                 gpus=opt_plan.gpus,
+                total_ram_mb=opt_plan.total_ram_mb,
+                screen=self._screen,
+                target_fps=target_fps,
+                preference=preference,
+                mod_count=opt_plan.mod_count,
             )
             return opt_plan, graphics_plan
 
@@ -361,9 +438,13 @@ class OptimizeDialog(StyledDialog):
         )
 
     def _update_hardware(self, plan) -> None:
+        memory = f"系统内存 {_human_mb(plan.total_ram_mb)}"
+        if getattr(plan, "available_ram_mb", 0):
+            memory += f"（可用 {_human_mb(plan.available_ram_mb)}）"
+        java = f" · Java {plan.java_major}" if getattr(plan, "java_major", 0) else ""
         self.hardware_label.setText(
-            f"系统内存 {_human_mb(plan.total_ram_mb)} · 显卡 {_gpu_text(plan.gpus)}\n"
-            f"加载器 {plan.loader_label} · Minecraft {plan.mc_version} · "
+            f"{memory} · 显卡 {_gpu_text(plan.gpus)}\n"
+            f"加载器 {plan.loader_label} · Minecraft {plan.mc_version}{java} · "
             f"已装 Mod {plan.mod_count} 个"
         )
 
@@ -416,10 +497,22 @@ class OptimizeDialog(StyledDialog):
             "",
         )
         recommend = graphics_profile(plan.recommended_profile)
-        self.graphics_recommend.setText(f"按显卡推荐：{recommend.title}")
-        self.graphics_detail.setText(
-            f"{profile.title} · {profile_note}\n{_options_text(plan.current_options)}"
-        )
+        self.graphics_recommend.setText(f"按硬件推荐：{recommend.title}")
+        advice = getattr(plan, "advice", None)
+        if advice is not None:
+            lines: list[str] = []
+            if advice.reasons:
+                lines.append("依据：" + " · ".join(advice.reasons))
+            if advice.unavailable:
+                lines.append(" · ".join(advice.unavailable))
+            self.advice_label.setText("\n".join(lines))
+        else:
+            self.advice_label.setText("")
+        detail = f"{profile.title} · {profile_note}"
+        fps = plan.profile.options.get("maxFps", "0")
+        detail += f" · 渲染距离 {plan.profile.options.get('renderDistance', '默认')}"
+        detail += " · 帧率上限 " + ("无限制" if fps in ("0", "") else fps)
+        self.graphics_detail.setText(f"{detail}\n{_options_text(plan.current_options)}")
         iris_installed = plan.iris_installed
         self.iris_box.setEnabled(bool(plan.can_install_iris and not iris_installed))
         if iris_installed:
@@ -468,6 +561,50 @@ class OptimizeDialog(StyledDialog):
         self.restore_btn.setVisible(active)
 
     # ------------------------------------------------------------------
+    def _selected_fps(self) -> int:
+        value = self.fps_tabs.current()
+        if value == "custom":
+            return int(self.fps_spin.value())
+        if value and value.isdigit():
+            return int(value)
+        return 0
+
+    def _on_fps_changed(self, value: str) -> None:
+        self.fps_spin.setVisible(value == "custom")
+        self._reload_advice()
+
+    def _on_fps_value(self, _value: int) -> None:
+        if self.fps_tabs.current() == "custom":
+            self._reload_advice()
+
+    def _on_preference_changed(self, _value: str) -> None:
+        self._reload_advice()
+
+    def _reload_advice(self) -> None:
+        """目标帧率或偏好变化后，按新条件重新推荐并切换档位。"""
+        if self._worker is not None or self._opt_plan is None:
+            return
+        try:
+            plan = build_graphics_plan(
+                self.version_id,
+                self.main.config,
+                self.main.versions,
+                "",
+                gpus=self._opt_plan.gpus,
+                total_ram_mb=self._opt_plan.total_ram_mb,
+                screen=self._screen,
+                target_fps=self._selected_fps(),
+                preference=self.pref_tabs.current(),
+                mod_count=self._opt_plan.mod_count,
+            )
+        except Exception as exc:
+            self.main.toast(str(exc), "error")
+            return
+        self._graphics_plan = plan
+        self.profile_tabs.set_value(plan.profile.key)
+        self._update_graphics(plan)
+        self.adjustSize()
+
     def _on_profile_changed(self, key: str) -> None:
         if self._worker is not None:
             return
@@ -478,6 +615,11 @@ class OptimizeDialog(StyledDialog):
                 self.main.versions,
                 key,
                 gpus=self._opt_plan.gpus if self._opt_plan else None,
+                total_ram_mb=self._opt_plan.total_ram_mb if self._opt_plan else None,
+                screen=self._screen,
+                target_fps=self._selected_fps(),
+                preference=self.pref_tabs.current(),
+                mod_count=self._opt_plan.mod_count if self._opt_plan else None,
             )
         except Exception as exc:
             self.main.toast(str(exc), "error")
@@ -559,6 +701,9 @@ class OptimizeDialog(StyledDialog):
         ):
             box.setEnabled(not busy and self._box_available(box))
         self.profile_tabs.setEnabled(not busy)
+        self.fps_tabs.setEnabled(not busy)
+        self.fps_spin.setEnabled(not busy)
+        self.pref_tabs.setEnabled(not busy)
         self.restore_btn.setEnabled(not busy)
         self.close_btn.setEnabled(not busy)
         self.optimize_btn.setEnabled(not busy or self._worker_kind == "performance")
@@ -635,6 +780,15 @@ class OptimizeDialog(StyledDialog):
         )
         if errors:
             text += "\n" + "\n".join(f"· {item}" for item in errors)
+        if not cancelled:
+            try:
+                game_perf.note_optimization(
+                    self.version_id,
+                    kind="performance",
+                    summary="、".join(parts),
+                )
+            except Exception:
+                pass
         self._finish_success(text, errors)
         self.main.toast(message, "success" if not errors else "warning")
 
@@ -662,6 +816,15 @@ class OptimizeDialog(StyledDialog):
         text = "画面升级完成" + (f"：{'、'.join(parts)}" if parts else "")
         if errors:
             text += "\n" + "\n".join(f"· {item}" for item in errors)
+        if not bool(getattr(result, "cancelled", False)):
+            try:
+                game_perf.note_optimization(
+                    self.version_id,
+                    kind="graphics",
+                    summary="、".join(parts),
+                )
+            except Exception:
+                pass
         self._finish_success(text, errors)
         self.main.toast(message, "success" if not errors else "warning")
 
@@ -733,6 +896,12 @@ class OptimizeDialog(StyledDialog):
 
     def _open_folder(self) -> None:
         self.main.open_path(self.main.config.version_game_path(self.version_id))
+
+    def _show_performance(self) -> None:
+        if not self.version_id:
+            self.main.toast("先选择一个游戏版本", "info")
+            return
+        PerformanceCompareDialog(self.main, self.version_id).exec()
 
     # ------------------------------------------------------------------
     def reject(self) -> None:

@@ -173,6 +173,14 @@ class AdaptTests(unittest.TestCase):
         net_tune.note_success()
         self.assertEqual(net_tune.current().level, "normal")
 
+    def test_failures_cannot_lift_offline_to_weak(self) -> None:
+        # 降档路径的下限是 weak，但不能把已经是 offline 的档位反向上调。
+        _reset("offline")
+        for _ in range(16):
+            net_tune.note_failure()
+        self.assertEqual(net_tune.current().level, "offline")
+        self.assertTrue(net_tune.prefer_cache())
+
     def test_auto_profile_uses_short_ttl(self) -> None:
         _reset("fast")
         for _ in range(8):

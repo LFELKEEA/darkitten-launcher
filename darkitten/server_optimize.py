@@ -8,6 +8,7 @@ Paper / Spigot 插件服务端不加载 Mod，只调整内存与 JVM 参数。
 from __future__ import annotations
 
 import json
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -25,6 +26,7 @@ from .optimize import (
     install_optimization_mods,
     mc_in_range,
     system_memory_mb,
+    system_memory_status,
 )
 from .servers import SERVER_NAMES, ServerInfo, addons_dir, save_server
 
@@ -182,7 +184,11 @@ def server_catalog_for(kind: str, mc_version: str = "") -> tuple[OptimizationMod
 
 
 def recommend_server_memory_mb(
-    total_ram_mb: int, kind: str = "", addon_count: int = 0
+    total_ram_mb: int,
+    kind: str = "",
+    addon_count: int = 0,
+    *,
+    available_ram_mb: int = 0,
 ) -> int:
     """服务端要同时给系统、客户端和其它程序留余量，比例比客户端更保守。"""
     total = max(2048, int(total_ram_mb or 8192))
@@ -194,6 +200,11 @@ def recommend_server_memory_mb(
         budget = int(total * 0.40)
     else:
         budget = int(total * 0.35)
+    available = int(available_ram_mb or 0)
+    if available > 0:
+        # 服务端往往与客户端同时运行，可用内存里再留 2 GB 给系统与客户端。
+        available_budget = max(1024, available - 2048)
+        budget = min(budget, available_budget)
     if str(kind or "").strip().lower() in ("paper", "spigot"):
         base = 2048
         bonus = min(2048, (max(0, int(addon_count)) // 40) * 512)
@@ -201,7 +212,7 @@ def recommend_server_memory_mb(
         base = 3072
         bonus = min(4096, (max(0, int(addon_count)) // 20) * 512)
     target = min(base + bonus, budget, 16384)
-    target = int(round(target / 512.0) * 512)
+    target = int(target / 512.0) * 512
     return max(1024, min(target, total - 1024))
 
 
@@ -258,6 +269,7 @@ class ServerOptimizePlan:
     recommended_memory_mb: int
     current_jvm_args: str
     recommended_jvm_args: str
+    available_ram_mb: int = 0
 
     @property
     def type_name(self) -> str:
@@ -277,6 +289,7 @@ def build_server_plan(
     *,
     total_ram_mb: int | None = None,
     running: bool | None = None,
+    available_ram_mb: int | None = None,
 ) -> ServerOptimizePlan:
     directory = addons_dir(info)
     catalog = server_catalog_for(info.kind, info.mc_version)
@@ -296,7 +309,18 @@ def build_server_plan(
     if info.kind == "forge" and missing:
         warnings.append("Forge 可用的服务端优化 Mod 较少，会按实际适配版本安装。")
 
-    total = int(total_ram_mb or system_memory_mb())
+    detected_total, detected_available = system_memory_status()
+    total = int(total_ram_mb) if total_ram_mb is not None else detected_total
+    if available_ram_mb is not None:
+        available = max(0, int(available_ram_mb))
+    elif total_ram_mb is not None:
+        available = 0
+    else:
+        available = detected_available
+    if available and available < max(2048, int(total * 0.25)):
+        warnings.append(
+            f"当前可用内存只有 {available} MB，推荐值已按可用内存收紧。"
+        )
     return ServerOptimizePlan(
         info=info,
         total_ram_mb=total,
@@ -307,10 +331,14 @@ def build_server_plan(
         warnings=list(dict.fromkeys(warnings)),
         current_memory_mb=int(info.memory_mb or 0),
         recommended_memory_mb=recommend_server_memory_mb(
-            total, info.kind, addon_count
+            total,
+            info.kind,
+            addon_count,
+            available_ram_mb=available,
         ),
         current_jvm_args=str(info.jvm_args or ""),
         recommended_jvm_args=SERVER_JVM_ARGS,
+        available_ram_mb=available,
     )
 
 
@@ -383,6 +411,9 @@ def apply_server_optimization(
     settings_applied = False
     if apply_memory or apply_jvm:
         _snapshot_settings(state, info)
+        # 先把回滚快照落盘，再改服务端设置：如果设置已经保存而快照
+        # 还只在内存里就退出，恢复时找不到原始内存/JVM 参数。
+        _save_state(directory, state)
     if apply_memory:
         progress(
             2,
@@ -403,11 +434,37 @@ def apply_server_optimization(
     missing = list(plan.missing) if install_mods and not info.is_plugin_server else []
     if missing:
         context = server_context(info)
+        state_lock = threading.Lock()
+
+        def record_installed(item: InstalledOptimization) -> None:
+            # 并行安装时每完成一个就落盘一次，取消或崩溃后
+            # 已经装好的文件仍然出现在恢复记录里。
+            with state_lock:
+                state.setdefault("installed", []).append(
+                    {
+                        "kind": item.kind,
+                        "slug": item.slug,
+                        "title": item.title,
+                        "filename": item.filename,
+                        "sha1": item.sha1,
+                        "version_id": item.version_id,
+                        "project_id": item.project_id,
+                    }
+                )
+                state["installed"] = _dedupe_installed(state["installed"])
+                state["updated_at"] = time.time()
+                try:
+                    _save_state(directory, state)
+                except Exception:
+                    # 单次增量落盘失败不打断安装，结束时还会整体保存。
+                    pass
+
         installer = _ModInstaller(
             context,
             threads=threads,
             cancel_event=cancel_event,
             progress_cb=None,
+            on_installed=record_installed,
         )
         install_optimization_mods(
             installer,
@@ -422,19 +479,20 @@ def apply_server_optimization(
         result.installed = list(installer.installed)
         result.errors = list(installer.errors)
         if installer.installed:
-            state.setdefault("installed", []).extend(
-                {
-                    "kind": item.kind,
-                    "slug": item.slug,
-                    "title": item.title,
-                    "filename": item.filename,
-                    "sha1": item.sha1,
-                    "version_id": item.version_id,
-                    "project_id": item.project_id,
-                }
-                for item in installer.installed
-            )
-            state["installed"] = _dedupe_installed(state["installed"])
+            with state_lock:
+                state.setdefault("installed", []).extend(
+                    {
+                        "kind": item.kind,
+                        "slug": item.slug,
+                        "title": item.title,
+                        "filename": item.filename,
+                        "sha1": item.sha1,
+                        "version_id": item.version_id,
+                        "project_id": item.project_id,
+                    }
+                    for item in installer.installed
+                )
+                state["installed"] = _dedupe_installed(state["installed"])
     elif install_mods and info.is_plugin_server:
         progress(100, "插件服务端无需安装 Mod")
 

@@ -20,6 +20,7 @@ from darkitten.ui.download_center import (  # noqa: E402
     DownloadCenter,
     DownloadTask,
     DownloadTaskRow,
+    DownloadTasksDialog,
     TopDownloadChip,
     TASK_RUNNING,
     TASK_SUCCESS,
@@ -168,6 +169,32 @@ class DownloadCenterThrottleTests(unittest.TestCase):
         self.assertEqual(progressed, [10, 20, 30, 40])
         self.assertEqual(len(notified), 2)
         self.assertEqual(task.progress, 40)
+
+
+class DownloadTasksStatsTextTests(unittest.TestCase):
+    def test_traffic_text_shows_savings_and_hit_rate(self) -> None:
+        text = DownloadTasksDialog._traffic_text(
+            {
+                "download_bytes": 320 * 1024 * 1024,
+                "download_files": 12,
+                "cache_bytes": 1024 * 1024 * 1024,
+                "lan_bytes": 0,
+                "local_bytes": 0,
+                "retries": 2,
+                "hit_rate": 0.7619,
+                "cache_hit_rate": 0.5,
+            }
+        )
+        self.assertIn("本次下载 320.0 MB（12 个文件）", text)
+        self.assertIn("缓存复用 1.0 GB", text)
+        self.assertIn("节省比例 76%", text)
+        self.assertIn("命中率 50%", text)
+        self.assertIn("重试 2 次", text)
+        self.assertNotIn("局域网复用", text)
+
+    def test_traffic_text_idle(self) -> None:
+        text = DownloadTasksDialog._traffic_text({})
+        self.assertIn("还没有联网下载", text)
 
 
 if __name__ == "__main__":

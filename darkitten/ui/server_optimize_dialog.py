@@ -259,8 +259,11 @@ class ServerOptimizeDialog(StyledDialog):
     def _update_hardware(self, plan) -> None:
         label = "插件" if plan.is_plugin_server else "Mod"
         running = "运行中" if plan.running else "已停止"
+        memory = f"系统内存 {_human_mb(plan.total_ram_mb)}"
+        if getattr(plan, "available_ram_mb", 0):
+            memory += f"（可用 {_human_mb(plan.available_ram_mb)}）"
         self.hardware_label.setText(
-            f"系统内存 {_human_mb(plan.total_ram_mb)} · "
+            f"{memory} · "
             f"{plan.type_name} · Minecraft {plan.mc_version or '未知版本'}\n"
             f"已装{label} {plan.addon_count} 个 · 服务端状态：{running}"
         )

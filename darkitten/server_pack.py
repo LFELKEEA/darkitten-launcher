@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import threading
 import zipfile
 from dataclasses import asdict, dataclass, field
@@ -443,9 +444,14 @@ def export_server(
                     archive.write(path, f"{root_name}/{relative.as_posix()}")
                     done += size
                     percent = 5 + int(90 * done / max(1, total_bytes))
-                    progress(percent, f"打包 {relative.as_posix()}")
-            if destination.exists():
-                destination.unlink()
+                    stage = min(100, int(100 * done / max(1, total_bytes)))
+                    # 阶段百分比放在文件名前：文件名里可能出现“50%”，
+                    # 不能让 ETA 解析先读到文件名的百分号。
+                    progress(
+                        percent, f"打包（{stage}%） {relative.as_posix()}"
+                    )
+            # 同目录直接替换；替换失败时旧 ZIP 仍然可用。
+            # 先删旧文件会让一次失败的覆盖连带丢掉上一版备份。
             os.replace(temp, destination)
         except ServerPackCancelled:
             try:
@@ -483,7 +489,8 @@ def export_server(
             shutil.copy2(path, dest)
             done += size
             percent = 5 + int(90 * done / max(1, total_bytes))
-            progress(percent, f"复制 {relative.as_posix()}")
+            stage = min(100, int(100 * done / max(1, total_bytes)))
+            progress(percent, f"复制（{stage}%） {relative.as_posix()}")
         _write_metadata(temp, info, root_name, len(files), total_bytes, worlds, players)
         if destination.exists():
             destination.rmdir()
@@ -882,9 +889,10 @@ def _copy_folder(
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, destination)
         done += size
+        stage = min(100, int(100 * done / max(1, total_bytes)))
         progress(
             5 + int(85 * done / max(1, total_bytes)),
-            f"导入 {relative.as_posix()}",
+            f"导入（{stage}%） {relative.as_posix()}",
         )
 
 
@@ -919,9 +927,10 @@ def _extract_zip(
         with zf.open(item) as source, destination.open("wb") as target:
             shutil.copyfileobj(source, target, 1024 * 1024)
         done += max(0, int(item.file_size))
+        stage = min(100, int(100 * done / max(1, total_bytes)))
         progress(
             5 + int(85 * done / max(1, total_bytes)),
-            f"解压 {relative}",
+            f"解压（{stage}%） {relative}",
         )
 
 
@@ -1020,9 +1029,13 @@ def import_server_pack(
     progress = progress_cb or (lambda _p, _m: None)
     log = log_cb or (lambda _m: None)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    staging = dest_root / f".import-{stamp}-{os.getpid()}"
-    if staging.exists():
-        shutil.rmtree(staging, ignore_errors=True)
+    # 每次导入用独立目录：同一秒内的两次导入如果共用暂存目录，
+    # 后一次会先清空前一次的内容，失败清理时也会互删。
+    staging = Path(
+        tempfile.mkdtemp(
+            prefix=f".import-{stamp}-{os.getpid()}-", dir=dest_root
+        )
+    )
 
     progress(1, "检查服务端包…")
     try:

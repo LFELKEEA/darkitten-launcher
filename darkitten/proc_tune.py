@@ -19,7 +19,9 @@ from __future__ import annotations
 
 import ctypes
 import sys
+import time
 from ctypes import wintypes
+from typing import Callable
 
 SUPPORTED = sys.platform == "win32"
 
@@ -78,7 +80,12 @@ def _set_priority(handle, priority_class: int) -> bool:
 
 
 def set_background(pid: int) -> bool:
-    """游戏不在前台时让出 CPU 与磁盘优先级，返回是否至少成功一项。"""
+    """游戏不在前台时让出 CPU 与磁盘优先级。
+
+    返回值只表示 **CPU 优先级** 是否真的改成功。IO 优先级是附加项，
+    它成功而 CPU 设置失败时不能当作已切到后台，否则状态机会误以为
+    已经离开 HIGH，实际进程还占着高优先级。
+    """
     if not SUPPORTED or not pid:
         return False
     handle = _open_process(pid, PROCESS_QUERY_INFORMATION | PROCESS_SET_INFORMATION)
@@ -86,8 +93,7 @@ def set_background(pid: int) -> bool:
         return False
     try:
         changed = _set_priority(handle, BELOW_NORMAL_PRIORITY_CLASS)
-        if _set_io_priority(handle, IO_PRIORITY_LOW):
-            changed = True
+        _set_io_priority(handle, IO_PRIORITY_LOW)
         return changed
     finally:
         _close(handle)
@@ -101,8 +107,7 @@ def _apply_priority(pid: int, priority_class: int) -> bool:
         return False
     try:
         changed = _set_priority(handle, priority_class)
-        if _set_io_priority(handle, IO_PRIORITY_NORMAL):
-            changed = True
+        _set_io_priority(handle, IO_PRIORITY_NORMAL)
         return changed
     finally:
         _close(handle)
@@ -209,3 +214,150 @@ def is_hung(pid: int, window: int = 0) -> bool:
         return bool(user32.IsHungAppWindow(wintypes.HWND(int(window))))
     except Exception:
         return False
+
+
+class PriorityPolicy:
+    """游戏进程优先级的纯状态机，便于离线测试。
+
+    规则：
+    - 自动优化：窗口连续多次未响应时临时提到 HIGH，最多保持
+      ``boost_max_seconds`` 秒；恢复响应或到达上限后回到基础档。
+    - 后台优化：游戏切到后台降到 BELOW_NORMAL + Low IO，切回前台恢复。
+    - 两者叠加时，切后台必须先离开 HIGH；后台优化关闭时也回到基础档，
+      不能把 HIGH 留在后台进程上。
+    - 任何一次设置失败都不改状态，下一次 tick 继续重试；只有确认 CPU
+      优先级已经降下来才清除 ``boosted`` / ``background``。
+
+    ``apply_*`` 都返回 bool，表示 CPU 优先级是否设置成功。窗口是否
+    未响应只作为辅助信号，不做 FPS 推断。
+    """
+
+    def __init__(
+        self,
+        *,
+        auto_optimize: bool,
+        background_tune: bool,
+        apply_above: Callable[[], bool],
+        apply_normal: Callable[[], bool],
+        apply_high: Callable[[], bool],
+        apply_background: Callable[[], bool],
+        clock: Callable[[], float] = time.monotonic,
+        boost_max_seconds: float = 30.0,
+        boost_cooldown_seconds: float = 60.0,
+        hang_ticks: int = 3,
+        recover_ticks: int = 2,
+    ) -> None:
+        self.auto_optimize = bool(auto_optimize)
+        self.background_tune = bool(background_tune)
+        self.apply_above = apply_above
+        self.apply_normal = apply_normal
+        self.apply_high = apply_high
+        self.apply_background = apply_background
+        self.clock = clock
+        self.boost_max_seconds = max(1.0, float(boost_max_seconds))
+        self.boost_cooldown_seconds = max(0.0, float(boost_cooldown_seconds))
+        self.hang_ticks = max(1, int(hang_ticks))
+        self.recover_ticks = max(1, int(recover_ticks))
+
+        self.seen_foreground = False
+        self.background = False
+        self.boosted = False
+        self.hang_streak = 0
+        self.ok_streak = 0
+        self.boost_started = 0.0
+        self.cooldown_until = 0.0
+
+    def _apply_base(self) -> bool:
+        return self.apply_above() if self.auto_optimize else self.apply_normal()
+
+    def tick(
+        self, foreground: bool, hung: bool, now: float | None = None
+    ) -> list[str]:
+        moment = self.clock() if now is None else float(now)
+        messages: list[str] = []
+
+        if not foreground:
+            # 还没露过面的窗口不要降优先级，否则会拖慢加载世界。
+            if not self.seen_foreground:
+                return messages
+            self.hang_streak = 0
+            self.ok_streak = 0
+            if self.boosted:
+                if self.background_tune and self.apply_background():
+                    self.boosted = False
+                    self.background = True
+                    messages.append(
+                        "[后台优化] 游戏已切到后台，已让出 CPU 与磁盘优先级"
+                    )
+                    return messages
+                if self._apply_base():
+                    self.boosted = False
+                    self.background = False
+                    messages.append(
+                        "[自动优化] 游戏切到后台，已取消临时提升并恢复基础优先级"
+                    )
+                return messages
+            if self.background_tune and not self.background:
+                if self.apply_background():
+                    self.background = True
+                    messages.append(
+                        "[后台优化] 游戏已切到后台，已让出 CPU 与磁盘优先级"
+                    )
+            return messages
+
+        self.seen_foreground = True
+        if self.background:
+            if not self._apply_base():
+                # 恢复失败就保持 background 状态，下一次继续尝试。
+                return messages
+            self.background = False
+            messages.append("[后台优化] 游戏回到前台，已恢复正常优先级")
+
+        if not self.auto_optimize:
+            self.hang_streak = 0
+            self.ok_streak = 0
+            return messages
+
+        if self.boosted:
+            if hung:
+                self.ok_streak = 0
+                if moment - self.boost_started >= self.boost_max_seconds:
+                    if self._apply_base():
+                        self.boosted = False
+                        self.hang_streak = 0
+                        self.cooldown_until = (
+                            moment + self.boost_cooldown_seconds
+                        )
+                        messages.append(
+                            "[自动优化] 临时提升已达到 "
+                            f"{int(self.boost_max_seconds)} 秒上限，"
+                            "先回到基础档；持续卡顿会稍后再试"
+                        )
+            else:
+                self.ok_streak += 1
+                if self.ok_streak >= self.recover_ticks:
+                    if self._apply_base():
+                        self.boosted = False
+                        self.ok_streak = 0
+                        messages.append(
+                            "[自动优化] 游戏已恢复响应，优先级回到基础档"
+                        )
+            return messages
+
+        if hung:
+            self.hang_streak += 1
+        else:
+            self.hang_streak = 0
+        if (
+            self.hang_streak >= self.hang_ticks
+            and moment >= self.cooldown_until
+            and self.apply_high()
+        ):
+            self.boosted = True
+            self.boost_started = moment
+            self.ok_streak = 0
+            messages.append(
+                "[自动优化] 检测到游戏窗口未响应，已临时提升优先级，"
+                f"最多保持 {int(self.boost_max_seconds)} 秒"
+            )
+        return messages

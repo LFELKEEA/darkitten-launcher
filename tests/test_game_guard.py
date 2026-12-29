@@ -63,30 +63,57 @@ class CrashStateTests(unittest.TestCase):
 
 class MemoryTests(unittest.TestCase):
     def test_within_limit_is_untouched(self) -> None:
-        with mock.patch(
-            "darkitten.optimize.system_memory_mb", return_value=16384
-        ):
-            value, note = game_guard.clamp_memory(8192)
+        value, note = game_guard.clamp_memory(
+            8192, total_mb=16384, available_mb=32768
+        )
         self.assertEqual(value, 8192)
         self.assertEqual(note, "")
 
     def test_oversized_is_clamped(self) -> None:
-        with mock.patch(
-            "darkitten.optimize.system_memory_mb", return_value=8192
-        ):
-            value, note = game_guard.clamp_memory(16384)
+        value, note = game_guard.clamp_memory(
+            16384, total_mb=8192, available_mb=16384
+        )
         self.assertLess(value, 16384)
         self.assertGreaterEqual(value, 2048)
         self.assertEqual(value % 512, 0)
         self.assertIn("自动调整", note)
 
+    def test_low_available_memory_tightens_ceiling(self) -> None:
+        value, note = game_guard.clamp_memory(
+            8192, total_mb=16384, available_mb=6144
+        )
+        self.assertEqual(value, 4608)
+        self.assertIn("自动调整", note)
+
     def test_detection_failure_keeps_request(self) -> None:
         with mock.patch(
             "darkitten.optimize.system_memory_mb", return_value=0
+        ), mock.patch(
+            "darkitten.optimize.available_memory_mb", return_value=0
         ):
             value, note = game_guard.clamp_memory(6144)
         self.assertEqual(value, 6144)
         self.assertEqual(note, "")
+
+    def test_zero_available_memory_clamps_to_minimum(self) -> None:
+        value, note = game_guard.clamp_memory(
+            8192, total_mb=16384, available_mb=0
+        )
+        self.assertEqual(value, 512)
+        self.assertIn("自动调整", note)
+
+    def test_available_below_reserve_does_not_exceed_it(self) -> None:
+        value, _note = game_guard.clamp_memory(
+            8192, total_mb=16384, available_mb=512
+        )
+        self.assertEqual(value, 512)
+
+    def test_explicit_zero_total_is_not_treated_as_unknown(self) -> None:
+        value, note = game_guard.clamp_memory(
+            6144, total_mb=0, available_mb=0
+        )
+        self.assertEqual(value, 512)
+        self.assertIn("自动调整", note)
 
 
 class DiskWarningTests(unittest.TestCase):
@@ -104,6 +131,14 @@ class DiskWarningTests(unittest.TestCase):
 
     def test_missing_path_is_silent(self) -> None:
         self.assertEqual(game_guard.disk_warning(Path("Z:/no/such/dir")), "")
+
+    def test_full_disk_still_warns(self) -> None:
+        usage = mock.Mock()
+        usage.free = 0
+        with mock.patch.object(
+            game_guard.shutil, "disk_usage", return_value=usage
+        ):
+            self.assertIn("只剩 0 MB", game_guard.disk_warning(Path(".")))
 
 
 def _descriptor(path: Path, version: str, modid: str = "sample") -> ModDescriptor:

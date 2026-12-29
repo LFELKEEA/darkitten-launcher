@@ -20,7 +20,7 @@ from .accounts import Account, offline_uuid, valid_player_name
 from .config import APP_DIR, APP_NAME, APP_VERSION, Config
 from .java import JavaInfo, detect_java_installs, pick_java
 from .paths import version_game_dir
-from . import game_guard, proc_tune
+from . import game_guard, game_perf, proc_tune
 from .versions import (
     OS_NAME,
     ResolvedVersion,
@@ -263,6 +263,59 @@ def memory_args(memory_mb: int) -> list[str]:
     return [f"-Xmx{limit}M", f"-Xms{min(512, limit)}M"]
 
 
+_MEMORY_FLAG_RE = re.compile(r"^-x(mx|ms|mn)(.*)$", re.IGNORECASE)
+
+
+def _xmx_mb(value: str) -> int | None:
+    match = re.fullmatch(r"(\d+)\s*([kmg]?)", str(value or "").strip(), re.I)
+    if not match:
+        return None
+    number = int(match.group(1))
+    unit = match.group(2).lower()
+    if unit == "k":
+        mb = number // 1024
+    elif unit == "g":
+        mb = number * 1024
+    else:
+        mb = number
+    return mb if mb > 0 else None
+
+
+def _split_memory_flags(
+    args: list[str],
+) -> tuple[int | None, list[str], list[str]]:
+    """移除 -Xmx/-Xms/-Xmn，返回（最后一个 -Xmx 的 MB，其余参数，无效参数）。
+
+    堆大小只能由启动器统一写入：版本自带参数和用户参数里再出现
+    -Xmx/-Xms 会把自动计算的上限覆盖掉。用户显式写的 -Xmx 会作为
+    内存请求参与本机可用内存夹取，而不是原样留给 JVM。
+    """
+    xmx: int | None = None
+    cleaned: list[str] = []
+    invalid: list[str] = []
+    index = 0
+    while index < len(args):
+        arg = str(args[index])
+        match = _MEMORY_FLAG_RE.match(arg)
+        if not match:
+            cleaned.append(arg)
+            index += 1
+            continue
+        kind = match.group(1).lower()
+        value = match.group(2).strip()
+        if not value and index + 1 < len(args) and not str(args[index + 1]).startswith("-"):
+            value = str(args[index + 1]).strip()
+            index += 1
+        if kind == "mx":
+            parsed = _xmx_mb(value)
+            if parsed is None:
+                invalid.append(f"-Xmx{value}" if value else "-Xmx")
+            else:
+                xmx = parsed
+        index += 1
+    return xmx, cleaned, invalid
+
+
 def prepare_launch(
     game_dir: Path,
     version_id: str,
@@ -390,23 +443,54 @@ def prepare_launch(
 
     command: list[str] = [java.path]
     memory_mb = cfg.memory_for(instance_id or version_id)
+    jvm_args = cfg.jvm_args_for(instance_id or version_id)
+    user_extra: list[str] = []
+    override: int | None = None
+    if jvm_args.strip():
+        try:
+            extra = shlex.split(jvm_args, posix=True)
+        except ValueError:
+            extra = jvm_args.split()
+        # 用户可能粘贴了面向新版 Java 的参数；按实际 Java 版本过滤掉
+        # 会直接让 JVM 拒绝启动的选项，并把原因带进启动提示。
+        try:
+            from .optimize import adapt_jvm_args
+
+            adapted = adapt_jvm_args(extra, java.major)
+        except Exception:
+            adapted = None
+        if adapted is not None:
+            early_warnings.extend(adapted.notes)
+            user_extra = list(adapted.args)
+        else:
+            user_extra = extra
+        override, user_extra, invalid = _split_memory_flags(user_extra)
+        for item in invalid:
+            early_warnings.append(f"JVM 参数里的 {item} 无法识别，已忽略")
+        if override is not None:
+            # 用户显式写的 -Xmx 作为内存请求参与夹取，
+            # 而不是在自动上限之后再覆盖一次。
+            memory_mb = override
     memory_mb, memory_note = game_guard.clamp_memory(memory_mb)
     if memory_note:
+        if override is not None:
+            memory_note = (
+                f"JVM 参数中的 -Xmx{override}M 超出本机可用范围，"
+                f"本次已自动调整为 {memory_mb} MB"
+            )
         early_warnings.append(memory_note)
-    jvm_args = cfg.jvm_args_for(instance_id or version_id)
     command.extend(memory_args(memory_mb))
 
     default_jvm = _extract_args(resolved.default_user_jvm, placeholder)
     default_jvm = _ignore_client_jar(default_jvm, client_jar.name)
-    for arg in default_jvm:
-        low = arg.lower()
-        if low.startswith("-xmx") or low.startswith("-xms") or low.startswith("-xmn"):
-            continue
-        command.append(arg)
+    _default_xmx, default_jvm, _invalid_default = _split_memory_flags(default_jvm)
+    command.extend(default_jvm)
 
     version_jvm = _extract_args(resolved.arguments.get("jvm", []), placeholder)
     version_jvm = _ignore_client_jar(version_jvm, client_jar.name)
+    _version_xmx, version_jvm, _invalid_version = _split_memory_flags(version_jvm)
     command.extend(version_jvm)
+    command.extend(user_extra)
 
     has_cp = False
     has_library_path = False
@@ -424,13 +508,6 @@ def prepare_launch(
         command.append("-Djava.library.path=" + str(native_dir))
     if log_config and not any(a.startswith("-Dlog4j.configurationFile=") for a in command):
         command.append("-Dlog4j.configurationFile=" + log_config)
-
-    if jvm_args.strip():
-        try:
-            extra = shlex.split(jvm_args, posix=True)
-        except ValueError:
-            extra = jvm_args.split()
-        command.extend(extra)
 
     # 防止 JVM 参数中的未知占位符漏到命令行
     command = [
@@ -569,6 +646,9 @@ class GameProcess(QObject):
         self._process: subprocess.Popen[str] | None = None
         self._thread: threading.Thread | None = None
         self._finished = threading.Event()
+        self._perf_sampler: game_perf.SessionSampler | None = None
+        # 本局性能汇总：窗口出现耗时 / 峰值内存 / 平均 CPU / 样本数。
+        self.perf: dict = {}
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -607,6 +687,16 @@ class GameProcess(QObject):
 
         process = self._process
         self.started_ok.emit(process.pid)
+        try:
+            self._perf_sampler = game_perf.SessionSampler(
+                process.pid,
+                window_probe=(
+                    proc_tune.window_handle if proc_tune.SUPPORTED else None
+                ),
+            )
+            self._perf_sampler.start()
+        except Exception:
+            self._perf_sampler = None
         if self.plan.background_tune or self.plan.auto_optimize:
             self._start_process_tune(process.pid)
 
@@ -625,6 +715,15 @@ class GameProcess(QObject):
             self.output.emit(f"[进程错误] {exc}")
             code = -1
 
+        # 采样线程退出前再读一次，拿到进程结束时的峰值工作集。
+        sampler = self._perf_sampler
+        if sampler is not None:
+            try:
+                self.perf = sampler.stop()
+            except Exception:
+                self.perf = {}
+            self._perf_sampler = None
+
         # 给读取线程一点时间把缓冲区里剩余的日志吐完，然后立刻通知界面。
         reader.join(0.25)
         self._finish(code)
@@ -633,25 +732,23 @@ class GameProcess(QObject):
         """跟随前台状态调整优先级，并在游戏卡住时临时提一档。
 
         - 自动优化开启：游戏窗口一出现就提到 ABOVE_NORMAL；运行中连续
-          观察到窗口未响应时短暂提到 HIGH，恢复响应后自动退回基础档。
+          观察到窗口未响应时短暂提到 HIGH，最多保持 30 秒，恢复响应后
+          自动退回基础档。
         - 后台优化开启：切到后台降到 BELOW_NORMAL + Low IO，切回前台
-          立刻恢复。两条规则共用同一份状态，避免互相把优先级改回去。
+          立刻恢复。
+        - 切到后台时无论后台优化是否开启，都会先离开 HIGH；状态机只
+          在确认 CPU 优先级已降下来后才更新状态。
         """
         auto = bool(getattr(self.plan, "auto_optimize", False))
         background_enabled = bool(getattr(self.plan, "background_tune", False))
-        state = {
-            "background": False,
-            "seen_foreground": False,
-            "boosted": False,
-            "hang_streak": 0,
-            "ok_streak": 0,
-        }
-
-        def base_foreground() -> None:
-            if auto:
-                proc_tune.set_above_normal(pid)
-            else:
-                proc_tune.restore_foreground(pid)
+        policy = proc_tune.PriorityPolicy(
+            auto_optimize=auto,
+            background_tune=background_enabled,
+            apply_above=lambda: proc_tune.set_above_normal(pid),
+            apply_normal=lambda: proc_tune.restore_foreground(pid),
+            apply_high=lambda: proc_tune.set_high(pid),
+            apply_background=lambda: proc_tune.set_background(pid),
+        )
 
         def run() -> None:
             # 先等窗口建出来，避免对着还没起来的 JVM 反复开句柄。
@@ -671,62 +768,20 @@ class GameProcess(QObject):
                     "[自动优化] 已提升游戏进程优先级（高于正常），"
                     "运行中检测到卡顿会自动再调整"
                 )
-            # 还没进过前台就降优先级会拖慢加载世界，先等它露一次面再开始跟随。
-            grace = time.time() + 120
-            while time.time() < grace and proc_tune.is_alive(pid):
-                if proc_tune.is_foreground(pid, window):
-                    state["seen_foreground"] = True
-                    break
-                time.sleep(1.5)
+            # 状态机自己会等游戏第一次露面前保持不动，避免还没进前台就
+            # 降优先级、拖慢加载世界。
             while proc_tune.is_alive(pid):
                 current = proc_tune.window_handle(pid)
                 if current:
                     window = current
                 foreground = proc_tune.is_foreground(pid, window)
-                if foreground:
-                    state["seen_foreground"] = True
-                    if state["background"]:
-                        base_foreground()
-                        state["background"] = False
-                        self.output.emit(
-                            "[后台优化] 游戏回到前台，已恢复正常优先级"
-                        )
-                    if auto:
-                        if proc_tune.is_hung(pid, window):
-                            state["hang_streak"] += 1
-                            state["ok_streak"] = 0
-                        else:
-                            state["hang_streak"] = 0
-                            if state["boosted"]:
-                                state["ok_streak"] += 1
-                        if (
-                            state["hang_streak"] >= 2
-                            and not state["boosted"]
-                            and proc_tune.set_high(pid)
-                        ):
-                            state["boosted"] = True
-                            state["ok_streak"] = 0
-                            self.output.emit(
-                                "[自动优化] 检测到游戏未响应，已临时提升优先级，"
-                                "恢复响应后自动还原"
-                            )
-                        elif state["boosted"] and state["ok_streak"] >= 2:
-                            proc_tune.set_above_normal(pid)
-                            state["boosted"] = False
-                            self.output.emit(
-                                "[自动优化] 游戏已恢复响应，优先级回到基础档"
-                            )
-                elif state["seen_foreground"]:
-                    # 卡顿提升只在游戏处于前台时使用，切到后台直接退回，
-                    # 避免后台进程继续占着 HIGH。
-                    state["boosted"] = False
-                    if background_enabled and not state["background"]:
-                        if proc_tune.set_background(pid):
-                            state["background"] = True
-                            self.output.emit(
-                                "[后台优化] 游戏已切到后台，"
-                                "已让出 CPU 与磁盘优先级"
-                            )
+                hung = (
+                    proc_tune.is_hung(pid, window)
+                    if foreground and auto
+                    else False
+                )
+                for message in policy.tick(foreground, hung):
+                    self.output.emit(message)
                 time.sleep(1.5)
 
         threading.Thread(target=run, daemon=True).start()

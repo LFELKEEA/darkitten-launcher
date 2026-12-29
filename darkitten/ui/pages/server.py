@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
 from ...java import pick_java
 from ...mods import copy_mod_file, list_mods, mod_base_name
 from ...server_config import read_server_properties
+from ...stage_timing import format_duration
 from ...servers import (
     EULA_URL,
     SERVER_BADGE,
@@ -610,6 +611,10 @@ class ServerPage(QWidget):
         self._sakura_busy = False
         self._online_closing = False
         self._build()
+        self._live_timer = QTimer(self)
+        self._live_timer.setInterval(5000)
+        self._live_timer.timeout.connect(self._update_live_metrics)
+        self._live_timer.start()
         self.main.java_installs_changed.connect(self._refresh_java_sources)
         self.main.ensure_java_detected()
         self.refresh_servers()
@@ -1999,7 +2004,13 @@ class ServerPage(QWidget):
     def _on_process_ready(self, folder: str) -> None:
         info = next((item for item in self.servers if item.folder == folder), None)
         name = info.name if info else folder
-        self._append_console(folder, "服务端已就绪")
+        process = self._processes.get(folder)
+        startup = float(getattr(process, "startup_seconds", 0.0) or 0.0)
+        self._append_console(
+            folder,
+            "服务端已就绪"
+            + (f"（启动耗时 {startup:.1f} 秒）" if startup else ""),
+        )
         self.toast(f"{name} 已就绪，可以连接了", "success")
         if self._sakura_payload is None:
             self.toast(
@@ -2058,6 +2069,55 @@ class ServerPage(QWidget):
     def _refresh_rows_state(self) -> None:
         for row in self._rows:
             row.set_state(self._state_of(row.info))
+
+    def _update_live_metrics(self) -> None:
+        """运行中的服务端每 5 秒刷新一次控制台状态行。
+
+        TPS / MSPT 需要服务端插件或 API 提供，启动器只展示能从进程
+        与日志里确定的数据；拿不到的不臆造。
+        """
+        info = self._current_info()
+        if info is None:
+            return
+        process = self._processes.get(info.folder)
+        if process is None or not process.is_running:
+            return
+        try:
+            metrics = process.live_metrics()
+        except Exception:
+            return
+        parts = [f"{info.type_name} {info.mc_version} · 运行中"]
+        runtime = float(metrics.get("runtime") or 0)
+        if runtime > 0:
+            parts.append(f"已运行 {format_duration(runtime)}")
+        current = int(metrics.get("current_ram_mb") or 0)
+        if current > 0:
+            parts.append(f"内存 {current} MB")
+        if metrics.get("samples") and metrics.get("avg_cpu_percent"):
+            parts.append(
+                f"CPU {float(metrics['avg_cpu_percent']):.0f}%"
+            )
+        startup = float(metrics.get("startup_seconds") or 0)
+        if startup:
+            parts.append(f"启动 {startup:.1f}s")
+        tps = float(metrics.get("tps") or 0)
+        mspt = float(metrics.get("mspt") or 0)
+        if tps > 0:
+            parts.append(f"TPS {tps:.1f}")
+        if mspt > 0:
+            parts.append(f"MSPT {mspt:.1f} ms")
+        if tps <= 0 and mspt <= 0:
+            note = str(metrics.get("metrics_note") or "").strip()
+            if note == "读取中":
+                parts.append("TPS/MSPT 读取中")
+            elif note:
+                # 状态提示本身已说明是过期、未响应还是不支援。
+                parts.append(note)
+            else:
+                parts.append("TPS/MSPT 不可用")
+        if metrics.get("lag_events"):
+            parts.append(f"卡顿警告 {int(metrics['lag_events'])} 次")
+        self.console_hint.setText(" · ".join(parts))
 
     def _update_controls(self) -> None:
         info = self._current_info()

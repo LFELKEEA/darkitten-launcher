@@ -8,13 +8,13 @@ import threading
 import time
 import uuid
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
-from . import content_cache
+from . import content_cache, disk_tune, hash_cache
 from .config import APP_NAME, APP_VERSION
 from .installer import Installer
 from .paths import version_game_dir
@@ -29,6 +29,7 @@ from .versions import (
     installation_ready,
     libraries_dir,
     natives_dir,
+    read_asset_index,
     resolve_version,
     version_json_path,
 )
@@ -90,6 +91,68 @@ LogCallback = Callable[[str], None]
 
 class PackError(Exception):
     pass
+
+
+RUNTIME_LABELS = {
+    "client_jar": "客户端 jar",
+    "version_json": "继承版本 JSON",
+    "library": "依赖库",
+    "native": "原生库",
+    "asset_index": "资源索引",
+    "asset_object": "资源文件",
+    "log_config": "日志配置",
+}
+
+
+@dataclass
+class RuntimeCheck:
+    """完整离线包需要的版本文件清单与缺失结果。"""
+
+    present: list[tuple[Path, str]] = field(default_factory=list)
+    missing: list[tuple[str, str]] = field(default_factory=list)
+    total: int = 0
+
+    @property
+    def complete(self) -> bool:
+        return not self.missing
+
+    def missing_counts(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for category, _relative in self.missing:
+            counts[category] = counts.get(category, 0) + 1
+        return counts
+
+    def summary(self) -> str:
+        if self.complete:
+            return f"完整离线所需 {self.total} 个文件齐全"
+        counts = self.missing_counts()
+        parts = [
+            f"{RUNTIME_LABELS.get(key, key)} {counts[key]} 个"
+            for key in RUNTIME_LABELS
+            if key in counts
+        ]
+        return f"缺少 {len(self.missing)} 个文件：" + "、".join(parts)
+
+    def detail_lines(self, limit: int = 10) -> list[str]:
+        lines = [
+            f"{RUNTIME_LABELS.get(category, category)}：{relative}"
+            for category, relative in self.missing[: max(0, int(limit))]
+        ]
+        if len(self.missing) > limit:
+            lines.append(f"……另有 {len(self.missing) - limit} 个文件未列出")
+        return lines
+
+
+class PackIncompleteError(PackError):
+    """完整离线包缺少运行文件，不能标记为完整包。"""
+
+    def __init__(self, report: RuntimeCheck) -> None:
+        self.report = report
+        super().__init__(
+            "完整离线检查未通过，"
+            + report.summary()
+            + "。请先补齐文件，或改用轻量包。"
+        )
 
 
 @dataclass
@@ -278,30 +341,53 @@ def _hash_file(path: Path) -> tuple[str, str, int]:
     return sha1.hexdigest(), sha256.hexdigest(), size
 
 
+def _hash_cached(path: Path) -> tuple[str, str, int]:
+    """优先复用大小与修改时间未变的哈希结果。"""
+    cached = hash_cache.lookup(path)
+    if cached is not None:
+        return cached
+    sha1, sha256, size = _hash_file(path)
+    hash_cache.remember(path, sha1, sha256, size=size)
+    return sha1, sha256, size
+
+
 def _runtime_path_allowed(name: str) -> bool:
     parts = PurePosixPath(name).parts
     return bool(parts) and len(parts) >= 2 and parts[0] in RUNTIME_ROOTS
 
 
-def _collect_runtime_files(
+def runtime_specs(
     game_dir: Path, resolved: Any
-) -> list[tuple[Path, str]]:
-    """收集完整离线模式需要的版本依赖文件（不打包整个 .minecraft）。"""
-    files: list[tuple[Path, str]] = []
+) -> list[tuple[str, Path, str, int]]:
+    """列出完整离线模式需要的全部文件，不检查是否存在。
+
+    每项附带元数据里的大小（未知为 0），用于识别存在但被截断的文件。
+    """
+    game_dir = Path(game_dir)
+    specs: list[tuple[str, Path, str, int]] = []
     seen: set[str] = set()
 
-    def add(path: Path, relative: str = "") -> None:
+    def add(
+        category: str,
+        path: Path,
+        relative: str = "",
+        expected_size: int = 0,
+    ) -> None:
         path = Path(path)
         try:
-            if not path.is_file():
-                return
-            rel = (relative or path.relative_to(game_dir).as_posix()).replace("\\", "/")
+            rel = (
+                relative or path.relative_to(game_dir).as_posix()
+            ).replace("\\", "/")
         except (OSError, ValueError):
-            return
+            rel = str(path).replace("\\", "/")
         if rel in seen:
             return
         seen.add(rel)
-        files.append((path, rel))
+        try:
+            expected = max(0, int(expected_size or 0))
+        except (TypeError, ValueError):
+            expected = 0
+        specs.append((category, path, rel, expected))
 
     for vid in resolved.chain:
         if vid == resolved.id:
@@ -309,39 +395,137 @@ def _collect_runtime_files(
             # 导入时按新版本名重写。
             continue
         path = find_version_json(game_dir, vid)
-        if path is not None:
-            add(path)
+        add(
+            "version_json",
+            path or version_json_path(game_dir, vid),
+            f"versions/{vid}/{vid}.json",
+        )
 
-    add(client_jar_path(game_dir, resolved))
+    client_size = int((resolved.client_download or {}).get("size") or 0)
+    add("client_jar", client_jar_path(game_dir, resolved), expected_size=client_size)
     for artifact in active_library_artifacts(resolved):
-        add(libraries_dir(game_dir) / artifact.path)
+        add(
+            "library",
+            libraries_dir(game_dir) / artifact.path,
+            expected_size=artifact.size,
+        )
     for native in active_natives(resolved):
-        add(libraries_dir(game_dir) / native.artifact.path)
+        add(
+            "native",
+            libraries_dir(game_dir) / native.artifact.path,
+            expected_size=native.artifact.size,
+        )
 
     index_path = asset_index_path(game_dir, resolved)
-    add(index_path)
-    try:
-        index = json.loads(index_path.read_text(encoding="utf-8"))
-    except Exception:
-        index = {}
-    objects = index.get("objects") or {}
+    add(
+        "asset_index",
+        index_path,
+        expected_size=resolved.asset_index_size,
+    )
+    objects, _index_error = read_asset_index(index_path)
     objects_root = assets_dir(game_dir) / "objects"
     for obj in objects.values():
-        digest = str((obj or {}).get("hash") or "")
+        digest = str(obj.get("hash") or "")
         if digest:
-            add(objects_root / digest[:2] / digest)
+            add(
+                "asset_object",
+                objects_root / digest[:2] / digest,
+                expected_size=int(obj.get("size") or 0),
+            )
 
     log_file = ((resolved.logging or {}).get("client") or {}).get("file") or {}
     log_id = str(log_file.get("id") or "")
     if log_id:
-        add(assets_dir(game_dir) / "log_configs" / log_id)
+        add(
+            "log_config",
+            assets_dir(game_dir) / "log_configs" / log_id,
+            expected_size=int(log_file.get("size") or 0),
+        )
 
-    natives_root = natives_dir(game_dir, resolved)
-    if natives_root.is_dir():
-        for dirpath, _dirnames, filenames in os.walk(natives_root):
-            for filename in filenames:
-                add(Path(dirpath) / filename)
+    # 已经解压出来的 native 目录不是导入必需文件，但导出时顺手带上，
+    # 这里不参与完整性判定。
+    return specs
+
+
+def check_runtime_files(
+    game_dir: Path, resolved: Any | None = None, version_id: str = ""
+) -> RuntimeCheck:
+    """检查完整离线包所需的文件，返回缺失类别与数量。"""
+    if resolved is None:
+        if not version_id:
+            raise PackError("检查完整离线包需要版本号")
+        resolved = resolve_version(Path(game_dir), version_id)
+    specs = runtime_specs(Path(game_dir), resolved)
+
+    def ready(spec: tuple[str, Path, str, int]) -> bool:
+        _category, path, _relative, expected = spec
+        try:
+            if not path.is_file():
+                return False
+            if expected > 0 and path.stat().st_size != expected:
+                return False
+        except OSError:
+            return False
+        return True
+
+    flags: list[bool] = []
+    if len(specs) >= 512:
+        workers = min(8, max(2, len(specs) // 512))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            flags = list(pool.map(ready, specs))
+    else:
+        flags = [ready(spec) for spec in specs]
+    report = RuntimeCheck(total=len(specs))
+    index_present = False
+    for spec, exists in zip(specs, flags):
+        category, path, relative, _expected = spec
+        if exists:
+            report.present.append((path, relative))
+            if category == "asset_index":
+                index_present = True
+        else:
+            report.missing.append((category, relative))
+    index_path = asset_index_path(Path(game_dir), resolved)
+    if index_present:
+        _objects, index_error = read_asset_index(index_path)
+        if index_error:
+            # 索引文件在但内容不可用，等同于缺索引；否则坏索引会被
+            # 当成“零个资源对象”，完整离线包带着坏索引出门。
+            try:
+                relative = index_path.relative_to(game_dir).as_posix()
+            except ValueError:
+                relative = str(index_path)
+            report.missing.append(
+                ("asset_index", f"{relative}（{index_error}）")
+            )
+    report.present.extend(_extra_natives(game_dir, resolved))
+    return report
+
+
+def _extra_natives(
+    game_dir: Path, resolved: Any
+) -> list[tuple[Path, str]]:
+    """已解压的 native 文件；有就打包，但没有也不影响完整离线。"""
+    files: list[tuple[Path, str]] = []
+    root = natives_dir(Path(game_dir), resolved)
+    if not root.is_dir():
+        return files
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for filename in filenames:
+            path = Path(dirpath) / filename
+            try:
+                relative = path.relative_to(game_dir).as_posix()
+            except ValueError:
+                continue
+            files.append((path, relative))
     return files
+
+
+def _collect_runtime_files(
+    game_dir: Path, resolved: Any
+) -> list[tuple[Path, str]]:
+    """完整离线模式实际要打包的版本文件。"""
+    return check_runtime_files(game_dir, resolved).present
 
 
 def _read_files_index(
@@ -648,6 +832,7 @@ def export_pack(
     cancel = cancel_event or threading.Event()
     options = options or PackOptions()
     offline = options.offline_mode()
+    timer = StageTimer(log, "DKL 整合包导出")
 
     json_path = version_json_path(game_dir, version_id)
     if not json_path.is_file():
@@ -678,34 +863,64 @@ def export_pack(
 
     runtime_files: list[tuple[Path, str]] = []
     if offline == OFFLINE_FULL:
-        progress(1, "扫描版本依赖文件…")
-        runtime_files = _collect_runtime_files(game_dir, resolved)
+        progress(1, "检查版本依赖是否齐全…")
+        report = check_runtime_files(game_dir, resolved)
+        if not report.complete:
+            raise PackIncompleteError(report)
+        runtime_files = report.present
         for path, relative in runtime_files:
             if cancel.is_set():
                 raise PackError("打包已取消")
             sources.append((path, relative, True))
         runtime_bytes = sum(path.stat().st_size for path, _rel in runtime_files)
         log(
-            f"完整离线：额外打包 {len(runtime_files)} 个版本文件 · "
-            f"{human_size(runtime_bytes)}"
+            f"完整离线检查通过：{report.total} 个版本文件齐全，"
+            f"额外打包 {len(runtime_files)} 个 · {human_size(runtime_bytes)}"
         )
 
     if len(sources) > MAX_TOTAL_FILES:
         raise PackError("要打包的文件超过 10 万个，请减少内容后重试")
+    timer.mark("扫描文件")
 
     # 先算哈希再写 ZIP：文件清单里有每个文件的大小和 SHA-256，
-    # 导入端可以校验包内文件和本地缓存是否真的可用。
+    # 导入端可以校验包内文件和本地缓存是否真的可用。大量文件按磁盘
+    # 实测读速并行，机械盘不会被十几路随机读拖慢。
+    total = len(sources)
+    hash_workers = disk_tune.plan_hash_workers(
+        run_dir,
+        8 if total >= 512 else 4 if total >= 64 else 2,
+        files=total,
+    )
+    hashed: dict[str, tuple[str, str, int]] = {}
+    if sources:
+        progress(2, f"校验 {total} 个文件…")
+        with ThreadPoolExecutor(max_workers=hash_workers) as pool:
+            futures = {
+                pool.submit(_hash_cached, path): (path, relative)
+                for path, relative, _runtime in sources
+            }
+            try:
+                for index, future in enumerate(as_completed(futures), 1):
+                    if cancel.is_set():
+                        for pending in futures:
+                            pending.cancel()
+                        raise PackError("打包已取消")
+                    path, relative = futures[future]
+                    try:
+                        hashed[relative] = future.result()
+                    except OSError as exc:
+                        raise PackError(f"读取 {relative} 失败：{exc}") from exc
+                    progress(
+                        min(34, int(2 + 32 * index / max(1, total))),
+                        f"校验 {relative}（{index}/{total}）",
+                    )
+            finally:
+                hash_cache.flush()
+
     records_by_path: dict[str, dict[str, Any]] = {}
     total_bytes = 0
-    total = len(sources)
-    for index, (path, relative, runtime) in enumerate(sources, 1):
-        if cancel.is_set():
-            raise PackError("打包已取消")
-        progress(min(34, int(2 + 32 * index / max(1, total))), f"校验 {relative}")
-        try:
-            sha1, sha256, size = _hash_file(path)
-        except OSError as exc:
-            raise PackError(f"读取 {relative} 失败：{exc}") from exc
+    for path, relative, runtime in sources:
+        sha1, sha256, size = hashed[relative]
         record = {
             "path": relative,
             "archive": (RUNTIME_PREFIX + relative) if runtime else relative,
@@ -716,6 +931,7 @@ def export_pack(
         }
         records_by_path[relative] = record
         total_bytes += size
+    timer.mark("校验文件")
 
     base_info = None
     base_meta: dict[str, Any] = {}
@@ -724,10 +940,21 @@ def export_pack(
         base_path = Path(base_pack)
         if not base_path.is_file():
             raise PackError("基础整合包不存在")
+        same_path = os.path.normcase(
+            os.path.abspath(base_path)
+        ) == os.path.normcase(os.path.abspath(output_path))
+        if same_path:
+            # 增量包要先算基础包摘要再写入，同名输出会把基础包本身换掉，
+            # 增量包从此找不到依赖。
+            raise PackError(
+                "增量导出的输出路径不能与基础包相同，请换一个文件名"
+            )
         progress(35, "读取基础整合包…")
         base_info = inspect_pack(base_path)
         if not base_info.files:
             raise PackError("基础整合包格式太旧，请先用当前版本重新导出完整包")
+        if base_info.requires_base:
+            raise PackError("基础整合包本身也是增量包，请改用完整的 DKL 整合包")
         for record in base_info.files:
             base_records[str(record["path"])] = record
         try:
@@ -775,6 +1002,7 @@ def export_pack(
         "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "created_with": f"{APP_NAME} {APP_VERSION}",
         "offline": offline,
+        "runtime_checked": offline == OFFLINE_FULL,
         "contents": enabled,
         "counts": counts,
         "runtime_files": len(runtime_files),
@@ -786,12 +1014,20 @@ def export_pack(
     if base_meta:
         manifest["base"] = base_meta
 
+    written_bytes = sum(
+        int(record["size"]) for record in records if not record.get("carry")
+    )
+    try:
+        disk_tune.require_space(
+            output_path.parent,
+            written_bytes + len(json_bytes) + len(files_bytes),
+            label="导出整合包",
+        )
+    except disk_tune.DiskSpaceError as exc:
+        raise PackError(str(exc)) from exc
     output_path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = output_path.with_name(
         f".{output_path.name}.{uuid.uuid4().hex[:8]}.part"
-    )
-    written_bytes = sum(
-        int(record["size"]) for record in records if not record.get("carry")
     )
     done_bytes = 0
     try:
@@ -824,9 +1060,10 @@ def export_pack(
                 relative = str(record["path"])
                 path = source_map[relative]
                 done_bytes += int(record["size"])
+                percent = min(100, int(100 * done_bytes / max(1, written_bytes)))
                 progress(
                     min(99, int(37 + 62 * done_bytes / max(1, written_bytes))),
-                    f"打包 {relative}",
+                    f"打包 {relative}（{percent}%）",
                 )
                 compress = (
                     zipfile.ZIP_STORED
@@ -837,6 +1074,7 @@ def export_pack(
         if cancel.is_set():
             raise PackError("打包已取消")
         os.replace(temp_path, output_path)
+        timer.mark("写入压缩包")
     except Exception:
         try:
             temp_path.unlink(missing_ok=True)
@@ -850,6 +1088,7 @@ def export_pack(
         f"整合包已保存：{output_path} · {mode_text} · {len(records)} 个文件 · "
         f"{human_size(total_bytes)}{extra}"
     )
+    timer.log_summary(f"校验线程 {hash_workers} · 总计 {timer.total():.0f} s")
     return output_path
 
 
@@ -942,6 +1181,16 @@ def import_pack(
     cancel = cancel_event or threading.Event()
     timer = StageTimer(log, "DKL 整合包")
     timer.add("清单解析", time.perf_counter() - inspect_started)
+    if not resume:
+        # 先按清单的未压缩大小估算目标盘需求，别等解压到一半才报磁盘满。
+        # 导入过程还会往内容缓存复制一份，这里只检查游戏目录本身。
+        needed = int(getattr(info, "total_bytes", 0) or 0)
+        if needed <= 0 and info.files:
+            needed = sum(int(record.get("size") or 0) for record in info.files)
+        try:
+            disk_tune.require_space(game_dir, needed, label="导入整合包")
+        except disk_tune.DiskSpaceError as exc:
+            raise PackError(str(exc)) from exc
 
     base_path: Path | None = None
     base_info: PackInfo | None = None
@@ -1007,9 +1256,14 @@ def import_pack(
         def legacy_progress(done_bytes: int, _files: int, label: str) -> None:
             if cancel.is_set():
                 return
+            percent = min(100, int(100 * done_bytes / total))
             progress(
                 min(66, 5 + int(60 * done_bytes / total)),
-                f"放入 {label}" if label else "放入整合包内容…",
+                (
+                    f"放入 {label}（{percent}%）"
+                    if label
+                    else f"放入整合包内容…（{percent}%）"
+                ),
             )
 
         try:
@@ -1094,7 +1348,18 @@ def import_pack(
                             pre_existing.add(str(destination).lower())
                         source_bytes += max(0, int(record["size"]))
                         job = ExtractJob(
-                            entry, destination, label, check_exists=check_exists
+                            entry,
+                            destination,
+                            label,
+                            check_exists=check_exists,
+                            # 运行文件动辄几百 MB，按大小判定即可；
+                            # 整合包内容用清单摘要核对，避免同大小
+                            # 的损坏文件被当成“已存在”跳过。
+                            expected_sha256=(
+                                ""
+                                if runtime
+                                else str(record.get("sha256") or "")
+                            ),
                         )
                         (jobs_base if carry else jobs_pack).append(job)
                         if runtime:
@@ -1134,17 +1399,28 @@ def import_pack(
             pack_done = max(0, int(done_bytes))
             if cancel.is_set():
                 return
+            percent = min(100, int(100 * pack_done / total))
             progress(
                 min(66, 5 + int(60 * pack_done / total)),
-                f"放入 {label}" if label else "放入整合包内容…",
+                (
+                    f"放入 {label}（{percent}%）"
+                    if label
+                    else f"放入整合包内容…（{percent}%）"
+                ),
             )
 
         def base_progress(done_bytes: int, files: int, label: str) -> None:
             if cancel.is_set():
                 return
+            combined = pack_done + int(done_bytes)
+            percent = min(100, int(100 * combined / total))
             progress(
-                min(66, 5 + int(60 * (pack_done + int(done_bytes)) / total)),
-                f"从基础包放入 {label}" if label else "从基础包复制文件…",
+                min(66, 5 + int(60 * combined / total)),
+                (
+                    f"从基础包放入 {label}（{percent}%）"
+                    if label
+                    else f"从基础包复制文件…（{percent}%）"
+                ),
             )
 
         try:

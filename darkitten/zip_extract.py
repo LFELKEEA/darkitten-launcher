@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import queue
 import shutil
-import tempfile
 import threading
 import time
+import uuid
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
+
+from . import disk_tune
 
 # 解压是磁盘密集型任务，实测 4 线程在机械盘和 SSD 上都最稳。
 DEFAULT_EXTRACT_THREADS = 4
@@ -19,9 +22,6 @@ _LARGE_FILE = 8 * 1024 * 1024
 
 # 慢盘上多线程解压只会互相抢磁头。导入大包前用 4 MiB 顺序写 + fsync
 # 实测一次落盘速度，按结果压线程数；同一块盘 15 分钟内复用结果。
-_DISK_PROBE_BYTES = 4 * 1024 * 1024
-_DISK_PROBE_BLOCK = 1024 * 1024
-_DISK_PROBE_TTL = 900.0
 _DISK_PROBE_MIN_TOTAL = 8 * 1024 * 1024
 _DISK_PROBE_MIN_FILES = 24
 _DISK_CAPS: tuple[tuple[float, int], ...] = (
@@ -31,8 +31,6 @@ _DISK_CAPS: tuple[tuple[float, int], ...] = (
     (150.0, 4),
     (float("inf"), 6),
 )
-_DISK_CACHE: dict[str, tuple[float, float]] = {}
-_probe_lock = threading.Lock()
 
 
 class ZipExtractError(Exception):
@@ -50,6 +48,9 @@ class ExtractJob:
     label: str = ""
     # 全新版本目录里的目标文件必然不存在，可省掉每个文件一次 exists() 系统调用。
     check_exists: bool = True
+    # 清单里有摘要时，已存在的目标要内容一致才跳过；
+    # 同大小但内容不同的半成品/损坏文件会被重新覆盖。
+    expected_sha256: str = ""
 
 
 @dataclass
@@ -62,74 +63,23 @@ class ExtractStats:
 ProgressCallback = Callable[[int, int, str], None]
 
 
-def _volume_key(directory: Path) -> str:
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
     try:
-        return (str(directory.resolve().anchor) or str(directory.anchor)).lower()
+        with Path(path).open("rb") as handle:
+            while True:
+                chunk = handle.read(1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
     except OSError:
-        return str(directory.anchor).lower()
-
-
-def _existing_dir(directory: Path) -> Path | None:
-    current = directory
-    for _ in range(10):
-        try:
-            if current.is_dir():
-                return current
-        except OSError:
-            return None
-        parent = current.parent
-        if parent == current:
-            return None
-        current = parent
-    return None
+        return ""
+    return digest.hexdigest()
 
 
 def disk_write_mbps(directory: Path | str) -> float:
     """实测目录所在磁盘的顺序写速度（MB/s），失败返回 0 表示不调整。"""
-    target = _existing_dir(Path(directory))
-    if target is None:
-        return 0.0
-    key = _volume_key(target)
-    now = time.monotonic()
-    with _probe_lock:
-        cached = _DISK_CACHE.get(key)
-        if cached is not None and now - cached[0] < _DISK_PROBE_TTL:
-            return cached[1]
-        handle = None
-        probe_path: Path | None = None
-        try:
-            fd, name = tempfile.mkstemp(
-                prefix=".dkl-io-probe-", suffix=".tmp", dir=str(target)
-            )
-            probe_path = Path(name)
-            handle = os.fdopen(fd, "wb")
-            block = b"\0" * _DISK_PROBE_BLOCK
-            started = time.perf_counter()
-            remaining = _DISK_PROBE_BYTES
-            while remaining > 0:
-                chunk = block if remaining >= len(block) else block[:remaining]
-                handle.write(chunk)
-                remaining -= len(chunk)
-            handle.flush()
-            os.fsync(handle.fileno())
-            elapsed = max(0.001, time.perf_counter() - started)
-            mbps = _DISK_PROBE_BYTES / elapsed / 1024 / 1024
-        except OSError:
-            mbps = 0.0
-        finally:
-            if handle is not None:
-                try:
-                    handle.close()
-                except OSError:
-                    pass
-            if probe_path is not None:
-                try:
-                    probe_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-        if mbps > 0:
-            _DISK_CACHE[key] = (time.monotonic(), mbps)
-        return mbps
+    return disk_tune.probe(directory).write_mbps
 
 
 def plan_extract_threads(
@@ -228,21 +178,52 @@ def extract_zip_entries(
                             and not overwrite
                             and job.destination.exists()
                         ):
-                            with lock:
-                                stats.skipped += 1
-                                done_bytes += size
-                                done_files += 1
-                            report(job.label)
-                            continue
+                            existing = -1
+                            try:
+                                existing = job.destination.stat().st_size
+                            except OSError:
+                                pass
+                            # 有清单摘要时按内容判断，大小相同但内容不同
+                            # 也能识别；没有摘要时只按大小。
+                            if job.expected_sha256:
+                                matches = (
+                                    existing == size
+                                    and _sha256_file(job.destination)
+                                    == job.expected_sha256.lower()
+                                )
+                            else:
+                                matches = size <= 0 or existing == size
+                            if matches:
+                                with lock:
+                                    stats.skipped += 1
+                                    done_bytes += size
+                                    done_files += 1
+                                report(job.label)
+                                continue
                         parent = job.destination.parent
                         if parent not in created_dirs:
                             parent.mkdir(parents=True, exist_ok=True)
                             created_dirs.add(parent)
                         buffer = _LARGE_BUFFER if size >= _LARGE_FILE else _SMALL_BUFFER
-                        with zf.open(
-                            zf.getinfo(job.info.filename)
-                        ) as src, job.destination.open("wb") as out:
-                            shutil.copyfileobj(src, out, buffer)
+                        # 先写同目录临时文件再原子替换：中途失败或取消
+                        # 不会在最终路径留下半个文件，重试时不会被
+                        # “目标已存在”误跳过。
+                        temp_path = job.destination.with_name(
+                            f".{job.destination.name}."
+                            f"{uuid.uuid4().hex[:8]}.part"
+                        )
+                        try:
+                            with zf.open(
+                                zf.getinfo(job.info.filename)
+                            ) as src, temp_path.open("wb") as out:
+                                shutil.copyfileobj(src, out, buffer)
+                            os.replace(temp_path, job.destination)
+                        except BaseException:
+                            try:
+                                temp_path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                            raise
                         with lock:
                             stats.added += 1
                             stats.bytes_written += size

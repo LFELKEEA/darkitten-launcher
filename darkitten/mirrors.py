@@ -25,6 +25,13 @@ FAILURE_THRESHOLD = 2
 FAILURE_COOLDOWN = 10 * 60
 THROUGHPUT_MIN_SAMPLE = 512 * 1024
 THROUGHPUT_ALPHA = 0.35
+
+# 同一线路在小文件和大文件上的表现经常不是一回事：小文件看首字节
+# 延迟，大文件看持续带宽。把实测吞吐按目标大小分档记录，下载大文件
+# 时优先参考大文件样本，避免一条“小文件快、大文件慢”的线路被选中。
+BUCKET_SMALL_MAX = 4 * 1024 * 1024
+BUCKET_MID_MAX = 64 * 1024 * 1024
+_SIZE_BUCKETS = ("small", "mid", "large")
 # prefer_mirror 只在直连没有实测样本、直连实测明显偏慢，或镜像实测
 # 明显更快时才把镜像整体提前；直连本来就快时不要被慢镜像拖回去。
 PREFER_MIRROR_DIRECT_FLOOR = 1.0
@@ -110,6 +117,31 @@ def route_label(url: str) -> str:
     return key
 
 
+def size_bucket(size: int) -> str:
+    """按目标文件大小给实测样本分档；0 表示大小未知。"""
+    size = int(size or 0)
+    if size <= 0:
+        return ""
+    if size < BUCKET_SMALL_MAX:
+        return "small"
+    if size < BUCKET_MID_MAX:
+        return "mid"
+    return "large"
+
+
+def _entry_mbps(entry: dict, bucket: str) -> float:
+    """取该线路的参考吞吐：有同档样本用同档，否则退回整体样本。"""
+    if bucket:
+        sizes = entry.get("sizes")
+        if isinstance(sizes, dict):
+            sub = sizes.get(bucket)
+            if isinstance(sub, dict):
+                value = float(sub.get("mbps") or 0.0)
+                if value > 0:
+                    return value
+    return float(entry.get("mbps") or 0.0)
+
+
 def _pairs(url: str) -> list[tuple[str, str]]:
     """生成 (线路名, 候选地址) 列表，未排序。"""
     url = str(url or "").strip()
@@ -138,18 +170,24 @@ def _pairs(url: str) -> list[tuple[str, str]]:
     return pairs
 
 
-def candidates(url: str, *, prefer_mirror: bool = False) -> list[str]:
+def candidates(
+    url: str, *, prefer_mirror: bool = False, size: int = 0
+) -> list[str]:
     """返回该地址的所有可用线路，按“上次实测速度”排序。
 
     prefer_mirror=True 时，未测速的镜像线路排在原地址前面——适合
     版本号固定、内容不可变的大文件；清单类文件保持原地址优先，
     避免 jsDelivr 的 CDN 缓存让用户多等几天才看到更新。
+
+    size 是目标文件大小：已知时优先使用同档大小的实测吞吐排序，
+    没有同档样本再退回该线路的整体吞吐。
     """
     pairs = _pairs(url)
     if len(pairs) <= 1:
         return [candidate for _key, candidate in pairs]
 
     now = time.time()
+    bucket = size_bucket(size)
     routes = _read_state().get("routes") or {}
     measured: list[tuple[float, str, str]] = []
     untested: list[tuple[str, str]] = []
@@ -160,7 +198,7 @@ def candidates(url: str, *, prefer_mirror: bool = False) -> list[str]:
         if float(entry.get("blocked_until") or 0) > now:
             blocked.append((key, candidate))
             continue
-        mbps = float(entry.get("mbps") or 0.0)
+        mbps = _entry_mbps(entry, bucket)
         if mbps > 0:
             measured.append((mbps, key, candidate))
             continue
@@ -217,6 +255,25 @@ def note_result(
                     if previous <= 0
                     else previous * (1 - THROUGHPUT_ALPHA) + mbps * THROUGHPUT_ALPHA
                 )
+                bucket = size_bucket(size)
+                if bucket:
+                    sizes = entry.get("sizes")
+                    if not isinstance(sizes, dict):
+                        sizes = {}
+                        entry["sizes"] = sizes
+                    sub = sizes.get(bucket)
+                    if not isinstance(sub, dict):
+                        sub = {}
+                        sizes[bucket] = sub
+                    sub_previous = float(sub.get("mbps") or 0.0)
+                    sub["mbps"] = (
+                        mbps
+                        if sub_previous <= 0
+                        else sub_previous * (1 - THROUGHPUT_ALPHA)
+                        + mbps * THROUGHPUT_ALPHA
+                    )
+                    sub["samples"] = int(sub.get("samples") or 0) + 1
+                    sub["checked_at"] = now
         else:
             failures = int(entry.get("failures") or 0) + 1
             entry["checked_at"] = now

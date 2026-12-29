@@ -18,7 +18,12 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from darkitten import content_cache, downloader, net_tune  # noqa: E402
+from darkitten import (  # noqa: E402
+    content_cache,
+    download_telemetry,
+    downloader,
+    net_tune,
+)
 
 
 def _free_port() -> int:
@@ -174,6 +179,44 @@ class MultiSourceTests(unittest.TestCase):
             timeout=5,
         )
         self.assertEqual(dest.read_bytes(), self.payload)
+
+    def test_download_records_telemetry_traffic(self) -> None:
+        download_telemetry.reset()
+        server = self._start(self.payload, "range")
+        dest = Path(self.tmp.name) / "out.bin"
+        downloader.download_to_file(
+            _url(server),
+            dest,
+            sha1=self.sha1,
+            size=len(self.payload),
+            connections=4,
+            timeout=5,
+        )
+        data = download_telemetry.snapshot()
+        self.assertEqual(data["download_bytes"], len(self.payload))
+        self.assertEqual(data["download_files"], 1)
+        self.assertEqual(data["cache_hits"], 0)
+        download_telemetry.reset()
+
+    def test_existing_target_records_local_reuse(self) -> None:
+        download_telemetry.reset()
+        server = self._start(self.payload, "range")
+        dest = Path(self.tmp.name) / "out.bin"
+        for _ in range(2):
+            downloader.download_to_file(
+                _url(server),
+                dest,
+                sha1=self.sha1,
+                size=len(self.payload),
+                connections=2,
+                timeout=5,
+            )
+        data = download_telemetry.snapshot()
+        self.assertEqual(data["download_files"], 1)
+        self.assertEqual(data["local_hits"], 1)
+        self.assertEqual(data["local_bytes"], len(self.payload))
+        self.assertEqual(data["download_bytes"], len(self.payload))
+        download_telemetry.reset()
 
     def test_source_without_range_falls_back(self) -> None:
         primary = self._start(self.payload, "no-range")

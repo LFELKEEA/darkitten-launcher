@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import threading
+import time
 
 from . import net_tune
 
@@ -42,10 +43,93 @@ _PRESETS = {
 _lock = threading.RLock()
 _mode = MODE_AUTO
 _cap = 0
-_limiter: threading.BoundedSemaphore | None = None
-_limiter_budget = 0
-_task_limiter: threading.BoundedSemaphore | None = None
-_task_budget = 0
+_limiter: DynamicLimiter | None = None
+_task_limiter: DynamicLimiter | None = None
+
+
+class DynamicLimiter:
+    """容量可以原地调整的信号量。
+
+    旧实现每次预算变化都换一个新的 ``BoundedSemaphore``，正在下载的任务
+    仍握着旧对象，新任务却按新对象计数，实际连接数会叠加。这里让所有
+    任务始终共享同一个对象：缩容只影响后续申请，已持有的名额通过
+    ``release`` 自然归还；扩容立即唤醒等待者。
+    """
+
+    def __init__(self, capacity: int) -> None:
+        self._capacity = max(1, int(capacity))
+        self._used = 0
+        self._waiting = 0
+        self._condition = threading.Condition()
+
+    @property
+    def _value(self) -> int:
+        """剩余名额；保留这个属性方便旧代码和测试观察预算。"""
+        with self._condition:
+            return max(0, self._capacity - self._used)
+
+    def capacity(self) -> int:
+        with self._condition:
+            return self._capacity
+
+    def active(self) -> int:
+        with self._condition:
+            return self._used
+
+    def waiting(self) -> int:
+        with self._condition:
+            return self._waiting
+
+    def set_capacity(self, capacity: int) -> None:
+        capacity = max(1, int(capacity))
+        with self._condition:
+            if capacity == self._capacity:
+                return
+            self._capacity = capacity
+            self._condition.notify_all()
+
+    def acquire(self, blocking: bool = True, timeout: float | None = None) -> bool:
+        with self._condition:
+            if not blocking:
+                if self._used >= self._capacity:
+                    return False
+                self._used += 1
+                return True
+            if timeout is None:
+                while self._used >= self._capacity:
+                    self._waiting += 1
+                    try:
+                        self._condition.wait()
+                    finally:
+                        self._waiting -= 1
+                self._used += 1
+                return True
+            deadline = time.monotonic() + max(0.0, float(timeout))
+            while self._used >= self._capacity:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._waiting += 1
+                try:
+                    if not self._condition.wait(remaining):
+                        return False
+                finally:
+                    self._waiting -= 1
+            self._used += 1
+            return True
+
+    def release(self) -> None:
+        with self._condition:
+            if self._used > 0:
+                self._used -= 1
+            self._condition.notify()
+
+    def __enter__(self) -> "DynamicLimiter":
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self.release()
 
 
 def configure(mode: str = MODE_AUTO, connection_cap: int = 0) -> None:
@@ -61,6 +145,14 @@ def configure(mode: str = MODE_AUTO, connection_cap: int = 0) -> None:
     with _lock:
         _mode = mode
         _cap = cap
+        existing = (_limiter, _task_limiter)
+    # 已有实例立即套用新容量：如果只在下次 limiter()/stats() 访问时
+    # 才更新，运行中的任务切换模式后新上限可能迟迟不生效。
+    connections, tasks = existing
+    if connections is not None:
+        connections.set_capacity(connection_budget())
+    if tasks is not None:
+        tasks.set_capacity(task_budget())
 
 
 def mode() -> str:
@@ -147,25 +239,41 @@ def worker_limit(default: int) -> int:
     return max(1, min(value, max(4, connection_budget() // 2)))
 
 
-def limiter() -> threading.BoundedSemaphore:
-    """共享连接信号量；预算变化时换新，旧下载自然结束。"""
-    global _limiter, _limiter_budget
+def limiter() -> DynamicLimiter:
+    """共享连接限制器；预算变化时原地调整容量，不换对象。"""
+    global _limiter
     budget = connection_budget()
     with _lock:
-        if _limiter is None or _limiter_budget != budget:
-            _limiter = threading.BoundedSemaphore(budget)
-            _limiter_budget = budget
+        if _limiter is None:
+            _limiter = DynamicLimiter(budget)
+        else:
+            _limiter.set_capacity(budget)
         return _limiter
 
 
-def task_limiter() -> threading.BoundedSemaphore:
-    global _task_limiter, _task_budget
+def task_limiter() -> DynamicLimiter:
+    global _task_limiter
     budget = task_budget()
     with _lock:
-        if _task_limiter is None or _task_budget != budget:
-            _task_limiter = threading.BoundedSemaphore(budget)
-            _task_budget = budget
+        if _task_limiter is None:
+            _task_limiter = DynamicLimiter(budget)
+        else:
+            _task_limiter.set_capacity(budget)
         return _task_limiter
+
+
+def stats() -> dict[str, int]:
+    """实时占用，供下载中心显示；不会重置或新建限制器。"""
+    connections = limiter()
+    tasks = task_limiter()
+    return {
+        "connections_active": connections.active(),
+        "connections_waiting": connections.waiting(),
+        "connections_budget": connections.capacity(),
+        "tasks_active": tasks.active(),
+        "tasks_waiting": tasks.waiting(),
+        "tasks_budget": tasks.capacity(),
+    }
 
 
 def describe() -> dict[str, object]:
@@ -179,13 +287,12 @@ def describe() -> dict[str, object]:
         "task_budget": task_budget(),
         "file_connections": max_file_connections(),
         "network_level": level,
+        **stats(),
     }
 
 
 def reset_for_tests() -> None:
-    global _limiter, _limiter_budget, _task_limiter, _task_budget
+    global _limiter, _task_limiter
     with _lock:
         _limiter = None
-        _limiter_budget = 0
         _task_limiter = None
-        _task_budget = 0

@@ -2,20 +2,28 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
 
-from darkitten.packs import (
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from darkitten.packs import (  # noqa: E402
     OFFLINE_FULL,
     PACK_FORMAT_VERSION,
+    PackIncompleteError,
     PackError,
     PackOptions,
+    check_runtime_files,
     export_pack,
     import_pack,
     inspect_pack,
 )
+from darkitten.versions import check_installation, resolve_version
 
 
 class FakeInstaller:
@@ -196,6 +204,90 @@ class PackOfflineTests(unittest.TestCase):
                     inc, root / "target", "X", installer=FakeInstaller()
                 )
 
+    def test_incremental_rejects_output_same_as_base(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            game = root / "game"
+            version_dir = make_version(game)
+            (version_dir / "mods").mkdir()
+            (version_dir / "mods" / "a.jar").write_bytes(b"a")
+            base = root / "base.dklpack"
+            export_pack(game, "Test", base)
+            original = base.read_bytes()
+            with self.assertRaises(PackError):
+                export_pack(game, "Test", base, base_pack=base)
+            self.assertEqual(base.read_bytes(), original)
+            self.assertFalse(inspect_pack(base).requires_base)
+
+    def test_incremental_rejects_incremental_base(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            game = root / "game"
+            version_dir = make_version(game)
+            (version_dir / "mods").mkdir()
+            (version_dir / "mods" / "a.jar").write_bytes(b"a")
+            base = root / "base.dklpack"
+            export_pack(game, "Test", base)
+            (version_dir / "mods" / "b.jar").write_bytes(b"b")
+            inc = root / "inc.dklpack"
+            export_pack(game, "Test", inc, base_pack=base)
+            with self.assertRaises(PackError):
+                export_pack(game, "Test", root / "inc2.dklpack", base_pack=inc)
+            self.assertFalse((root / "inc2.dklpack").exists())
+
+    def test_resume_replaces_same_size_corrupt_content(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            game = root / "game"
+            target = root / "target"
+            version_dir = make_version(game)
+            (version_dir / "mods").mkdir()
+            (version_dir / "mods" / "a.jar").write_bytes(b"AAAA")
+            pack = root / "base.dklpack"
+            export_pack(game, "Test", pack)
+
+            existing = target / "versions" / "Imported" / "mods"
+            existing.mkdir(parents=True)
+            (existing / "a.jar").write_bytes(b"BBBB")  # 同大小，内容不同
+
+            result = import_pack(
+                pack,
+                target,
+                "Imported",
+                resume=True,
+                isolated=True,
+                installer=FakeInstaller(),
+            )
+            self.assertEqual((existing / "a.jar").read_bytes(), b"AAAA")
+            self.assertGreaterEqual(result.imported_files, 1)
+
+    def test_resume_skips_matching_content(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            game = root / "game"
+            target = root / "target"
+            version_dir = make_version(game)
+            (version_dir / "mods").mkdir()
+            (version_dir / "mods" / "a.jar").write_bytes(b"AAAA")
+            pack = root / "base.dklpack"
+            export_pack(game, "Test", pack)
+
+            existing = target / "versions" / "Imported" / "mods"
+            existing.mkdir(parents=True)
+            (existing / "a.jar").write_bytes(b"AAAA")
+
+            result = import_pack(
+                pack,
+                target,
+                "Imported",
+                resume=True,
+                isolated=True,
+                installer=FakeInstaller(),
+            )
+            self.assertEqual((existing / "a.jar").read_bytes(), b"AAAA")
+            self.assertEqual(result.imported_files, 0)
+            self.assertEqual(result.skipped_files, 1)
+
     def test_tampered_index_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -216,6 +308,199 @@ class PackOfflineTests(unittest.TestCase):
                     dst.writestr(item, data)
             with self.assertRaises(PackError):
                 inspect_pack(broken)
+
+    def test_full_offline_blocks_missing_client_jar(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            game = root / "game"
+            version_dir = make_version(game)
+            (version_dir / "mods").mkdir()
+            (version_dir / "mods" / "a.jar").write_bytes(b"a")
+            (version_dir / "Test.jar").unlink()
+            pack = root / "full.dklpack"
+            with self.assertRaises(PackIncompleteError) as ctx:
+                export_pack(
+                    game,
+                    "Test",
+                    pack,
+                    options=PackOptions(offline=OFFLINE_FULL),
+                )
+            report = ctx.exception.report
+            self.assertEqual(report.missing_counts(), {"client_jar": 1})
+            self.assertIn("客户端 jar 1 个", str(ctx.exception))
+            self.assertFalse(pack.exists())
+
+    def test_full_offline_blocks_missing_asset_object(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            game = root / "game"
+            version_dir = make_version(game)
+            (version_dir / "mods").mkdir()
+            (version_dir / "mods" / "a.jar").write_bytes(b"a")
+            digest = "ab" * 20
+            (game / "assets" / "indexes" / "test-assets.json").write_text(
+                json.dumps({"objects": {"missing": {"hash": digest}}}),
+                encoding="utf-8",
+            )
+            pack = root / "full.dklpack"
+            with self.assertRaises(PackIncompleteError) as ctx:
+                export_pack(
+                    game,
+                    "Test",
+                    pack,
+                    options=PackOptions(offline=OFFLINE_FULL),
+                )
+            self.assertEqual(
+                ctx.exception.report.missing_counts(), {"asset_object": 1}
+            )
+            self.assertIn("资源文件 1 个", str(ctx.exception))
+            self.assertFalse(pack.exists())
+
+    def test_full_offline_blocks_unusable_asset_index(self) -> None:
+        cases = {
+            "损坏 JSON": "{not json",
+            "顶层不是对象": "[]",
+            "缺少 objects": json.dumps({"virtual": True}),
+            "objects 不是对象": json.dumps({"objects": []}),
+            "条目不是对象": json.dumps({"objects": {"x": "bad"}}),
+            "哈希无效": json.dumps({"objects": {"x": {"hash": "nope"}}}),
+        }
+        for label, content in cases.items():
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                game = root / "game"
+                version_dir = make_version(game)
+                (version_dir / "mods").mkdir()
+                (version_dir / "mods" / "a.jar").write_bytes(b"a")
+                (game / "assets" / "indexes" / "test-assets.json").write_text(
+                    content, encoding="utf-8"
+                )
+                resolved = resolve_version(game, "Test")
+                report = check_runtime_files(game, resolved)
+                self.assertFalse(report.complete)
+                self.assertEqual(
+                    report.missing_counts(), {"asset_index": 1}, label
+                )
+                self.assertIn(
+                    "资源索引损坏",
+                    check_installation(game, resolved, check_assets=True),
+                    label,
+                )
+
+                pack = root / "full.dklpack"
+                with self.assertRaises(PackIncompleteError) as ctx:
+                    export_pack(
+                        game,
+                        "Test",
+                        pack,
+                        options=PackOptions(offline=OFFLINE_FULL),
+                    )
+                self.assertEqual(
+                    ctx.exception.report.missing_counts(), {"asset_index": 1}
+                )
+                self.assertFalse(pack.exists())
+
+    def test_full_offline_blocks_missing_library(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            game = root / "game"
+            version_dir = make_version(game)
+            data = json.loads(
+                (version_dir / "Test.json").read_text(encoding="utf-8")
+            )
+            data["libraries"] = [
+                {
+                    "name": "org.example:demo:1.0",
+                    "downloads": {
+                        "artifact": {
+                            "path": "org/example/demo/1.0/demo-1.0.jar",
+                            "sha1": "0" * 40,
+                            "size": 10,
+                        }
+                    },
+                }
+            ]
+            (version_dir / "Test.json").write_text(
+                json.dumps(data), encoding="utf-8"
+            )
+            (version_dir / "mods").mkdir()
+            (version_dir / "mods" / "a.jar").write_bytes(b"a")
+            pack = root / "full.dklpack"
+            with self.assertRaises(PackIncompleteError) as ctx:
+                export_pack(
+                    game,
+                    "Test",
+                    pack,
+                    options=PackOptions(offline=OFFLINE_FULL),
+                )
+            self.assertIn("library", ctx.exception.report.missing_counts())
+
+    def test_runtime_check_reports_complete_and_counts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            game = root / "game"
+            version_dir = make_version(game)
+            (version_dir / "mods").mkdir()
+            (version_dir / "mods" / "a.jar").write_bytes(b"a")
+            resolved = resolve_version(game, "Test")
+            report = check_runtime_files(game, resolved)
+            self.assertTrue(report.complete)
+            self.assertEqual(report.total, len(report.present))
+            self.assertIn("齐全", report.summary())
+
+            digest = "cd" * 20
+            (game / "assets" / "indexes" / "test-assets.json").write_text(
+                json.dumps(
+                    {
+                        "objects": {
+                            "ok": {"hash": digest},
+                            "missing": {"hash": "ef" * 20},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (game / "assets" / "objects" / digest[:2]).mkdir(
+                parents=True, exist_ok=True
+            )
+            (game / "assets" / "objects" / digest[:2] / digest).write_bytes(
+                b"asset"
+            )
+            report = check_runtime_files(game, resolved)
+            self.assertFalse(report.complete)
+            self.assertEqual(report.missing_counts(), {"asset_object": 1})
+            self.assertTrue(
+                any("ef" in line for line in report.detail_lines())
+            )
+
+    def test_full_offline_marks_runtime_checked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            game = root / "game"
+            version_dir = make_version(game)
+            (version_dir / "mods").mkdir()
+            (version_dir / "mods" / "a.jar").write_bytes(b"a")
+            digest = "12" * 20
+            (game / "assets" / "indexes" / "test-assets.json").write_text(
+                json.dumps({"objects": {"ok": {"hash": digest}}}),
+                encoding="utf-8",
+            )
+            (game / "assets" / "objects" / digest[:2]).mkdir(
+                parents=True, exist_ok=True
+            )
+            (game / "assets" / "objects" / digest[:2] / digest).write_bytes(
+                b"asset"
+            )
+            pack = root / "full.dklpack"
+            export_pack(
+                game,
+                "Test",
+                pack,
+                options=PackOptions(offline=OFFLINE_FULL),
+            )
+            info = inspect_pack(pack)
+            self.assertTrue(info.manifest.get("runtime_checked"))
+            self.assertTrue(info.is_full_offline)
 
     def test_v1_pack_still_imports(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -22,7 +22,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import content_cache
+from . import content_cache, download_telemetry
 from .config import APP_NAME
 
 DEFAULT_PORT = 39271
@@ -283,6 +283,11 @@ def fetch(sha1: str, dest: Path | str, size: int = 0) -> bool:
         if result:
             with _lock:
                 _peer_down.pop(base, None)
+            try:
+                actual = destination.stat().st_size
+            except OSError:
+                actual = int(size or 0)
+            download_telemetry.note_lan_hit(actual)
             return True
         if result is None:
             with _lock:

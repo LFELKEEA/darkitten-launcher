@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import sys
 import tempfile
 import unittest
@@ -14,6 +15,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from darkitten import servers as servers_module  # noqa: E402
+from darkitten.optimize import InstalledOptimization  # noqa: E402
 from darkitten.server_optimize import (  # noqa: E402
     SERVER_JVM_ARGS,
     apply_server_optimization,
@@ -246,6 +248,61 @@ class ServerApplyRestoreTests(unittest.TestCase):
         messages = [message for _percent, message in events]
         self.assertIn("内存与 JVM 参数已写入，重启服务端后生效", messages)
         self.assertEqual(messages[-1], "内存与 JVM 参数已应用，重启服务端后生效")
+
+    def test_rollback_snapshot_is_saved_before_settings_change(self) -> None:
+        plan = build_server_plan(self.info, total_ram_mb=16384)
+        with mock.patch(
+            "darkitten.server_optimize.save_server",
+            side_effect=RuntimeError("磁盘写入失败"),
+        ):
+            with self.assertRaises(RuntimeError):
+                apply_server_optimization(plan, install_mods=False)
+
+        state = json.loads(
+            (
+                self.info.path / ".dkl-optimize" / "state.json"
+            ).read_text(encoding="utf-8")
+        )
+        self.assertTrue(state["active"])
+        self.assertEqual(
+            state["settings"], {"memory": 4096, "jvm_args": ""}
+        )
+
+    def test_completed_mod_is_recorded_before_install_finishes(self) -> None:
+        plan = build_server_plan(self.info, total_ram_mb=16384)
+        plan.missing = [mod for mod in plan.missing if mod.slug == "ferrite-core"]
+
+        def fake_install(installer, mods, *, base, progress, cancel_event=None):
+            installer.installed.append(
+                InstalledOptimization(
+                    kind="mod",
+                    slug="ferrite-core",
+                    title="FerriteCore",
+                    filename=JAR_NAME,
+                    sha1=JAR_SHA1,
+                    version_id="version-1",
+                    project_id="FERRITE01",
+                )
+            )
+            installer.on_installed(installer.installed[-1])
+            raise RuntimeError("模拟安装中断")
+
+        with mock.patch(
+            "darkitten.server_optimize.install_optimization_mods",
+            fake_install,
+        ):
+            with self.assertRaises(RuntimeError):
+                apply_server_optimization(plan)
+
+        state = json.loads(
+            (
+                self.info.path / ".dkl-optimize" / "state.json"
+            ).read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            [entry["filename"] for entry in state["installed"]], [JAR_NAME]
+        )
+        self.assertTrue(state["active"])
 
     def test_restore_brings_back_settings_and_moves_jar(self) -> None:
         self._patch_network()

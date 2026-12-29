@@ -348,6 +348,10 @@ def prefer_cache() -> bool:
 
 def _step(delta: int, floor: str | None = None) -> None:
     profile = current()
+    if delta < 0 and profile.level == "offline":
+        # offline 只由探测结果解除。下载失败只能说明仍然不可用，
+        # 不能借 floor="weak" 反向把档位升上去。
+        return
     try:
         index = LEVELS.index(profile.level)
     except ValueError:

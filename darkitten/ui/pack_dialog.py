@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
+    QDialog,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -35,12 +37,15 @@ from ..packs import (
     PACK_EXTENSION,
     PackInfo,
     PackOptions,
+    check_runtime_files,
     human_size,
     inspect_pack,
     normalize_version_id,
     unique_version_id,
 )
 from ..paths import version_game_dir
+from ..stage_timing import StageEtaTracker
+from ..versions import resolve_version
 from ..workers import (
     CurseForgePackImportWorker,
     ModrinthPackImportWorker,
@@ -143,6 +148,65 @@ class _PackInspectWorker(QObject):
         self.ready.emit(kind, info, error)
 
 
+class _OfflineIncompleteDialog(StyledDialog):
+    """完整离线文件不全时，让用户选择补齐、降级轻量包或取消。"""
+
+    REPAIR = "repair"
+    LIGHT = "light"
+
+    def __init__(self, parent: QWidget, report) -> None:
+        super().__init__(
+            parent,
+            "完整离线包缺少文件",
+            "warning",
+            colors()["orange"],
+            width=520,
+        )
+        self.choice = ""
+        text = QLabel(
+            "当前版本还缺少运行所需的文件，直接导出会得到一个宣传为"
+            "完整离线、实际导入后仍要联网的包。"
+        )
+        text.setObjectName("DialogText")
+        text.setWordWrap(True)
+        self.body.addWidget(text)
+
+        detail = QFrame()
+        detail.setObjectName("SoftCard")
+        detail.setAttribute(Qt.WA_StyledBackground, True)
+        detail_layout = QVBoxLayout(detail)
+        detail_layout.setContentsMargins(12, 10, 12, 10)
+        summary = QLabel(
+            report.summary()
+            + "\n\n"
+            + "\n".join(report.detail_lines(8))
+        )
+        summary.setObjectName("Tiny")
+        summary.setWordWrap(True)
+        detail_layout.addWidget(summary)
+        self.body.addWidget(detail)
+
+        hint = QLabel(
+            "「补齐后打包」会先通过当前下载线路补齐缺失文件，再重新检查；"
+            "「改为轻量包」只带整合包内容，导入时再联网补齐。"
+        )
+        hint.setObjectName("Tiny")
+        hint.setWordWrap(True)
+        self.body.addWidget(hint)
+
+        self.add_button("取消", "Secondary", self.reject)
+        self.add_button(
+            "改为轻量包", "Secondary", lambda: self._choose(self.LIGHT)
+        )
+        self.add_button(
+            "补齐后打包", "Primary", lambda: self._choose(self.REPAIR)
+        )
+
+    def _choose(self, choice: str) -> None:
+        self.choice = choice
+        self.accept()
+
+
 class PackExportDialog(StyledDialog):
     """把当前版本连同 mods / config 打包成 .dklpack。"""
 
@@ -154,6 +218,7 @@ class PackExportDialog(StyledDialog):
         self._busy = False
         self._result_path = ""
         self._base_pack: Path | None = None
+        self._stage_eta = StageEtaTracker()
 
         run_dir = version_game_dir(
             self.main.config.game_path,
@@ -374,6 +439,26 @@ class PackExportDialog(StyledDialog):
         if not self.name_edit.text().strip():
             self._show_error("给纸箱写个名字吧，空名字会被猫猫叼走。")
             return
+        repair_missing = False
+        if self.offline_box.isChecked():
+            try:
+                resolved = resolve_version(
+                    self.main.config.game_path, self.version_id
+                )
+                report = check_runtime_files(
+                    self.main.config.game_path, resolved
+                )
+            except Exception as exc:
+                self._show_error(f"完整离线检查失败：{exc}")
+                return
+            if not report.complete:
+                dialog = _OfflineIncompleteDialog(self, report)
+                if dialog.exec() != QDialog.Accepted:
+                    return
+                if dialog.choice == _OfflineIncompleteDialog.LIGHT:
+                    self.offline_box.setChecked(False)
+                else:
+                    repair_missing = True
         default_name = normalize_version_id(self.name_edit.text()) or self.version_id
         path, _ = QFileDialog.getSaveFileName(
             self,
@@ -386,6 +471,15 @@ class PackExportDialog(StyledDialog):
         output = Path(path)
         if output.suffix.lower() != PACK_EXTENSION:
             output = output.with_suffix(PACK_EXTENSION)
+        if self._base_pack is not None:
+            same_path = os.path.normcase(
+                os.path.abspath(self._base_pack)
+            ) == os.path.normcase(os.path.abspath(output))
+            if same_path:
+                self._show_error(
+                    "增量包不能覆盖自己的基础包，请换一个文件名。"
+                )
+                return
         self._begin_busy()
         worker = PackExportWorker(
             self.main.config.game_path,
@@ -396,6 +490,9 @@ class PackExportDialog(StyledDialog):
             options=self._options(),
             isolated=self.main.config.version_isolation,
             base_pack=self._base_pack,
+            repair_missing=repair_missing,
+            source=self.main.config.download_source,
+            threads=self.main.config.download_threads,
             parent=self,
         )
         self._worker = worker
@@ -407,6 +504,7 @@ class PackExportDialog(StyledDialog):
     def _begin_busy(self) -> None:
         self._busy = True
         self._hide_error()
+        self._stage_eta.reset()
         self.name_edit.setEnabled(False)
         self.desc_edit.setEnabled(False)
         for box in self.option_boxes.values():
@@ -422,7 +520,8 @@ class PackExportDialog(StyledDialog):
 
     def _on_progress(self, percent: int, message: str) -> None:
         self.progress.setValue(percent)
-        self.progress_text.setText(message)
+        note = self._stage_eta.describe(message)
+        self.progress_text.setText(f"{message} · {note}" if note else message)
 
     def _on_finished(self, success: bool, message: str, path: str) -> None:
         self._busy = False

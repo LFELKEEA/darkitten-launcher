@@ -51,6 +51,8 @@ def _restart_launcher() -> None:
     arguments = sys.argv[1:] if getattr(sys, "frozen", False) else sys.argv
     QProcess.startDetached(program, arguments, str(PROJECT_DIR))
     if app is not None:
+        # 应用级退出不能被“关闭到托盘”的选择框拦住，否则崩溃重启会卡死。
+        app.setProperty("dkl_force_quit", True)
         app.quit()
     else:
         os._exit(0)
@@ -422,6 +424,8 @@ def main() -> int:
             _debug("capturing screenshot")
             saved = window.grab().save(shot)
             _debug(f"screenshot saved={saved}")
+            # 截图模式是自动化退出，不能触发主窗口的“关闭到托盘”选择框。
+            app.setProperty("dkl_force_quit", True)
             app.quit()
 
         QTimer.singleShot(max(300, delay), prepare)

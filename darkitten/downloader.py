@@ -23,6 +23,7 @@ from .config import APP_VERSION
 from .stage_timing import format_duration
 from . import (
     content_cache,
+    download_telemetry,
     host_stats,
     lan_cache,
     mirrors,
@@ -632,6 +633,7 @@ def _limited_http_open(
     url: str,
     *,
     limiter: threading.BoundedSemaphore | None = None,
+    cancel_event: threading.Event | None = None,
     **kwargs,
 ):
     """按批次预算申请一个连接名额，响应关闭后再释放。
@@ -639,14 +641,26 @@ def _limited_http_open(
     整合包会把多个文件同时交给下载器，单个文件又可能开分段连接；
     没有总预算时，24 个工作线程 × 每个 8 条连接会瞬间打出上百个
     socket，反而让每条连接都变慢。
+
+    有取消信号时用小超时循环申请名额，等待期间也能及时响应暂停或
+    取消；没有取消信号的调用点保持原来的无限等待语义。
     """
-    if limiter is not None:
-        limiter.acquire()
+    acquired = False
     try:
+        if limiter is not None:
+            if cancel_event is None:
+                limiter.acquire()
+            else:
+                while not limiter.acquire(timeout=0.25):
+                    if cancel_event.is_set():
+                        raise DownloadCancelled()
+                if cancel_event.is_set():
+                    raise DownloadCancelled()
+            acquired = True
         with http_open(url, **kwargs) as response:
             yield response
     finally:
-        if limiter is not None:
+        if acquired:
             limiter.release()
 
 
@@ -690,6 +704,7 @@ def _probe(
                 with _limited_http_open(
                     url,
                     limiter=limiter,
+                    cancel_event=cancel_event,
                     timeout=net_tune.manifest_timeout(),
                     headers={"Range": "bytes=0-0"},
                     guard=guard,
@@ -966,6 +981,7 @@ def _download_segment(
             with _limited_http_open(
                 url,
                 limiter=limiter,
+                cancel_event=cancel_event,
                 timeout=timeout,
                 headers={"Range": f"bytes={request_start}-{target_end()}"},
                 guard=guard,
@@ -1006,6 +1022,7 @@ def _download_segment(
                             chunk = chunk[:limit]
                         fp.write(chunk)
                         written += len(chunk)
+                        download_telemetry.note_download(len(chunk))
                         window_bytes += len(chunk)
                         if guard is not None:
                             guard.touch()
@@ -1338,6 +1355,7 @@ def _download_single(
             with _limited_http_open(
                 url,
                 limiter=limiter,
+                cancel_event=cancel_event,
                 timeout=timeout,
                 headers=headers,
                 guard=guard,
@@ -1382,6 +1400,7 @@ def _download_single(
                         fp.write(chunk)
                         digest.update(chunk)
                         written += len(chunk)
+                        download_telemetry.note_download(len(chunk))
                         window_bytes += len(chunk)
                         if guard is not None:
                             guard.touch()
@@ -1845,6 +1864,7 @@ def download_to_file(
             if existing >= 0 and (not size or existing == int(size)):
                 if _sha1_file(dest).lower() == key:
                     content_cache.ingest(dest, key, size=existing)
+                    download_telemetry.note_local_reuse(existing)
                     if progress_cb is not None:
                         progress_cb(existing, existing)
                     return existing
@@ -1909,6 +1929,7 @@ def download_to_file(
             guard.stop()
         # 记录实测吞吐：清单测速只能反映延迟，真正下载后才能知道哪条线路快。
         sources.note_throughput(url, written, time.monotonic() - started)
+        download_telemetry.note_download_done()
         if key:
             content_cache.ingest(dest, key, size=written)
         return written
@@ -1937,7 +1958,9 @@ def download_with_mirrors(
     TransferError，并带上最后几条线路的错误原因。
     """
     cancel_event = cancel_event or threading.Event()
-    routes = mirrors.candidates(url, prefer_mirror=True)
+    # 已知文件大小时按同档实测吞吐排序，避免小文件快、大文件慢的线路
+    # 被优先选中。
+    routes = mirrors.candidates(url, prefer_mirror=True, size=size)
     if not routes:
         raise TransferError("没有可用的下载地址")
     errors: list[str] = []
@@ -2254,7 +2277,30 @@ def download_batch(
             stop_watch.set()
         return True
 
+    @contextlib.contextmanager
+    def task_slot():
+        """占用一个全局任务名额，多个批次同时运行时也不会叠加。
+
+        以前只有统计接口会访问 task_limiter，实际下载工作从未申请名额，
+        两个整合包同时导入时任务数直接翻倍，下载中心显示的占用也一直是
+        0。这里按文件占用、结束归还，缩容时新任务等待，旧任务自然退出。
+        """
+        limiter = scheduler.task_limiter()
+        while True:
+            if cancel_event.is_set():
+                raise DownloadCancelled()
+            if limiter.acquire(timeout=0.25):
+                break
+        try:
+            yield
+        finally:
+            limiter.release()
+
     def run_task(index: int, task: BatchDownload) -> bool:
+        with task_slot():
+            return _run_task(index, task)
+
+    def _run_task(index: int, task: BatchDownload) -> bool:
         if cancel_event.is_set():
             raise DownloadCancelled()
         task.dest = Path(task.dest)
@@ -2324,6 +2370,7 @@ def download_batch(
                 if retry_index:
                     with lock:
                         state["retries"] += 1
+                    download_telemetry.note_retry()
                 try:
                     attempt(
                         candidates[0], task, index, extra_urls=candidates[1:]
@@ -2495,6 +2542,7 @@ def download_batch(
                         raise DownloadCancelled()
                     with lock:
                         state["retries"] += 1
+                    download_telemetry.note_retry()
                     reset_file(index)
                     if run_task(index, task_list[index]):
                         successes += 1

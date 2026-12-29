@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -18,7 +20,17 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..stage_timing import format_duration
+try:  # PySide6 自带 shiboken6；打包异常时退化为直接 emit。
+    from shiboken6 import isValid as _qt_is_valid
+except Exception:  # pragma: no cover
+    def _qt_is_valid(obj) -> bool:
+        return True
+
+
+from .. import content_cache, download_telemetry, host_stats, scheduler
+from ..config import APP_DIR
+from ..disk_tune import human_bytes
+from ..stage_timing import StageEtaTracker, format_duration
 from ..workers import ModDownloadWorker
 from . import icons
 from .dialogs import StyledDialog
@@ -34,10 +46,19 @@ TASK_CANCELLED = "cancelled"
 
 IMPORT_TYPES = {"modpack", "version-import", "local-import"}
 INSTALL_TYPES = {"version-install", "loader-install", "server-install"}
-HEAVY_TYPES = IMPORT_TYPES | INSTALL_TYPES
+PREFETCH_TYPES = {"version-prefetch"}
+HEAVY_TYPES = IMPORT_TYPES | INSTALL_TYPES | PREFETCH_TYPES
 # 大任务只放一个进门，避免两个整合包互相拖慢；小任务可以并行。
 HEAVY_LIMIT = 1
 LIGHT_LIMIT = 4
+# 前台任务结束并空闲这么久后，才轮到后台预下载；避免刚空下来就抢带宽。
+BACKGROUND_IDLE_SECONDS = 8.0
+BACKGROUND_LIMIT = 1
+
+# 只持久化能完整重建的任务（单文件 Mod 下载）；批量、整合包任务的
+# 闭包没法序列化，重启后不恢复，避免恢复出一个跑不起来的空壳。
+RESUME_PATH = APP_DIR / "cache" / "download-resume.json"
+RESUME_VERSION = 1
 
 
 @dataclass
@@ -59,11 +80,16 @@ class DownloadTask:
     restart: Callable[[], QObject] | None = None
     forward_log: bool = True
     pause_requested: bool = False
+    # 后台预下载：只有前台任务空闲时才启动，前台一来就让出。
+    background: bool = False
+    auto_resume: bool = False
     created_at: float = field(default_factory=time.time)
     finished_at: float = 0.0
     queued_at: float = 0.0
     started_at: float = 0.0
     active_seconds: float = 0.0
+    # 可跨进程恢复的任务在这里存重建参数；为空表示不支持恢复。
+    resume_data: dict | None = None
 
     @property
     def running(self) -> bool:
@@ -81,6 +107,8 @@ class DownloadTask:
     def action_text(self) -> str:
         if self.content_type in IMPORT_TYPES:
             return "导入中"
+        if self.content_type in PREFETCH_TYPES:
+            return "预下载中"
         if self.content_type in INSTALL_TYPES:
             return "安装中"
         return "下载中"
@@ -138,7 +166,7 @@ class DownloadCenter(QObject):
     task_finished = Signal(object)
     tasks_changed = Signal()
 
-    def __init__(self, main) -> None:
+    def __init__(self, main, *, state_path: Path | None = None) -> None:
         super().__init__(main)
         self.main = main
         self._tasks: dict[int, DownloadTask] = {}
@@ -148,6 +176,18 @@ class DownloadCenter(QObject):
         self._stint_started: dict[int, float] = {}
         self._next_id = 1
         self._pumping = False
+        self._state_path = (
+            Path(state_path) if state_path is not None else RESUME_PATH
+        )
+        self._restored = False
+        self._persist_progress: dict[int, int] = {}
+        # 每个任务独立记录阶段进度，用来估算校验/解压等阶段的剩余时间。
+        self._stage_trackers: dict[int, StageEtaTracker] = {}
+        # 后台预下载要等前台任务空下来一段时间再开始。
+        self._background_ready_at = 0.0
+        self._background_timer = QTimer(self)
+        self._background_timer.setSingleShot(True)
+        self._background_timer.timeout.connect(self._pump)
         # 进度信号每 0.12 秒一次。如果每次都通知全局，顶栏 chip、下载窗口
         # 和底栏导入状态会一直重排重绘，启动器明显发卡。行内进度仍走
         # task_progress 实时更新，这里只节流全局刷新。
@@ -183,6 +223,39 @@ class DownloadCenter(QObject):
         version_data = dict(version)
         mod_metadata = task.metadata if task.content_type == "mod" else None
 
+        make_worker = self._mod_worker_factory(
+            version_data,
+            target,
+            int(threads),
+            str(source),
+            mod_metadata,
+        )
+        task.restart = make_worker
+        task.resume_data = {
+            "kind": "mod",
+            "version": version_data,
+            "target": str(target),
+            "threads": int(threads),
+            "title": task.title,
+            "content_type": task.content_type,
+            "source": task.source,
+            "metadata": dict(task.metadata),
+            "pack_mode": task.pack_mode,
+        }
+        self._register_task(task)
+        self._save_resume_tasks()
+        self._attach_worker(task, make_worker())
+        self._admit(task)
+        return task
+
+    def _mod_worker_factory(
+        self,
+        version_data: dict,
+        target: Path,
+        threads: int,
+        source: str,
+        metadata: dict | None,
+    ) -> Callable[[], QObject]:
         def make_worker() -> ModDownloadWorker:
             # 暂停后继续时重新建一个 worker，下载器会接着 .part 分片走。
             return ModDownloadWorker(
@@ -191,17 +264,15 @@ class DownloadCenter(QObject):
                 threads=threads,
                 parent=None,
                 source=source,
-                metadata=mod_metadata,
+                metadata=metadata,
             )
 
-        task.restart = make_worker
-        self._tasks[task_id] = task
-        self._order.append(task_id)
-        relay = _TaskRelay(self, task_id)
-        self._relays[task_id] = relay
-        self._attach_worker(task, make_worker())
-        self._admit(task)
-        return task
+        return make_worker
+
+    def _register_task(self, task: DownloadTask) -> None:
+        self._tasks[task.id] = task
+        self._order.append(task.id)
+        self._relays[task.id] = _TaskRelay(self, task.id)
 
     def start_worker(
         self,
@@ -217,6 +288,7 @@ class DownloadCenter(QObject):
         cancel_cb: Callable[[], None] | None = None,
         restart: Callable[[], QObject] | None = None,
         forward_log: bool = True,
+        background: bool = False,
     ) -> DownloadTask:
         """接管任意带 progress/finished/cancel 的工作线程。
 
@@ -241,6 +313,7 @@ class DownloadCenter(QObject):
             cancel_cb=cancel_cb,
             restart=restart,
             forward_log=forward_log,
+            background=bool(background),
         )
         self._tasks[task_id] = task
         self._order.append(task_id)
@@ -249,6 +322,139 @@ class DownloadCenter(QObject):
         self._attach_worker(task, worker)
         self._admit(task)
         return task
+
+    # ------------------------------------------------------------------
+    # 跨进程恢复
+
+    def restore_resume_tasks(self) -> int:
+        """把上次退出时未完成的单文件 Mod 下载恢复为暂停任务。
+
+        不自动开始下载：启动器刚起来时网络和磁盘都忙，交给用户点“继续”。
+        返回恢复数量。
+        """
+        if self._restored:
+            return 0
+        self._restored = True
+        try:
+            data = json.loads(self._state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            return 0
+        if not isinstance(data, dict):
+            return 0
+        try:
+            version = int(data.get("version") or 0)
+        except (TypeError, ValueError):
+            version = 0
+        if version != RESUME_VERSION:
+            return 0
+        entries = data.get("tasks")
+        if not isinstance(entries, list):
+            return 0
+        restored = 0
+        # 完整恢复，不设人为上限：截断会让后面的任务在下次保存时
+        # 被当成“已完成”而永久丢失，用户也看不到还有未完成项。
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            try:
+                task = self._restore_mod_task(entry)
+            except Exception:
+                task = None
+            if task is not None:
+                restored += 1
+        if restored:
+            QTimer.singleShot(0, self.tasks_changed.emit)
+        return restored
+
+    def _restore_mod_task(self, entry: dict) -> DownloadTask | None:
+        if str(entry.get("kind") or "") != "mod":
+            return None
+        version_data = entry.get("version")
+        target_text = str(entry.get("target") or "").strip()
+        if not isinstance(version_data, dict) or not target_text:
+            return None
+        target = Path(target_text)
+        # 实例目录被删掉时不再恢复，避免往空目录里下载。
+        if not target.is_dir():
+            return None
+        try:
+            threads = max(1, min(32, int(entry.get("threads") or 8)))
+        except (TypeError, ValueError):
+            threads = 8
+        metadata = entry.get("metadata")
+        if not isinstance(metadata, dict):
+            metadata = {}
+        source = str(entry.get("source") or "modrinth")
+        content_type = str(entry.get("content_type") or "mod")
+        task_id = self._next_id
+        self._next_id += 1
+        task = DownloadTask(
+            id=task_id,
+            title=str(entry.get("title") or "Mod 下载"),
+            content_type=content_type,
+            source=source,
+            target=target,
+            pack_mode=bool(entry.get("pack_mode")),
+            metadata=dict(metadata),
+        )
+        task.restart = self._mod_worker_factory(
+            dict(version_data), target, threads, source, metadata
+        )
+        task.resume_data = {
+            "kind": "mod",
+            "version": dict(version_data),
+            "target": str(target),
+            "threads": threads,
+            "title": task.title,
+            "content_type": task.content_type,
+            "source": task.source,
+            "metadata": dict(metadata),
+            "pack_mode": task.pack_mode,
+        }
+        try:
+            task.progress = max(0, min(100, int(entry.get("progress") or 0)))
+        except (TypeError, ValueError):
+            task.progress = 0
+        task.status = TASK_PAUSED
+        task.message = "上次退出时未完成，点击继续"
+        self._register_task(task)
+        return task
+
+    def _save_resume_tasks(self) -> None:
+        """原子写回未完成的可恢复任务；没有条目时删掉旧文件。"""
+        entries: list[dict] = []
+        for task_id in self._order:
+            task = self._tasks.get(task_id)
+            if task is None or not task.resume_data:
+                continue
+            if task.status in (TASK_SUCCESS, TASK_ERROR, TASK_CANCELLED):
+                continue
+            entry = dict(task.resume_data)
+            entry["progress"] = max(0, min(100, int(task.progress)))
+            entry["saved_at"] = time.time()
+            try:
+                json.dumps(entry, ensure_ascii=False)
+            except (TypeError, ValueError):
+                # 元数据里有不可序列化的对象：这条不持久化，不拖累其它任务。
+                continue
+            entries.append(entry)
+        path = self._state_path
+        try:
+            if not entries:
+                path.unlink(missing_ok=True)
+                return
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temp = path.with_name(path.name + ".tmp")
+            temp.write_text(
+                json.dumps(
+                    {"version": RESUME_VERSION, "tasks": entries},
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            temp.replace(path)
+        except OSError:
+            pass
 
     # ------------------------------------------------------------------
     # 队列与调度
@@ -270,12 +476,26 @@ class DownloadCenter(QObject):
                 log_line.connect(self.main.log)
 
     def _admit(self, task: DownloadTask) -> None:
+        if task.background:
+            task.status = TASK_QUEUED
+            task.message = "后台预下载：等待前台任务结束并空闲"
+            task.queued_at = time.monotonic()
+            self._queue.append(task.id)
+            self._background_ready_at = max(
+                self._background_ready_at,
+                time.monotonic() + BACKGROUND_IDLE_SECONDS,
+            )
+            self.tasks_changed.emit()
+            self._pump()
+            return
         # 没有续传工厂的任务无法安全重启，保持旧行为立即运行。
         if task.restart is None:
+            self._yield_background()
             task.status = TASK_RUNNING
             self.tasks_changed.emit()
             self._launch(task)
             return
+        self._yield_background()
         task.status = TASK_QUEUED
         task.message = "已加入下载队列"
         task.queued_at = time.monotonic()
@@ -291,14 +511,10 @@ class DownloadCenter(QObject):
             try:
                 worker = task.restart()
             except Exception as exc:
-                task.status = TASK_ERROR
-                task.error = str(exc)
-                task.message = f"无法继续任务：{exc}"
-                task.finished_at = time.time()
-                self.task_finished.emit(task)
-                self.tasks_changed.emit()
+                self._fail_to_start(task, f"无法继续任务：{exc}")
                 return False
             if worker is None:
+                self._fail_to_start(task, "无法继续任务：没有可用的下载器")
                 return False
             self._attach_worker(task, worker)
         launch_at = time.monotonic()
@@ -312,13 +528,37 @@ class DownloadCenter(QObject):
             )
         task.status = TASK_RUNNING
         task.pause_requested = False
+        task.auto_resume = False
         task.error = ""
-        task.message = (
-            "准备开始…" if task.progress <= 0 else f"继续任务（{task.progress}%）"
-        )
+        if task.background:
+            task.message = "后台预下载中（前台有任务时会自动让路）"
+        else:
+            task.message = (
+                "准备开始…"
+                if task.progress <= 0
+                else f"继续任务（{task.progress}%）"
+            )
         self.tasks_changed.emit()
-        worker.start()
+        try:
+            worker.start()
+        except Exception as exc:
+            # 启动失败时任务已被标记为 RUNNING 并离开队列。如果不收尾，
+            # 它会永久占着并发槽位，后面的任务和后台预下载都被堵住。
+            self._fail_to_start(task, f"无法启动任务：{exc}")
+            return False
         return True
+
+    def _fail_to_start(self, task: DownloadTask, message: str) -> None:
+        self._stint_started.pop(task.id, 0.0)
+        self._stage_trackers.pop(task.id, None)
+        self._drop_worker(task)
+        task.status = TASK_ERROR
+        task.error = message
+        task.message = message
+        task.finished_at = time.time()
+        self._save_resume_tasks()
+        self.task_finished.emit(task)
+        self.tasks_changed.emit()
 
     @staticmethod
     def _heavy_split(tasks: list[DownloadTask]) -> tuple[int, int]:
@@ -330,14 +570,72 @@ class DownloadCenter(QObject):
         heavy, light = self._heavy_split(running)
         return heavy < HEAVY_LIMIT if task.heavy else light < LIGHT_LIMIT
 
+    def _foreground_state(self) -> tuple[bool, bool]:
+        running = any(
+            item.running and not item.background for item in self._tasks.values()
+        )
+        waiting = any(
+            item.status == TASK_QUEUED and not item.background
+            for item in self._tasks.values()
+        )
+        return running, waiting
+
+    def _schedule_background_pump(self) -> None:
+        delay = max(0.1, self._background_ready_at - time.monotonic())
+        self._background_timer.start(int(delay * 1000) + 50)
+
+    def _yield_background(self) -> None:
+        """前台任务到来时让后台预下载暂停，空闲后再自动接上。"""
+        self._background_ready_at = max(
+            self._background_ready_at,
+            time.monotonic() + BACKGROUND_IDLE_SECONDS,
+        )
+        for task in list(self._tasks.values()):
+            if not task.background or not task.running or task.pause_requested:
+                continue
+            if task.restart is None:
+                continue
+            self.pause(task.id, auto_resume=True)
+
     def _pump(self) -> None:
         if self._pumping:
             return
         self._pumping = True
         try:
+            foreground_running, foreground_waiting = self._foreground_state()
+            if foreground_running or foreground_waiting:
+                self._background_ready_at = max(
+                    self._background_ready_at,
+                    time.monotonic() + BACKGROUND_IDLE_SECONDS,
+                )
+            elif time.monotonic() >= self._background_ready_at:
+                # 前台已经空闲：把因让路而暂停的后台任务重新排队。
+                for task in self._tasks.values():
+                    if (
+                        task.background
+                        and task.status == TASK_PAUSED
+                        and task.auto_resume
+                    ):
+                        task.status = TASK_QUEUED
+                        task.message = "空闲，继续后台预下载"
+                        if task.id not in self._queue:
+                            self._queue.append(task.id)
+            elif any(
+                task.background
+                and task.status == TASK_PAUSED
+                and task.auto_resume
+                for task in self._tasks.values()
+            ):
+                # 前台刚结束、空闲窗口还没到。暂停的后台任务不在队列里，
+                # 不会再触发 _pump，必须自己挂一个定时器把它接回来。
+                self._schedule_background_pump()
             while True:
                 running = [item for item in self._tasks.values() if item.running]
                 heavy, light = self._heavy_split(running)
+                foreground_running, foreground_waiting = self._foreground_state()
+                background_running = sum(
+                    1 for item in running if item.background
+                )
                 chosen: DownloadTask | None = None
                 for task_id in list(self._queue):
                     task = self._tasks.get(task_id)
@@ -347,6 +645,14 @@ class DownloadCenter(QObject):
                         except ValueError:
                             pass
                         continue
+                    if task.background:
+                        if foreground_running or foreground_waiting:
+                            continue
+                        if background_running >= BACKGROUND_LIMIT:
+                            continue
+                        if time.monotonic() < self._background_ready_at:
+                            self._schedule_background_pump()
+                            continue
                     if task.heavy and heavy >= HEAVY_LIMIT:
                         continue
                     if not task.heavy and light >= LIGHT_LIMIT:
@@ -363,14 +669,19 @@ class DownloadCenter(QObject):
         finally:
             self._pumping = False
 
-    def pause(self, task_id: int) -> None:
+    def pause(self, task_id: int, *, auto_resume: bool = False) -> None:
         task = self._tasks.get(int(task_id))
         if task is None or not task.running or task.restart is None:
             return
         if task.pause_requested:
             return
         task.pause_requested = True
-        task.message = "正在暂停，已下载的数据会保留…"
+        task.auto_resume = bool(auto_resume)
+        task.message = (
+            "前台任务优先，正在暂停后台预下载…"
+            if auto_resume
+            else "正在暂停，已下载的数据会保留…"
+        )
         cancel = getattr(task.worker, "cancel", None) if task.worker else None
         if callable(cancel):
             cancel()
@@ -382,10 +693,20 @@ class DownloadCenter(QObject):
             return
         task.status = TASK_QUEUED
         task.pause_requested = False
-        task.message = "等待继续…"
+        task.auto_resume = False
+        task.message = (
+            "等待空闲后继续后台预下载…"
+            if task.background
+            else "等待继续…"
+        )
         if task.id in self._queue:
             self._queue.remove(task.id)
         self._queue.insert(0, task.id)
+        if task.background:
+            self._background_ready_at = max(
+                self._background_ready_at,
+                time.monotonic() + BACKGROUND_IDLE_SECONDS,
+            )
         self.tasks_changed.emit()
         self._pump()
 
@@ -481,9 +802,11 @@ class DownloadCenter(QObject):
             self._stint_started.pop(task.id, 0.0)
             self._drop_worker(task)
             task.pause_requested = False
+            task.auto_resume = False
             task.status = TASK_CANCELLED
             task.message = "任务已取消"
             task.finished_at = time.time()
+            self._save_resume_tasks()
             self.task_finished.emit(task)
             self.tasks_changed.emit()
             self._pump()
@@ -491,6 +814,7 @@ class DownloadCenter(QObject):
         if not task.running:
             return
         task.pause_requested = False
+        task.auto_resume = False
         task.message = "正在取消，请稍候…"
         cancel = task.cancel_cb
         if cancel is None and task.worker is not None:
@@ -518,6 +842,7 @@ class DownloadCenter(QObject):
             ):
                 continue
             self._stint_started.pop(task_id, 0.0)
+            self._stage_trackers.pop(task_id, None)
             self._drop_worker(task)
             self._tasks.pop(task_id, None)
             self._order.remove(task_id)
@@ -533,9 +858,21 @@ class DownloadCenter(QObject):
         task = self._tasks.get(task_id)
         if task is None or not task.running:
             return
+        text = str(message or "")
+        tracker = self._stage_trackers.get(task.id)
+        if tracker is None:
+            tracker = StageEtaTracker()
+            self._stage_trackers[task.id] = tracker
+        note = tracker.describe(text)
         task.progress = max(0, min(100, int(percent)))
-        task.message = str(message or "")
+        task.message = f"{text} · {note}" if note else text
         self.task_progress.emit(task.id, task.progress, task.message)
+        if task.resume_data:
+            # 每跨 10% 写一次，重启后能显示大致进度；不必每个百分点都落盘。
+            bucket = task.progress // 10
+            if self._persist_progress.get(task.id) != bucket:
+                self._persist_progress[task.id] = bucket
+                self._save_resume_tasks()
         now = time.monotonic()
         if now - self._last_notified < 0.4:
             return
@@ -552,21 +889,34 @@ class DownloadCenter(QObject):
         if stint:
             task.active_seconds += max(0.0, time.monotonic() - stint)
         self._drop_worker(task)
+        self._stage_trackers.pop(task.id, None)
         if task.pause_requested and not success:
             # 暂停走的是 worker.cancel，但数据留在 .part 和版本目录里。
             task.pause_requested = False
             task.status = TASK_PAUSED
-            task.message = "已暂停，已下载的数据会保留，可继续"
+            task.message = (
+                "前台任务优先，后台预下载已暂停，空闲后自动继续"
+                if task.auto_resume
+                else "已暂停，已下载的数据会保留，可继续"
+            )
             self.tasks_changed.emit()
             self._pump()
             return
         task.filename = str(filename or "")
         task.finished_at = time.time()
+        if not task.background:
+            self._background_ready_at = max(
+                self._background_ready_at,
+                time.monotonic() + BACKGROUND_IDLE_SECONDS,
+            )
         if success:
+            task.auto_resume = False
             task.status = TASK_SUCCESS
             task.progress = 100
             if task.content_type in IMPORT_TYPES:
                 task.message = "导入完成"
+            elif task.content_type in PREFETCH_TYPES:
+                task.message = "后台预下载完成"
             elif task.content_type in INSTALL_TYPES:
                 task.message = "安装完成"
             else:
@@ -582,14 +932,17 @@ class DownloadCenter(QObject):
                 + (f" · 排队 {format_duration(queue_wait)}" if queue_wait >= 1.0 else "")
             )
         elif "取消" in str(message):
+            task.auto_resume = False
             task.status = TASK_CANCELLED
             task.message = "任务已取消"
         else:
+            task.auto_resume = False
             task.status = TASK_ERROR
             task.error = str(message or "任务失败")
             task.message = task.error
         if task.pause_requested:
             task.pause_requested = False
+        self._save_resume_tasks()
         self.task_finished.emit(task)
         self.tasks_changed.emit()
         self._pump()
@@ -659,6 +1012,12 @@ class DownloadTaskRow(QFrame):
         self.title_label.setStyleSheet("font-weight: 700; font-size: 12px;")
         self.title_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         top.addWidget(self.title_label, 1)
+        if task.background:
+            self.background_badge = badge("后台", "purple")
+            self.background_badge.setToolTip(
+                "后台预下载：前台任务优先，空闲时自动继续"
+            )
+            top.addWidget(self.background_badge)
         self.status_badge = badge("下载中", "blue")
         top.addWidget(self.status_badge)
         self.percent_label = QLabel("0%")
@@ -809,6 +1168,8 @@ class DownloadTaskRow(QFrame):
 
 
 class DownloadTasksDialog(StyledDialog):
+    cache_stats_ready = Signal(object)
+
     def __init__(self, main) -> None:
         super().__init__(main, "下载任务", "download", icon_color="#3FB3AA", width=640)
         self.main = main
@@ -816,7 +1177,24 @@ class DownloadTasksDialog(StyledDialog):
         self.body.setSpacing(8)
         self.summary = QLabel("")
         self.summary.setObjectName("Tiny")
+        self.summary.setWordWrap(True)
         self.body.addWidget(self.summary)
+
+        # 实时预算与本次运行流量；缓存目录可能很大，占用统计放到后台
+        # 线程，避免打开窗口时逐个文件 stat 卡住界面。
+        self.stats = QLabel("")
+        self.stats.setObjectName("Tiny")
+        self.stats.setWordWrap(True)
+        self.stats.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.body.addWidget(self.stats)
+        self._cache_stats: dict | None = None
+        self._cache_stats_at = 0.0
+        self._cache_pending = False
+        self.cache_stats_ready.connect(self._apply_cache_stats)
+        self._stats_timer = QTimer(self)
+        self._stats_timer.setInterval(1500)
+        self._stats_timer.timeout.connect(self._refresh_stats)
+        self._stats_timer.start()
 
         card = QFrame()
         card.setObjectName("SoftCard")
@@ -855,13 +1233,105 @@ class DownloadTasksDialog(StyledDialog):
         self.center.task_progress.connect(self._on_progress)
         self.finished.connect(self._on_closed)
         self.refresh()
+        self._refresh_stats()
 
     def _on_closed(self, _result: int = 0) -> None:
+        self._stats_timer.stop()
         try:
             self.center.tasks_changed.disconnect(self.refresh)
             self.center.task_progress.disconnect(self._on_progress)
         except (RuntimeError, TypeError):
             pass
+
+    def _refresh_stats(self) -> None:
+        now = time.monotonic()
+        if self._cache_stats is None or now - self._cache_stats_at > 15.0:
+            self._request_cache_stats()
+        usage = scheduler.stats()
+        describe = scheduler.describe()
+        telemetry = download_telemetry.snapshot()
+        lines = [
+            f"{describe.get('mode_label', '自动')} · 连接 "
+            f"{usage['connections_active']}/{usage['connections_budget']}"
+            f"（等待 {usage['connections_waiting']}） · 任务 "
+            f"{usage['tasks_active']}/{usage['tasks_budget']}"
+            f"（等待 {usage['tasks_waiting']}） · "
+            f"单文件最多 {scheduler.max_file_connections()} 条"
+        ]
+        cache_line = "缓存占用检查中…"
+        if self._cache_stats is not None:
+            used = int(self._cache_stats.get("bytes") or 0)
+            limit = int(self._cache_stats.get("limit_bytes") or 0)
+            files = int(self._cache_stats.get("files") or 0)
+            cache_line = f"缓存 {human_bytes(used)}"
+            if limit:
+                cache_line += f" / {human_bytes(limit)}"
+            cache_line += f" · {files} 个文件"
+        lines.append(cache_line)
+        traffic = self._traffic_text(telemetry)
+        if traffic:
+            lines.append(traffic)
+        routes = host_stats.summary_text()
+        if routes and routes != "暂无主机实测数据":
+            lines.append(f"线路：{routes}")
+        self.stats.setText("\n".join(lines))
+
+    @staticmethod
+    def _traffic_text(telemetry: dict) -> str:
+        download = int(telemetry.get("download_bytes") or 0)
+        files = int(telemetry.get("download_files") or 0)
+        cached = int(telemetry.get("cache_bytes") or 0)
+        lan = int(telemetry.get("lan_bytes") or 0)
+        local = int(telemetry.get("local_bytes") or 0)
+        retries = int(telemetry.get("retries") or 0)
+        if not any((download, cached, lan, local, retries)):
+            return "本次运行还没有联网下载或缓存命中。"
+        parts = [f"本次下载 {human_bytes(download)}"]
+        if files:
+            parts[0] += f"（{files} 个文件）"
+        if cached:
+            parts.append(f"缓存复用 {human_bytes(cached)}")
+        if lan:
+            parts.append(f"局域网复用 {human_bytes(lan)}")
+        if local:
+            parts.append(f"本地已有 {human_bytes(local)}")
+        rate = telemetry.get("hit_rate")
+        if rate is not None:
+            parts.append(f"节省比例 {rate * 100:.0f}%")
+        hit_rate = telemetry.get("cache_hit_rate")
+        if hit_rate is not None:
+            parts.append(f"命中率 {hit_rate * 100:.0f}%")
+        if retries:
+            parts.append(f"重试 {retries} 次")
+        return " · ".join(parts)
+
+    def _request_cache_stats(self) -> None:
+        if self._cache_pending:
+            return
+        self._cache_pending = True
+
+        def work() -> None:
+            try:
+                stats = content_cache.stats()
+            except Exception:
+                stats = {}
+            if not _qt_is_valid(self):
+                # 窗口已销毁时后台统计才结束，直接丢弃结果。
+                return
+            try:
+                self.cache_stats_ready.emit(stats)
+            except RuntimeError:
+                pass
+
+        threading.Thread(
+            target=work, name="dkl-cache-stats", daemon=True
+        ).start()
+
+    def _apply_cache_stats(self, stats: object) -> None:
+        self._cache_pending = False
+        self._cache_stats = stats if isinstance(stats, dict) else {}
+        self._cache_stats_at = time.monotonic()
+        self._refresh_stats()
 
     def refresh(self) -> None:
         tasks = self.center.recent_tasks(12)

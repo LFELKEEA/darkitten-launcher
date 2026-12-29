@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 import unittest
@@ -112,6 +113,88 @@ class MirrorCandidateTests(unittest.TestCase):
         )
 
 
+class SizeBucketTests(unittest.TestCase):
+    """线路吞吐按文件大小分档：大文件不应被小文件样本带偏。"""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.state = Path(self.tmp.name) / "mirror_routes.json"
+        patcher = mock.patch.object(mirrors, "STATE_PATH", self.state)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        mirrors._state_cache = None
+        self.addCleanup(setattr, mirrors, "_state_cache", None)
+
+    def test_bucket_boundaries(self) -> None:
+        self.assertEqual(mirrors.size_bucket(0), "")
+        self.assertEqual(mirrors.size_bucket(-1), "")
+        self.assertEqual(mirrors.size_bucket(1024), "small")
+        self.assertEqual(
+            mirrors.size_bucket(mirrors.BUCKET_SMALL_MAX - 1), "small"
+        )
+        self.assertEqual(
+            mirrors.size_bucket(mirrors.BUCKET_SMALL_MAX), "mid"
+        )
+        self.assertEqual(
+            mirrors.size_bucket(mirrors.BUCKET_MID_MAX - 1), "mid"
+        )
+        self.assertEqual(
+            mirrors.size_bucket(mirrors.BUCKET_MID_MAX), "large"
+        )
+
+    def test_large_download_uses_large_samples(self) -> None:
+        mirror_url = "https://ghfast.top/" + RELEASE_URL
+        # 直连小文件 4 MB/s，但大文件只有 1 MB/s。
+        mirrors.note_result(RELEASE_URL, True, 1024 * 1024, 0.25)
+        mirrors.note_result(RELEASE_URL, True, 96 * 1024 * 1024, 96.0)
+        # 镜像小文件只有 0.25 MB/s，大文件却能跑 2 MB/s。
+        mirrors.note_result(mirror_url, True, 1024 * 1024, 4.0)
+        mirrors.note_result(mirror_url, True, 96 * 1024 * 1024, 48.0)
+
+        small = mirrors.candidates(RELEASE_URL, size=1024 * 1024)
+        self.assertEqual(small[0], RELEASE_URL)
+        large = mirrors.candidates(RELEASE_URL, size=128 * 1024 * 1024)
+        self.assertEqual(large[0], mirror_url)
+
+    def test_unknown_size_falls_back_to_overall(self) -> None:
+        mirror_url = "https://ghfast.top/" + RELEASE_URL
+        mirrors.note_result(RELEASE_URL, True, 1024 * 1024, 0.25)
+        mirrors.note_result(RELEASE_URL, True, 96 * 1024 * 1024, 96.0)
+        mirrors.note_result(mirror_url, True, 1024 * 1024, 4.0)
+        mirrors.note_result(mirror_url, True, 96 * 1024 * 1024, 48.0)
+        # 整体吞吐直连约 2.95 MB/s，镜像约 0.86 MB/s。
+        routes = mirrors.candidates(RELEASE_URL)
+        self.assertEqual(routes[0], RELEASE_URL)
+
+    def test_old_state_without_sizes_still_sorts(self) -> None:
+        self.state.write_text(
+            json.dumps(
+                {
+                    "routes": {
+                        "direct": {"mbps": 1.0},
+                        "ghfast.top": {"mbps": 3.0},
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        routes = mirrors.candidates(
+            RELEASE_URL, size=256 * 1024 * 1024
+        )
+        self.assertTrue(routes[0].startswith("https://ghfast.top/"))
+
+    def test_bucket_samples_are_persisted(self) -> None:
+        mirrors.note_result(
+            RELEASE_URL, True, 96 * 1024 * 1024, 96.0
+        )
+        data = json.loads(self.state.read_text(encoding="utf-8"))
+        entry = data["routes"]["direct"]
+        self.assertAlmostEqual(entry["sizes"]["large"]["mbps"], 1.0)
+        self.assertEqual(entry["sizes"]["large"]["samples"], 1)
+        self.assertGreater(entry["mbps"], 0)
+
+
 class DownloadWithMirrorsTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -160,6 +243,19 @@ class DownloadWithMirrorsTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertEqual(written, 2)
         self.assertEqual(self.dest.read_bytes(), b"right")
+
+    def test_size_is_forwarded_to_candidates(self) -> None:
+        with mock.patch.object(
+            mirrors, "candidates", return_value=[RELEASE_URL]
+        ) as spy, mock.patch.object(
+            downloader, "download_to_file", return_value=5
+        ):
+            downloader.download_with_mirrors(
+                RELEASE_URL, self.dest, size=100 * 1024 * 1024
+            )
+        spy.assert_called_once_with(
+            RELEASE_URL, prefer_mirror=True, size=100 * 1024 * 1024
+        )
 
     def test_all_routes_fail(self) -> None:
         with mock.patch.object(

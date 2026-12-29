@@ -13,6 +13,7 @@ import threading
 import time
 import urllib.parse
 import zipfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -20,6 +21,7 @@ from typing import Any, Callable
 
 from PySide6.QtCore import QObject, Signal
 
+from . import game_perf
 from .config import APP_DIR
 from .downloader import DownloadCancelled, download_to_file
 from .installer import (
@@ -75,6 +77,10 @@ PAPER_API = "https://fill.papermc.io/v3/projects/paper"
 # 让安装阶段替用户预下载一大串无关内容。超出部分交给首次启动按需下载。
 PAPER_PRESEED_MAX_FILES = 4
 PAPER_PRESEED_MAX_BYTES = 256 * 1024 * 1024
+# Paper 启动缓存文件不多（最多 4 个），2～3 路并发足以把“逐个等首字节”
+# 的串行时间压下去，又不会把全局下载预算吃满。真正的连接数仍由
+# downloader 的全局调度器统一收口。
+PAPER_PRESEED_WORKERS = 3
 EULA_URL = "https://aka.ms/MinecraftEULA"
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
@@ -693,12 +699,18 @@ def _preseed_paper_cache(
     log_cb: LogCallback,
     cancel_event: threading.Event | None = None,
 ) -> None:
-    """预先下载 Paperclip 需要的 Mojang 服务端缓存，避免首次启动卡在官方源。"""
+    """预先下载 Paperclip 需要的 Mojang 服务端缓存，避免首次启动卡在官方源。
+
+    同一批文件用 2～3 路并发下载：这些缓存来自同一个 Mojang 源，
+    串行时每条线路的首字节等待会完整叠加。文件数量与总容量上限保持
+    不变，连接数仍由 downloader 的全局调度器统一收口。
+    """
     contexts = _paper_download_contexts(jar_path)
     if not contexts:
         return
     cache_dir = info.path / "cache"
     seeded_bytes = 0
+    tasks: list[tuple[str, str, str]] = []
     for index, (digest, url, filename) in enumerate(contexts):
         if index >= PAPER_PRESEED_MAX_FILES:
             log_cb(
@@ -724,7 +736,26 @@ def _preseed_paper_cache(
                 cache_file.unlink()
             except OSError:
                 pass
-        candidates = []
+        tasks.append((digest, url, filename))
+
+    if not tasks:
+        progress_cb(97, "Paper 启动缓存已准备")
+        return
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+
+    workers = max(1, min(PAPER_PRESEED_WORKERS, len(tasks)))
+    log_cb(
+        f"并行预下载 {len(tasks)} 个 Paper 启动缓存文件（{workers} 路）"
+    )
+    counter_lock = threading.Lock()
+    completed = [0]
+
+    def seed_one(digest: str, url: str, filename: str) -> int:
+        cache_file = cache_dir / filename
+        candidates: list[str] = []
         if filename.startswith("mojang_"):
             candidates.append(
                 "https://bmclapi2.bangbang93.com/version/"
@@ -732,10 +763,6 @@ def _preseed_paper_cache(
                 + "/server"
             )
         candidates.append(url)
-        progress_cb(
-            min(96, 94 + index),
-            f"预下载 Paper 启动缓存 {filename}…",
-        )
         log_cb(f"预下载 Paper 启动缓存：{filename}")
         seeded = False
         for candidate in dict.fromkeys(candidates):
@@ -759,16 +786,42 @@ def _preseed_paper_cache(
             except OSError:
                 pass
         if seeded:
-            try:
-                seeded_bytes += max(0, cache_file.stat().st_size)
-            except OSError:
-                pass
             log_cb(f"Paper 启动缓存已准备：{filename}")
-        else:
-            log_cb(
-                "无法预下载 Paper 启动缓存，首次启动时 Paperclip 会自行下载；"
-                "如果官方源不可用，启动可能失败。"
+            try:
+                return max(0, cache_file.stat().st_size)
+            except OSError:
+                return 0
+        log_cb(
+            "无法预下载 Paper 启动缓存，首次启动时 Paperclip 会自行下载；"
+            "如果官方源不可用，启动可能失败。"
+        )
+        return 0
+
+    pool = ThreadPoolExecutor(
+        max_workers=workers, thread_name_prefix="dkl-paper-cache"
+    )
+    futures = {pool.submit(seed_one, *task): task for task in tasks}
+    try:
+        for future in as_completed(futures):
+            size = future.result()
+            with counter_lock:
+                completed[0] += 1
+                done = completed[0]
+            seeded_bytes += size
+            progress_cb(
+                94 + min(2, done),
+                f"预下载 Paper 启动缓存（{done}/{len(tasks)}）…",
             )
+    except InstallCancelled:
+        for future in futures:
+            future.cancel()
+        raise
+    except Exception:
+        for future in futures:
+            future.cancel()
+        raise
+    finally:
+        pool.shutdown(wait=True)
     progress_cb(97, "Paper 启动缓存已准备")
 
 
@@ -2253,6 +2306,125 @@ def build_server_command(info: ServerInfo, java_path: str = "") -> list[str]:
 
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+# 服务端日志里能拿到的两类确定性指标：启动完成耗时与“服务器跟不上”
+# 的卡顿警告。TPS / MSPT 只从服务端自己的命令输出读取：tick query
+# （1.20.3+）、Paper/Spigot 的 tps、Forge/NeoForge 的 tps 命令；
+# 命令不可用时保持不可用，不从日志或进程 CPU 推断。
+_DONE_RE = re.compile(r"Done \(([\d.]+)s\)!")
+_LAG_MARK = "Can't keep up!"
+_TICK_AVG_RE = re.compile(r"Average time per tick:\s*([0-9.]+)\s*ms", re.I)
+_TICK_TARGET_RE = re.compile(
+    r"Target tick rate:\s*([0-9.]+)\s*per second", re.I
+)
+_FORGE_TPS_RE = re.compile(
+    r"Mean tick time:\s*([0-9.]+)\s*ms.*?Mean TPS:\s*([0-9.]+)", re.I
+)
+_PAPER_TPS_RE = re.compile(
+    r"TPS from last 1m, 5m, 15m:\s*"
+    r"([0-9.]+),\s*([0-9.]+),\s*([0-9.]+)",
+    re.I,
+)
+_SECTION_CODE_RE = re.compile(r"§[0-9A-FK-OR]", re.I)
+# 指标每 15 秒查询一次；超过三个周期没有新结果就算过期，
+# 避免服务端停止响应后界面一直显示最后一次的 TPS/MSPT。
+_METRICS_STALE_SECONDS = 45.0
+
+
+def _version_tuple(text: str) -> tuple[int, int, int] | None:
+    match = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", str(text or ""))
+    if not match:
+        return None
+    return (
+        int(match.group(1)),
+        int(match.group(2)),
+        int(match.group(3) or 0),
+    )
+
+
+def _mc_at_least(version: str, target: tuple[int, int, int]) -> bool:
+    value = _version_tuple(version)
+    return value is not None and value >= target
+
+
+def server_metric_command(kind: str, mc_version: str) -> str:
+    """选择服务端自带的 TPS/MSPT 查询命令；没有可用命令返回空串。"""
+    key = str(kind or "").strip().lower()
+    if key in ("paper", "spigot"):
+        if _mc_at_least(mc_version, (1, 20, 3)):
+            return "tick query"
+        return "tps"
+    if key == "forge":
+        return "forge tps"
+    if key == "neoforge":
+        return "neoforge tps"
+    if _mc_at_least(mc_version, (1, 20, 3)):
+        return "tick query"
+    return ""
+
+
+def parse_server_metrics(text: str, *, target_tps: float = 0.0) -> dict:
+    """解析服务端自身命令输出，返回 tps/mspt/source。
+
+    Paper 的 tick query 会把目标 tick 率和平均耗时分成两行输出，
+    调用方可把上一行的目标值通过 ``target_tps`` 传进来。目标值
+    未知时按默认 20 估算，并在结果里标记 ``estimated``。
+    解析不到返回空字典；不根据日志文本或 CPU 占用推算任何数值。
+    """
+    line = _SECTION_CODE_RE.sub("", str(text or ""))
+    match = _FORGE_TPS_RE.search(line)
+    if match:
+        try:
+            mspt = float(match.group(1))
+            tps = float(match.group(2))
+        except ValueError:
+            return {}
+        return {
+            "tps": round(max(0.0, min(tps, 1000.0)), 1),
+            "mspt": round(max(0.0, mspt), 2),
+            "source": "forge tps",
+        }
+    match = _TICK_AVG_RE.search(line)
+    if match:
+        try:
+            mspt = float(match.group(1))
+        except ValueError:
+            return {}
+        target_match = _TICK_TARGET_RE.search(line)
+        estimated = False
+        try:
+            target = (
+                float(target_match.group(1))
+                if target_match
+                else float(target_tps or 0)
+            )
+        except ValueError:
+            target = float(target_tps or 0)
+        if target <= 0:
+            # 服务端没有给出目标 tick 率时只能按常见的 20 估算。
+            target = 20.0
+            estimated = True
+        target = max(1.0, min(target, 1000.0))
+        tps = min(target, 1000.0 / mspt) if mspt > 0 else 0.0
+        result = {
+            "tps": round(max(0.0, tps), 1),
+            "mspt": round(max(0.0, mspt), 2),
+            "source": "tick query",
+        }
+        if estimated:
+            result["estimated"] = True
+        return result
+    match = _PAPER_TPS_RE.search(line)
+    if match:
+        try:
+            tps = float(match.group(1))
+        except ValueError:
+            return {}
+        return {
+            "tps": round(max(0.0, min(tps, 1000.0)), 1),
+            "mspt": 0.0,
+            "source": "tps",
+        }
+    return {}
 
 
 class ServerProcess(QObject):
@@ -2280,12 +2452,38 @@ class ServerProcess(QObject):
         self._ready = False
         self._stopping = False
         self._force_timer: threading.Timer | None = None
+        self._perf_sampler: game_perf.SessionSampler | None = None
+        self._started_at = 0.0
+        # 每次启动递增。旧的输出/指标线程只清理自己那一代的状态，
+        # 避免重启后旧线程把新进程的采样器、状态或停止事件清掉。
+        self._session = 0
+        self.startup_seconds = 0.0
+        self.lag_events = 0
+        # TPS / MSPT 只来自服务端命令输出，拿不到就保持 0。
+        self.tps = 0.0
+        self.mspt = 0.0
+        self.metrics_source = ""
+        self.metrics_note = ""
+        self.metrics_estimated = False
+        self._metric_command = ""
+        self._metric_target = 0.0
+        self._metric_pending_at = 0.0
+        self._metrics_started_at = 0.0
+        self._metrics_last_ok = 0.0
+        self._metrics_supported = False
+        self._metrics_stop = threading.Event()
+        self._metrics_thread: threading.Thread | None = None
+        self._stdin_lock = threading.Lock()
+        # 服务端退出时的性能汇总（运行时长、峰值内存、平均 CPU 等）。
+        self.perf: dict = {}
 
     def start(self) -> None:
         if self.process is not None and self.process.poll() is None:
             raise ServerError("服务端已经在运行")
         if not eula_path(self.info).exists():
             raise ServerError("还没有同意 Minecraft EULA")
+        # 上一局的强制停止计时器如果还在，不能再让它对新进程下手。
+        self._cancel_force_timer()
         command = build_server_command(self.info, self.java_path)
         startupinfo = None
         if sys.platform == "win32":
@@ -2315,28 +2513,97 @@ class ServerProcess(QObject):
         except Exception as exc:
             self.process = None
             raise ServerError(f"无法启动服务端：{exc}") from exc
+        self._session += 1
         self._ready = False
         self._stopping = False
         self.state = "starting"
         self.buffer.clear()
+        self.startup_seconds = 0.0
+        self.lag_events = 0
+        self.tps = 0.0
+        self.mspt = 0.0
+        self.metrics_source = ""
+        self.metrics_note = ""
+        self.metrics_estimated = False
+        self._metric_command = ""
+        self._metric_target = 0.0
+        self._metric_pending_at = 0.0
+        self._metrics_started_at = 0.0
+        self._metrics_last_ok = 0.0
+        self._metrics_supported = False
+        old_stop = self._metrics_stop
+        if old_stop is not None:
+            old_stop.set()
+        self._metrics_stop = threading.Event()
+        self._metrics_thread = None
+        self.perf = {}
+        self._started_at = time.monotonic()
+        old_sampler = self._perf_sampler
+        self._perf_sampler = None
+        if old_sampler is not None:
+            # 旧输出线程可能还停在读取上；先停掉旧采样器，
+            # 新一局重新开一个，别把两局的采样混在一起。
+            try:
+                old_sampler.stop()
+            except Exception:
+                pass
+        try:
+            self._perf_sampler = game_perf.SessionSampler(
+                int(self.process.pid)
+            )
+            self._perf_sampler.start()
+        except Exception:
+            self._perf_sampler = None
         self.state_changed.emit(self.state)
         self.started.emit(int(self.process.pid))
-        self._thread = threading.Thread(target=self._read_output, daemon=True)
+        self._thread = threading.Thread(
+            target=self._read_output,
+            args=(
+                self.process,
+                self._session,
+                self._started_at,
+                self._perf_sampler,
+                self._metrics_stop,
+            ),
+            daemon=True,
+        )
         self._thread.start()
 
-    def _read_output(self) -> None:
-        proc = self.process
+    def _read_output(
+        self,
+        proc: subprocess.Popen,
+        session: int,
+        started_at: float,
+        sampler: game_perf.SessionSampler | None,
+        metrics_stop: threading.Event,
+    ) -> None:
         if proc is None or proc.stdout is None:
             return
         try:
             for raw in proc.stdout:
+                if session != self._session:
+                    # 这一局已经被新启动取代，旧输出不再影响界面状态。
+                    return
                 line = _ANSI_RE.sub("", raw.rstrip("\r\n"))
                 if not line:
                     continue
                 self.buffer.append(line)
                 if len(self.buffer) > 3000:
                     del self.buffer[:500]
-                self.output.emit(line)
+                done = _DONE_RE.search(line)
+                if done:
+                    try:
+                        self.startup_seconds = max(
+                            self.startup_seconds, float(done.group(1))
+                        )
+                    except ValueError:
+                        pass
+                if _LAG_MARK in line:
+                    self.lag_events += 1
+                # 自己发出的指标查询只更新状态，不把命令回显刷到控制台；
+                # 用户手动执行同一命令时仍然正常显示输出。
+                if not self._consume_metric_line(line):
+                    self.output.emit(line)
                 if not self._ready and (
                     "Done (" in line or 'For help, type "help"' in line
                 ):
@@ -2344,12 +2611,54 @@ class ServerProcess(QObject):
                     self.state = "running"
                     self.state_changed.emit(self.state)
                     self.ready.emit()
+                    self._start_metrics_probe()
         except Exception:
             pass
         try:
             code = proc.wait(timeout=10)
         except Exception:
             code = -1
+        try:
+            metrics_stop.set()
+        except Exception:
+            pass
+        runtime = (
+            max(0.0, time.monotonic() - started_at) if started_at else 0.0
+        )
+        if sampler is not None:
+            try:
+                summary = sampler.stop()
+            except Exception:
+                summary = {}
+        else:
+            summary = {}
+        if session != self._session:
+            # 停止采样可能要等几秒；期间又重启过一局时，
+            # 旧线程到此为止，不能清理新进程的状态。
+            return
+        if self._perf_sampler is sampler:
+            self._perf_sampler = None
+        self.perf = {
+            "runtime": runtime,
+            "exit_code": int(code),
+            "peak_ram_mb": int(summary.get("peak_ram_mb") or 0),
+            "avg_cpu_percent": float(summary.get("avg_cpu_percent") or 0),
+            "samples": int(summary.get("samples") or 0),
+            "startup_seconds": float(self.startup_seconds or 0),
+            "lag_events": int(self.lag_events or 0),
+            "tps": round(float(self.tps or 0), 1),
+            "mspt": round(float(self.mspt or 0), 2),
+        }
+        try:
+            game_perf.record_session("server:" + self.info.folder, **self.perf)
+        except Exception:
+            pass
+        try:
+            perf_line = game_perf.format_perf(self.perf)
+        except Exception:
+            perf_line = ""
+        if perf_line:
+            self.output.emit("服务端性能：" + perf_line)
         self.state = "stopped"
         self.process = None
         self._cancel_force_timer()
@@ -2361,6 +2670,147 @@ class ServerProcess(QObject):
         proc = self.process
         return proc is not None and proc.poll() is None
 
+    def live_metrics(self) -> dict:
+        """运行中的轻量指标，供界面定时刷新；只读采样线程的汇总值。"""
+        sampler = self._perf_sampler
+        metrics = sampler.summary() if sampler is not None else {}
+        metrics["current_ram_mb"] = (
+            int(getattr(sampler, "current_ram_mb", 0) or 0)
+            if sampler is not None
+            else 0
+        )
+        metrics["runtime"] = (
+            max(0.0, time.monotonic() - self._started_at)
+            if self._started_at and self.is_running
+            else 0.0
+        )
+        metrics["startup_seconds"] = float(self.startup_seconds or 0)
+        metrics["lag_events"] = int(self.lag_events or 0)
+        now = time.monotonic()
+        tps = round(float(self.tps or 0), 1)
+        mspt = round(float(self.mspt or 0), 2)
+        note = self.metrics_note
+        stale = False
+        if (
+            (tps > 0 or mspt > 0)
+            and self._metrics_last_ok
+            and now - self._metrics_last_ok > _METRICS_STALE_SECONDS
+        ):
+            # 服务端还在跑但查询不再有回应：不要继续展示最后一次的数值。
+            tps = 0.0
+            mspt = 0.0
+            stale = True
+            note = "TPS/MSPT 数据已过期（服务端未响应查询）"
+        elif (
+            tps <= 0
+            and mspt <= 0
+            and note == "读取中"
+            and self._metrics_started_at
+            and now - self._metrics_started_at > 30.0
+        ):
+            note = "服务端未返回 TPS/MSPT 数据"
+        metrics["tps"] = tps
+        metrics["mspt"] = mspt
+        metrics["metrics_stale"] = stale
+        metrics["metrics_estimated"] = bool(self.metrics_estimated)
+        metrics["metrics_source"] = self.metrics_source
+        metrics["metrics_note"] = note
+        return metrics
+
+    def _start_metrics_probe(self) -> None:
+        """服务端就绪后每 15 秒查询一次 TPS/MSPT。"""
+        if self._metrics_thread is not None and self._metrics_thread.is_alive():
+            return
+        command = server_metric_command(self.info.kind, self.info.mc_version)
+        self._metric_command = command
+        self._metrics_supported = bool(command)
+        if not command:
+            self.metrics_note = "当前服务端没有可用的 TPS/MSPT 查询命令"
+            return
+        self.metrics_note = "读取中"
+        self._metrics_started_at = time.monotonic()
+        self._metrics_thread = threading.Thread(
+            target=self._metrics_loop,
+            args=(self._session, self._metrics_stop, command),
+            name="dkl-server-metrics",
+            daemon=True,
+        )
+        self._metrics_thread.start()
+
+    def _metrics_loop(
+        self, session: int, stop: threading.Event, command: str
+    ) -> None:
+        # 先等 5 秒，让服务端把启动阶段的日志吐完。
+        if stop.wait(5.0):
+            return
+        while not stop.is_set():
+            if session != self._session:
+                return
+            if (
+                not self._metrics_supported
+                or not self.is_running
+                or not self._ready
+                or self._stopping
+            ):
+                return
+            self._metric_pending_at = time.monotonic()
+            try:
+                self.send(command)
+            except ServerError:
+                return
+            if stop.wait(15.0):
+                return
+
+    def _consume_metric_line(self, line: str) -> bool:
+        """解析指标输出；返回 True 表示这行是自动查询的回应，不再显示。"""
+        pending = self._metric_pending_at
+        if pending and time.monotonic() - pending > 10.0:
+            self._metric_pending_at = 0.0
+            pending = 0.0
+        lowered = str(line or "").lower()
+        if pending and (
+            "unknown command" in lowered
+            or "unknown or incomplete command" in lowered
+        ):
+            self._metrics_supported = False
+            self._metric_pending_at = 0.0
+            self.metrics_note = "服务端不支持自动 TPS/MSPT 查询"
+            return True
+        target_match = _TICK_TARGET_RE.search(line)
+        if target_match:
+            try:
+                target = float(target_match.group(1))
+            except ValueError:
+                target = 0.0
+            if target > 0:
+                self._metric_target = max(1.0, min(target, 1000.0))
+        parsed = parse_server_metrics(line, target_tps=self._metric_target)
+        if not parsed:
+            # 目标 tick 率单独成行时先记下来；自动查询的回显不再刷屏。
+            return bool(target_match and pending)
+        tps = float(parsed.get("tps") or 0)
+        mspt = float(parsed.get("mspt") or 0)
+        if tps > 0:
+            self.tps = tps
+        if mspt > 0:
+            self.mspt = mspt
+        if tps > 0 or mspt > 0:
+            self._metrics_last_ok = time.monotonic()
+        source = str(parsed.get("source") or "")
+        if source:
+            self.metrics_source = source
+        self.metrics_estimated = bool(parsed.get("estimated"))
+        if self.metrics_note == "读取中":
+            self.metrics_note = ""
+        if self.metrics_estimated:
+            self.metrics_note = "TPS 为估算值（服务端未给出目标 tick 率）"
+        elif self.metrics_note.startswith("TPS 为估算值"):
+            self.metrics_note = ""
+        if pending:
+            self._metric_pending_at = 0.0
+            return True
+        return False
+
     def send(self, command: str) -> None:
         text = str(command or "").rstrip("\r\n")
         if not text:
@@ -2369,8 +2819,9 @@ class ServerProcess(QObject):
         if proc is None or proc.poll() is not None or proc.stdin is None:
             raise ServerError("服务端未在运行")
         try:
-            proc.stdin.write(text + "\n")
-            proc.stdin.flush()
+            with self._stdin_lock:
+                proc.stdin.write(text + "\n")
+                proc.stdin.flush()
         except Exception as exc:
             raise ServerError(f"发送命令失败：{exc}") from exc
 
@@ -2381,20 +2832,26 @@ class ServerProcess(QObject):
         self._stopping = True
         self.state = "stopping"
         self.state_changed.emit(self.state)
+        self._metrics_stop.set()
         try:
             self.send("stop")
         except ServerError:
             pass
         self._cancel_force_timer()
-        timer = threading.Timer(max(3, wait_seconds), self._force_stop)
+        timer = threading.Timer(
+            max(3, wait_seconds), self._force_stop, args=(self._session,)
+        )
         timer.daemon = True
         self._force_timer = timer
         timer.start()
 
     def force_stop(self) -> None:
-        self._force_stop()
+        self._force_stop(self._session)
 
-    def _force_stop(self) -> None:
+    def _force_stop(self, session: int | None = None) -> None:
+        if session is not None and session != self._session:
+            # 上一局的停止计时器不能误杀刚重启的新进程。
+            return
         proc = self.process
         if proc is None or proc.poll() is not None:
             return
@@ -2403,6 +2860,8 @@ class ServerProcess(QObject):
         except Exception:
             pass
         time.sleep(3)
+        if session is not None and session != self._session:
+            return
         proc = self.process
         if proc is not None and proc.poll() is None:
             try:

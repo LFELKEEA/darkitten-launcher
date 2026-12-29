@@ -3,6 +3,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -10,7 +11,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -50,6 +51,7 @@ class GpuInfo:
     name: str
     vram_mb: int = 0
     kind: str = "other"
+    integrated: bool = False
 
     @property
     def label(self) -> str:
@@ -57,8 +59,23 @@ class GpuInfo:
         return f"{self.name}{memory}"
 
 
+@dataclass(frozen=True)
+class CpuInfo:
+    name: str = ""
+    threads: int = 0
+
+    @property
+    def label(self) -> str:
+        name = self.name or "未知型号"
+        return f"{name}（{self.threads} 线程）" if self.threads else name
+
+
 _TOTAL_RAM: int | None = None
+_AVAILABLE_CACHE: tuple[float, int] = (0.0, 0)
+_AVAILABLE_TTL = 3.0
 _GPU_CACHE: list[GpuInfo] | None = None
+_CPU_CACHE: CpuInfo | None = None
+_SCREEN_CACHE: tuple[int, int] | None = None
 _SYSTEM_CACHE: dict[str, Any] = {}
 
 
@@ -98,6 +115,46 @@ def system_memory_mb() -> int:
     return _TOTAL_RAM
 
 
+def system_memory_status(refresh: bool = False) -> tuple[int, int]:
+    """返回（物理内存, 当前可用内存），单位 MB。
+
+    可用内存会随浏览器、服务端等程序波动，带 3 秒缓存，避免一次优化
+    方案构建里重复查询；查询失败按 0 处理，调用方据此退回总量估算。
+    """
+    global _AVAILABLE_CACHE
+    total = system_memory_mb()
+    now = time.monotonic()
+    if (
+        not refresh
+        and _AVAILABLE_CACHE[0]
+        and now - _AVAILABLE_CACHE[0] < _AVAILABLE_TTL
+    ):
+        return total, _AVAILABLE_CACHE[1]
+    available = 0
+    try:
+        status = _MemoryStatusEx()
+        status.dwLength = ctypes.sizeof(_MemoryStatusEx)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            available = int(status.ullAvailPhys // (1024 * 1024))
+    except Exception:
+        available = 0
+    if not available:
+        try:
+            available = int(
+                os.sysconf("SC_AVPHYS_PAGES")
+                * os.sysconf("SC_PAGE_SIZE")
+                // (1024 * 1024)
+            )
+        except Exception:
+            available = 0
+    _AVAILABLE_CACHE = (now, max(0, available))
+    return total, _AVAILABLE_CACHE[1]
+
+
+def available_memory_mb() -> int:
+    return system_memory_status()[1]
+
+
 def _gpu_kind(name: str) -> str:
     low = name.lower()
     if "nvidia" in low or "geforce" in low or "rtx" in low or "gtx" in low:
@@ -109,18 +166,66 @@ def _gpu_kind(name: str) -> str:
     return "other"
 
 
-def detect_gpus(refresh: bool = False) -> list[GpuInfo]:
-    """通过 PowerShell 读取显卡名称与显存；结果在进程内缓存。"""
-    global _GPU_CACHE
-    if _GPU_CACHE is not None and not refresh:
-        return _GPU_CACHE
-    if sys.platform != "win32":
-        _GPU_CACHE = []
-        return _GPU_CACHE
-    command = (
-        "Get-CimInstance Win32_VideoController | "
-        "Select-Object Name,AdapterRAM | ConvertTo-Json -Compress"
-    )
+def _norm_gpu_name(name: str) -> str:
+    text = str(name or "").lower()
+    text = re.sub(r"\((?:r|tm|c)\)", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _gpu_is_integrated(name: str, kind: str = "", vram_mb: int = 0) -> bool:
+    """按型号判断核显。
+
+    显存大小不能当依据（核显共享系统内存），只看命名特征：
+    NVIDIA 桌面卡没有核显；AMD 的 RX 与 Radeon Pro 是独显，
+    Radeon Graphics / Vega / 780M 这类是核显；Intel 只有 Arc A/B
+    系列带型号的是独显，其余 UHD / Iris / Arc Graphics 都是核显。
+    """
+    low = _norm_gpu_name(name)
+    if not low:
+        return False
+    if "nvidia" in low or "geforce" in low or "rtx" in low or "gtx" in low:
+        return False
+    if "arc" in low:
+        return not bool(re.search(r"arc[^a-z0-9]*[ab]\s?\d{3}", low))
+    if re.search(r"\brx\s*\d", low) or "radeon pro" in low:
+        return False
+    if kind == "intel" or "intel" in low or "uhd" in low or "iris" in low:
+        return True
+    if "hd graphics" in low:
+        return True
+    if re.search(r"\bvega\b|\b\d{3}m\b", low) and (
+        "radeon" in low or "amd" in low
+    ):
+        return True
+    if "radeon" in low and "graphics" in low:
+        return True
+    if "graphics" in low and "rx" not in low:
+        return True
+    return False
+
+
+def gpu_integrated(gpu: GpuInfo) -> bool:
+    """兼容老数据：字段没标时按型号再判断一次。"""
+    if bool(getattr(gpu, "integrated", False)):
+        return True
+    return _gpu_is_integrated(gpu.name, gpu.kind, gpu.vram_mb)
+
+
+_GPU_QUERY = (
+    "$ErrorActionPreference='SilentlyContinue';"
+    "$gpus=@(Get-CimInstance Win32_VideoController | Select-Object Name,AdapterRAM);"
+    "$vram=@(Get-ItemProperty "
+    "'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class"
+    "\\{4d36e968-e325-11ce-bfc1-08002be10318}\\*' |"
+    " Where-Object { $_.'HardwareInformation.qwMemorySize' } |"
+    " ForEach-Object { [pscustomobject]@{ Name=$_.DriverDesc;"
+    " Size=$_.'HardwareInformation.qwMemorySize' } });"
+    "[pscustomobject]@{ gpus=$gpus; vram=$vram } |"
+    " ConvertTo-Json -Depth 4 -Compress"
+)
+
+
+def _run_powershell(command: str) -> str:
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         completed = subprocess.run(
@@ -130,34 +235,248 @@ def detect_gpus(refresh: bool = False) -> list[GpuInfo]:
             creationflags=flags,
             check=False,
         )
-        raw = completed.stdout.decode("utf-8", errors="ignore").strip()
-        if not raw:
-            raw = completed.stdout.decode("gbk", errors="ignore").strip()
-        data = json.loads(raw) if raw else []
     except Exception:
-        data = []
-    if isinstance(data, dict):
-        data = [data]
+        return ""
+    raw = completed.stdout.decode("utf-8", errors="ignore").strip()
+    if not raw:
+        raw = completed.stdout.decode("gbk", errors="ignore").strip()
+    return raw
+
+
+def _parse_gpu_payload(raw: str) -> list[GpuInfo]:
+    """解析显卡 JSON；兼容新版 {gpus, vram} 与旧版纯数组两种结构。"""
+    try:
+        data = json.loads(raw) if raw else []
+    except (TypeError, ValueError):
+        return []
+    if isinstance(data, dict) and "gpus" in data:
+        items = data.get("gpus") or []
+        vram_items = data.get("vram") or []
+    else:
+        items = data
+        vram_items = []
+    if isinstance(items, dict):
+        items = [items]
+    if isinstance(vram_items, dict):
+        vram_items = [vram_items]
+    registry: dict[str, int] = {}
+    for entry in vram_items if isinstance(vram_items, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        key = _norm_gpu_name(entry.get("Name"))
+        try:
+            size = int(entry.get("Size") or 0) // (1024 * 1024)
+        except (TypeError, ValueError):
+            continue
+        # 注册表偶尔给出 0 或异常大的值，只接受 512 MB - 256 GB。
+        if not key or size < 512 or size > 262144:
+            continue
+        registry[key] = max(registry.get(key, 0), size)
     gpus: list[GpuInfo] = []
-    if isinstance(data, list):
-        for item in data:
-            if not isinstance(item, dict):
-                continue
-            name = str(item.get("Name") or "").strip()
-            if not name:
-                continue
-            try:
-                vram = max(0, int(item.get("AdapterRAM") or 0) // (1024 * 1024))
-            except Exception:
-                vram = 0
-            gpus.append(GpuInfo(name=name, vram_mb=vram, kind=_gpu_kind(name)))
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("Name") or "").strip()
+        if not name:
+            continue
+        try:
+            vram = max(0, int(item.get("AdapterRAM") or 0) // (1024 * 1024))
+        except (TypeError, ValueError):
+            vram = 0
+        key = _norm_gpu_name(name)
+        # AdapterRAM 是 32 位有符号数，超过 4 GB 的显存会被截断；
+        # 注册表的 qwMemorySize 是 64 位，能拿到真实的 6/8/12 GB。
+        if key in registry:
+            vram = max(vram, registry[key])
+        else:
+            for reg_name, size in registry.items():
+                if len(reg_name) >= 8 and (
+                    key.startswith(reg_name) or reg_name.startswith(key)
+                ):
+                    vram = max(vram, size)
+                    break
+        kind = _gpu_kind(name)
+        gpus.append(
+            GpuInfo(
+                name=name,
+                vram_mb=vram,
+                kind=kind,
+                integrated=_gpu_is_integrated(name, kind, vram),
+            )
+        )
+    return gpus
+
+
+def detect_gpus(refresh: bool = False) -> list[GpuInfo]:
+    """通过 PowerShell 读取显卡名称与显存；结果在进程内缓存。"""
+    global _GPU_CACHE
+    if _GPU_CACHE is not None and not refresh:
+        return _GPU_CACHE
+    if sys.platform != "win32":
+        _GPU_CACHE = []
+        return _GPU_CACHE
+    gpus = _parse_gpu_payload(_run_powershell(_GPU_QUERY))
+    if not gpus:
+        # 新版组合查询失败时退回原来的纯显卡查询，至少保住型号。
+        gpus = _parse_gpu_payload(
+            _run_powershell(
+                "Get-CimInstance Win32_VideoController | "
+                "Select-Object Name,AdapterRAM | ConvertTo-Json -Compress"
+            )
+        )
     _GPU_CACHE = gpus
     return gpus
 
 
+def detect_cpu(refresh: bool = False) -> CpuInfo:
+    """读取 CPU 型号与逻辑线程数；结果在进程内缓存。"""
+    global _CPU_CACHE
+    if _CPU_CACHE is not None and not refresh:
+        return _CPU_CACHE
+    name = ""
+    if sys.platform == "win32":
+        try:
+            import winreg
+
+            with winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE,
+                r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+            ) as key:
+                name = str(winreg.QueryValueEx(key, "ProcessorNameString")[0] or "")
+        except Exception:
+            name = ""
+    if not name.strip():
+        name = os.environ.get("PROCESSOR_IDENTIFIER", "") or platform.processor() or ""
+    try:
+        threads = int(os.cpu_count() or 0)
+    except Exception:
+        threads = 0
+    _CPU_CACHE = CpuInfo(name=name.strip(), threads=max(0, threads))
+    return _CPU_CACHE
+
+
+def _system_dpi_scale() -> float:
+    """进程未声明 DPI 感知时，返回系统缩放比例用于还原物理分辨率。"""
+    if sys.platform != "win32":
+        return 1.0
+    try:
+        user32 = ctypes.windll.user32
+        get_context = user32.GetThreadDpiAwarenessContext
+        get_context.restype = ctypes.c_void_p
+        context = get_context()
+        get_awareness = user32.GetAwarenessFromDpiAwarenessContext
+        get_awareness.argtypes = [ctypes.c_void_p]
+        get_awareness.restype = ctypes.c_int
+        if int(get_awareness(context)) != 0:
+            return 1.0
+    except Exception:
+        # 老系统没有 DPI 感知接口时按物理像素处理。
+        return 1.0
+    try:
+        shcore = ctypes.windll.shcore
+        shcore.GetScaleFactorForDevice.restype = ctypes.c_int
+        percent = int(shcore.GetScaleFactorForDevice(0))
+        if 100 < percent <= 500:
+            return percent / 100.0
+    except Exception:
+        pass
+    try:
+        dpi = int(ctypes.windll.user32.GetDpiForSystem())
+        if 96 < dpi <= 480:
+            return dpi / 96.0
+    except Exception:
+        pass
+    return 1.0
+
+
+def screen_size(refresh: bool = False) -> tuple[int, int]:
+    """主显示器分辨率（物理像素）；读取失败返回 (0, 0)。"""
+    global _SCREEN_CACHE
+    if _SCREEN_CACHE is not None and not refresh:
+        return _SCREEN_CACHE
+    width = height = 0
+    if sys.platform == "win32":
+        try:
+            metrics = ctypes.windll.user32.GetSystemMetrics
+            width = int(metrics(0))
+            height = int(metrics(1))
+            scale = _system_dpi_scale()
+            if scale > 1.0:
+                width = int(round(width * scale))
+                height = int(round(height * scale))
+        except Exception:
+            width = height = 0
+    _SCREEN_CACHE = (max(0, width), max(0, height))
+    return _SCREEN_CACHE
+
+
+def primary_gpu(gpus: Iterable[GpuInfo]) -> GpuInfo | None:
+    """优先取独显，其次按显存取最大；核显只作为兜底。"""
+    items = [item for item in gpus or () if item.name]
+    if not items:
+        return None
+    discrete = [item for item in items if not gpu_integrated(item)]
+    pool = discrete or items
+    return max(
+        pool,
+        key=lambda item: (
+            int(item.vram_mb or 0),
+            1 if item.kind != "other" else 0,
+        ),
+    )
+
+
+def integrated_gpu_shared_mb(gpus: Iterable[GpuInfo]) -> int:
+    """核显与系统内存共用地址空间，推荐堆内存时预留 1 GB。"""
+    for gpu in gpus or ():
+        if gpu_integrated(gpu):
+            return 1024
+    return 0
+
+
+def recent_out_of_memory(game_dir: Path) -> bool:
+    """当前实例最近的日志或崩溃报告里是否出现内存不足。"""
+    base = Path(game_dir)
+    candidates: list[Path] = [base / "logs" / "latest.log"]
+    try:
+        reports = sorted(
+            (base / "crash-reports").glob("crash-*.txt"),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True,
+        )[:2]
+    except OSError:
+        reports = []
+    candidates.extend(reports)
+    try:
+        from .game_health import out_of_memory_in_text, read_log_tail
+    except Exception:
+        return False
+    for path in candidates:
+        try:
+            if not path.is_file():
+                continue
+        except OSError:
+            continue
+        if out_of_memory_in_text(read_log_tail(path)):
+            return True
+    return False
+
+
 def recommend_memory_mb(
-    total_ram_mb: int, mod_count: int = 0, loader: str = ""
+    total_ram_mb: int,
+    mod_count: int = 0,
+    loader: str = "",
+    *,
+    available_ram_mb: int = 0,
+    shared_gpu_mb: int = 0,
+    oom_history: bool = False,
 ) -> int:
+    """按总量、当前可用量与核显占用推荐堆内存。
+
+    总量决定常规比例；当前可用内存把“别的程序已经占掉的”再扣一次，
+    避免 16 GB 机器在后台开着服务端/浏览器时仍推荐 7 GB 堆。核显共享
+    内存从预算里预留；最近一次日志出现 OutOfMemoryError 时上调一档。
+    """
     total = max(2048, int(total_ram_mb or 8192))
     if total <= 4096:
         budget = max(1536, int(total * 0.55))
@@ -167,16 +486,102 @@ def recommend_memory_mb(
         budget = int(total * 0.45)
     else:
         budget = int(total * 0.40)
+    shared = max(0, int(shared_gpu_mb or 0))
+    if shared:
+        budget = max(1024, budget - shared)
+    available = int(available_ram_mb or 0)
+    if available > 0:
+        # 游戏运行期间浏览器、语音等还要继续用内存，从当前可用量里
+        # 再留 2 GB（或总量的 20%，最多 4 GB）。
+        reserve = min(4096, max(2048, int(total * 0.20)))
+        available_budget = max(1024, available - reserve)
+        budget = min(budget, available_budget)
     base = 3072 if loader else 2048
     mods_bonus = min(4096, (max(0, int(mod_count)) // 20) * 512) if loader else 0
     target = max(base + mods_bonus, base)
+    if oom_history:
+        target += 512
     target = min(target, budget, 16384)
-    target = int(round(target / 512.0) * 512)
+    # 向下取整，保证任何情况下都不会超过刚算出的预算。
+    target = int(target / 512.0) * 512
     return max(1024, min(target, total - 1024))
 
 
-def recommended_jvm_args() -> str:
-    """面向客户端的 G1 参数。
+@dataclass
+class JvmAdaptation:
+    args: list[str] = field(default_factory=list)
+    dropped: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+    @property
+    def changed(self) -> bool:
+        return bool(self.dropped)
+
+
+def _jvm_flag_name(arg: str) -> str:
+    text = str(arg or "").strip()
+    if not text.startswith("-"):
+        return ""
+    return text.split("=", 1)[0].lower()
+
+
+def adapt_jvm_args(args: Iterable[str], java_major: int) -> JvmAdaptation:
+    """按实际 Java 大版本过滤会直接导致 JVM 启动失败的参数。
+
+    只处理“这个版本确定没有/已移除”的选项，其余原样保留；java_major
+    未知（0）时不做改动，避免误删。Java 15 之前 ZGC / Shenandoah 仍是
+    实验特性，缺少解锁参数时自动补上，而不是让 JVM 直接退出。
+    """
+    items = [str(item) for item in args or () if str(item).strip()]
+    major = int(java_major or 0)
+    if major <= 0:
+        return JvmAdaptation(args=items)
+    has_unlock = any(
+        _jvm_flag_name(item) == "-xx:+unlockexperimentalvmoptions"
+        for item in items
+    )
+    result: list[str] = []
+    dropped: list[str] = []
+    notes: list[str] = []
+    need_unlock = False
+    for item in items:
+        name = _jvm_flag_name(item)
+        reason = ""
+        if name == "-xx:+usezgc":
+            if major < 11:
+                reason = f"Java {major} 不支持 ZGC"
+            elif major < 15:
+                need_unlock = True
+        elif name == "-xx:+useshenandoahgc":
+            if major < 12:
+                reason = f"Java {major} 不支持 Shenandoah"
+            elif major < 15:
+                need_unlock = True
+        elif name == "-xx:+zgenerational":
+            if major < 21:
+                reason = f"Java {major} 不支持分代 ZGC"
+        elif name == "-xx:+aggressiveopts":
+            if major >= 11:
+                reason = "Java 11 起移除了 AggressiveOpts"
+        elif name == "-xx:+useconcmarksweepgc":
+            if major >= 14:
+                reason = "Java 14 起移除了 CMS"
+        elif name in ("-xx:maxpermsize", "-xx:permsize"):
+            if major >= 9:
+                reason = "Java 9 起移除了永久代参数"
+        if reason:
+            dropped.append(item)
+            notes.append(f"已忽略不兼容的 JVM 参数 {item}：{reason}。")
+            continue
+        result.append(item)
+    if need_unlock and not has_unlock:
+        result.insert(0, "-XX:+UnlockExperimentalVMOptions")
+        notes.append("当前 Java 的 ZGC / Shenandoah 仍属实验特性，已自动补充解锁参数。")
+    return JvmAdaptation(args=result, dropped=dropped, notes=notes)
+
+
+def recommended_jvm_args(java_major: int = 0) -> str:
+    """面向客户端的 G1 参数，按实际 Java 版本校验后再下发。
 
     这里刻意不用 Aikar 那套服务端参数：AlwaysPreTouch 会在启动时把整个
     堆的页一次性摸一遍，堆开得越大启动越慢、常驻内存越高，低内存机器上
@@ -185,7 +590,7 @@ def recommended_jvm_args() -> str:
     客户端要的是"帧停顿短"和"进世界不卡"，所以压低 MaxGCPauseMillis，
     给年轻代留够空间，其余交给 G1 自己调。
     """
-    return (
+    base = (
         "-XX:+UseG1GC -XX:MaxGCPauseMillis=50 -XX:+ParallelRefProcEnabled "
         "-XX:+UnlockExperimentalVMOptions -XX:+DisableExplicitGC "
         "-XX:G1NewSizePercent=20 -XX:G1MaxNewSizePercent=40 "
@@ -195,27 +600,335 @@ def recommended_jvm_args() -> str:
         "-XX:G1RSetUpdatingPauseTimePercent=5 -XX:SurvivorRatio=24 "
         "-XX:+PerfDisableSharedMem"
     )
+    return " ".join(adapt_jvm_args(base.split(), java_major).args)
 
 
-def suggest_graphics_profile(gpus: Iterable[GpuInfo], total_ram_mb: int = 0) -> str:
-    items = list(gpus or [])
-    names = " ".join(item.name.lower() for item in items)
-    if not items:
-        return "balanced"
-    if any(keyword in names for keyword in ("rtx", "rx 6", "rx 7", "rx 9")):
-        return "quality"
+def gpu_tier(gpu: GpuInfo | None) -> str:
+    """把显卡型号归到 high / mid / entry / integrated / unknown 五档。"""
+    if gpu is None:
+        return "unknown"
+    if gpu_integrated(gpu):
+        return "integrated"
+    low = _norm_gpu_name(gpu.name)
+    match = re.search(r"(rtx|gtx)\s*(\d{4})", low)
+    if match:
+        brand = match.group(1)
+        model = match.group(2)
+        tier = int(model[2:])
+        if brand == "gtx":
+            # GTX 10/16 系按当年的中端看待，不再给高档。
+            return "mid" if tier >= 60 else "entry"
+        if tier >= 70:
+            return "high"
+        if tier >= 60:
+            return "mid"
+        return "entry"
+    match = re.search(r"\brx\s*(\d{3,4})", low)
+    if match:
+        model = match.group(1)
+        if len(model) == 3:
+            return "entry"
+        if model.startswith("9"):
+            tier = int(model[2:])
+            return "high" if tier >= 70 else "mid" if tier >= 60 else "entry"
+        tier = int(model[1:])
+        return "high" if tier >= 700 else "mid" if tier >= 600 else "entry"
+    match = re.search(r"arc[^a-z0-9]*[ab]\s*(\d{3})", low)
+    if match:
+        tier = int(match.group(1))
+        return "mid" if tier >= 500 else "entry"
+    if gpu.vram_mb >= 8192:
+        return "mid"
+    if gpu.vram_mb > 0:
+        return "entry"
+    return "unknown"
+
+
+_CPU_WEAK = (
+    "celeron",
+    "pentium",
+    "atom",
+    "athlon",
+    "sempron",
+    "n4000",
+    "n4020",
+    "n4100",
+    "n4120",
+    "n5000",
+    "n5030",
+    "n5095",
+    "n5100",
+    "n100",
+    "n200",
+    "n305",
+    "e1-",
+    "a4-",
+    "a6-",
+    "a8-",
+    "a9-",
+)
+
+
+def cpu_tier(cpu: CpuInfo | None) -> str:
+    if cpu is None:
+        return "unknown"
+    low = str(cpu.name or "").lower()
+    threads = int(cpu.threads or 0)
+    if not low and not threads:
+        return "unknown"
+    if any(token in low for token in _CPU_WEAK):
+        return "low"
     if any(
-        keyword in names
-        for keyword in ("gtx 16", "gtx 10", "rx 5", "arc a", "rtx")
+        token in low
+        for token in (
+            "threadripper",
+            "i9-",
+            "i7-",
+            "ryzen 9",
+            "ryzen 7",
+            "ultra 9",
+            "ultra 7",
+            "xeon",
+        )
     ):
-        return "quality"
-    if any(item.kind in ("nvidia", "amd") for item in items):
-        return "balanced"
-    if "intel" in names:
-        return "performance"
-    if total_ram_mb and total_ram_mb <= 8192:
-        return "performance"
-    return "balanced"
+        return "high" if not threads or threads >= 12 else "mid"
+    if any(
+        token in low
+        for token in ("i5-", "i3-", "ryzen 5", "ryzen 3", "ultra 5")
+    ):
+        return "mid" if not threads or threads >= 8 else "low"
+    if threads >= 16:
+        return "high"
+    if threads >= 8:
+        return "mid"
+    return "low"
+
+
+def screen_tier(width: int, height: int) -> str:
+    try:
+        pixels = max(0, int(width)) * max(0, int(height))
+    except (TypeError, ValueError):
+        pixels = 0
+    if pixels <= 0:
+        return ""
+    if pixels >= int(3840 * 2160 * 0.9):
+        return "4k"
+    if pixels >= 2560 * 1440:
+        return "1440p"
+    if pixels >= 1920 * 1080:
+        return "1080p"
+    return "720p"
+
+
+@dataclass(frozen=True)
+class GraphicsAdvice:
+    profile: str = "balanced"
+    reasons: tuple[str, ...] = ()
+    unavailable: tuple[str, ...] = ()
+
+
+def recommend_graphics(
+    gpus: Iterable[GpuInfo],
+    *,
+    total_ram_mb: int = 0,
+    mod_count: int = 0,
+    screen: tuple[int, int] = (0, 0),
+    cpu: CpuInfo | None = None,
+    shaders: bool = False,
+    target_fps: int = 0,
+    preference: str = "auto",
+) -> GraphicsAdvice:
+    """按显卡型号/显存、分辨率、CPU、光影与整合包负载推荐画面档位。
+
+    历史 FPS 目前没有可信数据源（Minecraft 不会把帧率写进日志），
+    这里不做推断，只在 unavailable 里标注为不可用。
+    """
+    items = [item for item in gpus or () if item.name]
+    primary = primary_gpu(items)
+    tier = gpu_tier(primary)
+    reasons: list[str] = []
+    unavailable = ["历史帧率：不可用（Minecraft 不输出 FPS 数据）"]
+    if primary is None:
+        unavailable.insert(0, "显卡信息：不可用，按均衡档推荐")
+    else:
+        kind = ""
+        if gpu_integrated(primary):
+            kind = "核显"
+        elif primary.kind in ("nvidia", "amd", "intel"):
+            kind = "独显"
+        reasons.append(f"显卡 {primary.label}" + (f"（{kind}）" if kind else ""))
+    screen_name = screen_tier(*screen)
+    try:
+        width, height = int(screen[0]), int(screen[1])
+    except (TypeError, ValueError, IndexError):
+        width = height = 0
+    if width and height:
+        reasons.append(f"屏幕 {width}×{height}")
+    if cpu is not None and (cpu.name or cpu.threads):
+        reasons.append(f"CPU {cpu.label}")
+    if mod_count:
+        reasons.append(f"整合包 Mod {int(mod_count)} 个")
+    if target_fps and int(target_fps) > 0:
+        reasons.append(f"目标 {int(target_fps)} FPS")
+    pref = preference if preference in ("quality", "smooth") else "auto"
+    if shaders:
+        reasons.append("光影已启用，渲染距离按光影负载收紧")
+
+    if tier == "high":
+        profile = "quality"
+    elif tier == "mid":
+        profile = "balanced"
+    elif tier in ("entry", "integrated"):
+        profile = "performance"
+    else:
+        profile = "balanced"
+
+    # 中端卡在 1080p、低负载时可以放心用精美档。
+    if (
+        tier == "mid"
+        and not shaders
+        and screen_name in ("", "1080p", "720p")
+        and (not target_fps or target_fps <= 60)
+        and mod_count < 60
+        and pref != "smooth"
+    ):
+        profile = "quality"
+    # 入门卡在 1080p 以内且不跑光影时，均衡档比流畅档更合适。
+    elif (
+        tier == "entry"
+        and not shaders
+        and screen_name in ("", "1080p", "720p")
+        and (not target_fps or target_fps <= 60)
+        and mod_count < 100
+        and pref != "smooth"
+    ):
+        profile = "balanced"
+
+    order = ("performance", "balanced", "quality")
+
+    def shift(step: int) -> None:
+        nonlocal profile
+        index = order.index(profile) + step
+        profile = order[max(0, min(len(order) - 1, index))]
+
+    if shaders and tier in ("entry", "integrated"):
+        shift(-1)
+    if screen_name == "4k" and tier != "high":
+        shift(-1)
+    elif screen_name == "1440p" and tier in ("entry", "integrated"):
+        shift(-1)
+    if target_fps >= 144 and tier in ("entry", "integrated", "mid"):
+        shift(-1)
+    elif target_fps >= 120 and tier == "integrated":
+        shift(-1)
+    if mod_count >= 120 and tier != "high":
+        shift(-1)
+    elif mod_count >= 60 and tier in ("entry", "integrated"):
+        shift(-1)
+    if (total_ram_mb and total_ram_mb <= 8192) or cpu_tier(cpu) == "low":
+        shift(-1)
+    # 画质优先与 30 FPS 目标最多只上调一档，避免叠加成不现实的配置。
+    upgrade = pref == "quality" or 0 < target_fps <= 30
+    if pref == "smooth":
+        if profile == "quality":
+            shift(-1)
+    elif upgrade:
+        if tier == "integrated" and (
+            shaders or screen_name in ("1440p", "4k") or target_fps >= 120
+        ):
+            reasons.append("核显性能有限，画质优先未上调档位")
+        else:
+            shift(1)
+    if tier == "integrated" and profile == "quality":
+        profile = "balanced"
+        reasons.append("核显性能有限，最高按均衡档推荐")
+
+    if not reasons:
+        reasons.append("均衡档")
+    return GraphicsAdvice(
+        profile=profile,
+        reasons=tuple(reasons),
+        unavailable=tuple(unavailable),
+    )
+
+
+def suggest_graphics_profile(
+    gpus: Iterable[GpuInfo],
+    total_ram_mb: int = 0,
+    *,
+    target_fps: int = 0,
+    preference: str = "auto",
+) -> str:
+    return recommend_graphics(
+        gpus,
+        total_ram_mb=total_ram_mb,
+        target_fps=target_fps,
+        preference=preference,
+    ).profile
+
+
+_BASE_RENDER_DISTANCE = {"performance": 6, "balanced": 10, "quality": 16}
+
+
+def graphics_render_distance(
+    profile_key: str,
+    *,
+    shaders: bool = False,
+    screen_name: str = "",
+    gpu: str = "",
+    mod_count: int = 0,
+) -> int:
+    """在档位基础上按光影、4K、整合包负载收紧渲染距离。"""
+    distance = _BASE_RENDER_DISTANCE.get(profile_key, 10)
+    if shaders:
+        limit = 12 if profile_key == "quality" else 8 if profile_key == "balanced" else 6
+        distance = min(distance, limit)
+    if screen_name == "4k" and gpu != "high" and profile_key == "quality":
+        distance = min(distance, 12)
+    if mod_count >= 120:
+        distance = max(4, distance - 2)
+    elif mod_count >= 60:
+        distance = max(4, distance - 1)
+    return distance
+
+
+def graphics_options_for_version(
+    options: dict[str, str],
+    mc_version: str = "",
+) -> dict[str, str]:
+    """按 MC 版本剔除不存在的设置项；快照版本保持原样。"""
+    result = {str(key): str(value) for key, value in (options or {}).items()}
+    version = _mc_tuple(mc_version)
+    if version is not None:
+        if version < (1, 18):
+            result.pop("simulationDistance", None)
+        if version < (1, 16) and result.get("graphics") == "fabulous":
+            result["graphics"] = "fancy"
+    return result
+
+
+def adjust_graphics_options(
+    profile: "GraphicsProfile",
+    *,
+    target_fps: int = 0,
+    render_distance: int = 0,
+    mc_version: str = "",
+) -> dict[str, str]:
+    options = dict(profile.options)
+    base_distance = int(options.get("renderDistance") or 10)
+    distance = int(render_distance or base_distance)
+    distance = max(4, min(32, distance))
+    options["renderDistance"] = str(distance)
+    if "simulationDistance" in options:
+        try:
+            simulation = int(options["simulationDistance"])
+        except (TypeError, ValueError):
+            simulation = distance
+        simulation = max(4, min(distance, simulation + (distance - base_distance)))
+        options["simulationDistance"] = str(simulation)
+    if target_fps and int(target_fps) > 0:
+        options["maxFps"] = str(int(target_fps))
+    return graphics_options_for_version(options, mc_version)
 
 
 # ---------------------------------------------------------------------------
@@ -501,6 +1214,8 @@ class OptimizationPlan:
     recommended_memory_mb: int
     current_jvm_args: str
     recommended_jvm_args: str
+    available_ram_mb: int = 0
+    java_major: int = 0
 
     @property
     def loader_label(self) -> str:
@@ -550,6 +1265,7 @@ def build_optimization_plan(
     *,
     total_ram_mb: int | None = None,
     gpus: list[GpuInfo] | None = None,
+    available_ram_mb: int | None = None,
 ) -> OptimizationPlan:
     context = resolve_context(version_id, versions, config)
     mods = enabled_mod_files(context.mods_dir)
@@ -596,8 +1312,43 @@ def build_optimization_plan(
         else:
             warnings.append("Forge 的优化 Mod 适配版本较少，安装时会自动跳过不兼容项。")
 
-    total = int(total_ram_mb or system_memory_mb())
+    detected_total, detected_available = system_memory_status()
+    total = int(total_ram_mb) if total_ram_mb is not None else detected_total
+    if available_ram_mb is not None:
+        available = max(0, int(available_ram_mb))
+    elif total_ram_mb is not None:
+        # 调用方显式注入总量（测试/模拟）时不再混入本机实时可用量。
+        available = 0
+    else:
+        available = detected_available
     gpu_list = list(gpus if gpus is not None else detect_gpus())
+    shared_gpu = integrated_gpu_shared_mb(gpu_list)
+    oom_history = recent_out_of_memory(context.game_dir)
+    java_major = 0
+    try:
+        from .versions import resolve_version
+
+        java_major = int(
+            resolve_version(config.game_path, context.launch_id).java_major or 0
+        )
+    except Exception:
+        java_major = 0
+    recommended_memory = recommend_memory_mb(
+        total,
+        len(mods),
+        context.loader,
+        available_ram_mb=available,
+        shared_gpu_mb=shared_gpu,
+        oom_history=oom_history,
+    )
+    if oom_history:
+        warnings.append("上次日志出现内存不足，本次推荐已上调 512 MB。")
+    if available and available < max(2048, int(total * 0.25)):
+        warnings.append(
+            f"当前可用内存只有 {available} MB，推荐值已按可用内存收紧。"
+        )
+    if shared_gpu:
+        warnings.append("检测到核显，推荐内存已预留 1024 MB 共享显存。")
     current_memory = int(config.memory_for(version_id))
     return OptimizationPlan(
         context=context,
@@ -609,11 +1360,11 @@ def build_optimization_plan(
         missing=missing,
         warnings=_dedupe(warnings),
         current_memory_mb=current_memory,
-        recommended_memory_mb=recommend_memory_mb(
-            total, len(mods), context.loader
-        ),
+        recommended_memory_mb=recommended_memory,
         current_jvm_args=str(config.jvm_args_for(version_id) or ""),
-        recommended_jvm_args=recommended_jvm_args(),
+        recommended_jvm_args=recommended_jvm_args(java_major),
+        available_ram_mb=available,
+        java_major=java_major,
     )
 
 
@@ -749,11 +1500,15 @@ class _ModInstaller:
         threads: int = 8,
         cancel_event=None,
         progress_cb: ProgressCallback | None = None,
+        on_installed: Callable[[InstalledOptimization], None] | None = None,
     ) -> None:
         self.context = context
         self.threads = max(1, min(64, int(threads or 8)))
         self.cancel = cancel_event
         self.progress = progress_cb or (lambda p, m: None)
+        # 每装好一个文件就回调，服务端优化用它把恢复记录增量落盘；
+        # 安装中途崩溃或取消时已完成的项仍然可以回滚。
+        self.on_installed = on_installed
         self.known = installed_meta_keys(context.mods_dir)
         self.local_mod_dirs = _sibling_mod_dirs(context.game_dir)
         self.claimed: set[str] = set()
@@ -1010,18 +1765,22 @@ class _ModInstaller:
                 remember_downloaded_mod(target_dir, path, metadata)
             except Exception:
                 pass
+        item = InstalledOptimization(
+            kind=content_type,
+            slug=slug,
+            title=name,
+            filename=path.name,
+            sha1=sha1 or file_sha1(path),
+            version_id=version_id,
+            project_id=str(project.get("id") or ""),
+        )
         with self._lock:
-            self.installed.append(
-                InstalledOptimization(
-                    kind=content_type,
-                    slug=slug,
-                    title=name,
-                    filename=path.name,
-                    sha1=sha1 or file_sha1(path),
-                    version_id=version_id,
-                    project_id=str(project.get("id") or ""),
-                )
-            )
+            self.installed.append(item)
+        if self.on_installed is not None:
+            try:
+                self.on_installed(item)
+            except Exception:
+                pass
         emit(100, f"{name} 安装完成")
 
         if content_type == "mod" and depth < 2:
@@ -1365,6 +2124,13 @@ class GraphicsPlan:
     iris_installed: bool
     shader_installed: bool
     can_install_iris: bool
+    advice: GraphicsAdvice
+    cpu: CpuInfo
+    screen: tuple[int, int]
+    mod_count: int
+    target_fps: int
+    preference: str
+    shaders_enabled: bool
     warnings: list[str]
 
     @property
@@ -1407,6 +2173,30 @@ def _has_file(directory: Path, *tokens: str) -> bool:
     return any(filename_matches(path.name, *tokens) for path in files)
 
 
+def shaders_enabled(game_dir: Path) -> bool:
+    """读取 Iris 配置，判断当前实例是否启用了光影。"""
+    path = Path(game_dir) / "config" / "iris.properties"
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    values: dict[str, str] = {}
+    for line in text.splitlines():
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        values[key.strip()] = value.strip()
+    if values.get("enableShaders", "").lower() not in ("true", "1", "yes"):
+        return False
+    pack = values.get("shaderPack", "").strip().strip('"')
+    return bool(pack) and pack.lower() not in (
+        "off",
+        "(off)",
+        "none",
+        "disabled",
+    )
+
+
 def build_graphics_plan(
     version_id: str,
     config,
@@ -1414,11 +2204,54 @@ def build_graphics_plan(
     profile_key: str = "",
     *,
     gpus: list[GpuInfo] | None = None,
+    total_ram_mb: int | None = None,
+    cpu: CpuInfo | None = None,
+    screen: tuple[int, int] | None = None,
+    target_fps: int = 0,
+    preference: str = "auto",
+    mod_count: int | None = None,
 ) -> GraphicsPlan:
     context = resolve_context(version_id, versions, config)
     gpu_list = list(gpus if gpus is not None else detect_gpus())
-    recommended = suggest_graphics_profile(gpu_list, system_memory_mb())
-    profile = graphics_profile(profile_key or recommended)
+    cpu_info = cpu if cpu is not None else detect_cpu()
+    screen_value = tuple(screen) if screen is not None else screen_size()
+    total = int(total_ram_mb) if total_ram_mb is not None else system_memory_mb()
+    count = (
+        int(mod_count)
+        if mod_count is not None
+        else len(enabled_mod_files(context.mods_dir))
+    )
+    shaders = shaders_enabled(context.game_dir)
+    advice = recommend_graphics(
+        gpu_list,
+        total_ram_mb=total,
+        mod_count=count,
+        screen=screen_value,
+        cpu=cpu_info,
+        shaders=shaders,
+        target_fps=target_fps,
+        preference=preference,
+    )
+    recommended = advice.profile
+    key = profile_key or recommended
+    tier = gpu_tier(primary_gpu(gpu_list))
+    profile = graphics_profile(key)
+    distance = graphics_render_distance(
+        key,
+        shaders=shaders,
+        screen_name=screen_tier(*screen_value),
+        gpu=tier,
+        mod_count=count,
+    )
+    profile = replace(
+        profile,
+        options=adjust_graphics_options(
+            profile,
+            target_fps=target_fps,
+            render_distance=distance,
+            mc_version=context.mc_version,
+        ),
+    )
     optifine = is_optifine_installed(context.mods_dir)
     iris = _has_file(context.mods_dir, "iris")
     shader = _has_file(context.shaderpacks_dir, "complementary", "reimagined")
@@ -1432,6 +2265,8 @@ def build_graphics_plan(
         warnings.append("检测到 OptiFine，已保留它作为光影加载方案，不安装 Iris。")
     if not gpu_list:
         warnings.append("没有读取到显卡信息，已按均衡档推荐。")
+    if shaders and key != "performance":
+        warnings.append("已启用光影：渲染距离已按光影负载收紧，关闭光影后可恢复。")
     return GraphicsPlan(
         context=context,
         profile=profile,
@@ -1442,6 +2277,13 @@ def build_graphics_plan(
         iris_installed=iris,
         shader_installed=shader,
         can_install_iris=can_iris,
+        advice=advice,
+        cpu=cpu_info,
+        screen=screen_value,
+        mod_count=count,
+        target_fps=int(target_fps or 0),
+        preference=preference if preference in ("quality", "smooth") else "auto",
+        shaders_enabled=shaders,
         warnings=_dedupe(warnings),
     )
 

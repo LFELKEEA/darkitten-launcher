@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 
 from ..packs import human_size
 from ..server_pack import ServerPackInfo, inspect_server_pack
+from ..stage_timing import StageEtaTracker
 from ..servers import ServerInfo, _safe_folder, scan_servers
 from ..workers import ServerPackExportWorker, ServerPackImportWorker
 from . import icons
@@ -99,6 +100,7 @@ class ServerPackExportDialog(StyledDialog):
         self._worker: ServerPackExportWorker | None = None
         self._busy = False
         self._result_path = ""
+        self._stage_eta = StageEtaTracker()
         self._folder_name = _safe_folder(info.name or info.folder) or info.folder
         snapshot = _server_snapshot(Path(info.path))
         desktop = QStandardPaths.writableLocation(QStandardPaths.DesktopLocation)
@@ -276,6 +278,7 @@ class ServerPackExportDialog(StyledDialog):
     def _begin_busy(self) -> None:
         self._busy = True
         self._hide_error()
+        self._stage_eta.reset()
         self.zip_radio.setEnabled(False)
         self.folder_radio.setEnabled(False)
         self.choose_btn.setEnabled(False)
@@ -287,7 +290,8 @@ class ServerPackExportDialog(StyledDialog):
 
     def _on_progress(self, percent: int, message: str) -> None:
         self.progress.setValue(percent)
-        self.progress_text.setText(message)
+        note = self._stage_eta.describe(message)
+        self.progress_text.setText(f"{message} · {note}" if note else message)
 
     def _on_finished(self, success: bool, message: str, path: str) -> None:
         self._worker = None
@@ -371,6 +375,7 @@ class ServerPackImportDialog(StyledDialog):
         self._info: ServerPackInfo | None = None
         self._worker: ServerPackImportWorker | None = None
         self._busy = False
+        self._stage_eta = StageEtaTracker()
         self.imported_folder = ""
 
         intro = QLabel(
@@ -585,6 +590,7 @@ class ServerPackImportDialog(StyledDialog):
 
     def _begin_busy(self) -> None:
         self._busy = True
+        self._stage_eta.reset()
         self.file_btn.setEnabled(False)
         self.dir_btn.setEnabled(False)
         self.name_edit.setEnabled(False)
@@ -596,7 +602,8 @@ class ServerPackImportDialog(StyledDialog):
 
     def _on_progress(self, percent: int, message: str) -> None:
         self.progress.setValue(percent)
-        self.progress_text.setText(message)
+        note = self._stage_eta.describe(message)
+        self.progress_text.setText(f"{message} · {note}" if note else message)
 
     def _on_finished(self, success: bool, message: str, folder: str) -> None:
         self._worker = None

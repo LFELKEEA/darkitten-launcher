@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import time
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, QUrl
@@ -49,7 +50,15 @@ from ...config import (
     APP_VERSION,
     DEFAULT_UPDATE_URL,
 )
-from ... import chat_privacy, content_cache, judgement, lan_cache, oc, scheduler
+from ... import (
+    chat_privacy,
+    content_cache,
+    disk_tune,
+    judgement,
+    lan_cache,
+    oc,
+    scheduler,
+)
 from ...java import JavaInfo, probe_java
 from ...microsoft_auth import is_legacy_client_id
 from ...skins import account_face_pixmap
@@ -256,6 +265,14 @@ class SettingsPage(QWidget):
         self._current_section = key
         self.tabs.set_value(key)
         self.section_stack.setCurrentWidget(page)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        now = time.monotonic()
+        if now - float(getattr(self, "_cache_usage_at", 0.0)) < 30.0:
+            return
+        self._cache_usage_at = now
+        QTimer.singleShot(0, self._check_cache_usage)
 
     def refresh_theme(self) -> None:
         """换主题后重新选中当前分类，标签的选中态跟随新配色。"""
@@ -1018,9 +1035,11 @@ class SettingsPage(QWidget):
         layout.addWidget(hline())
 
         cache_box = QWidget()
-        cache_layout = QHBoxLayout(cache_box)
+        cache_layout = QVBoxLayout(cache_box)
         cache_layout.setContentsMargins(0, 0, 0, 0)
-        cache_layout.setSpacing(8)
+        cache_layout.setSpacing(6)
+        cache_top = QHBoxLayout()
+        cache_top.setSpacing(8)
         self.content_cache_switch = Switch()
         self.content_cache_switch.setChecked(
             bool(self.main.config.content_cache_enabled)
@@ -1043,8 +1062,33 @@ class SettingsPage(QWidget):
         self.cache_size_combo.currentIndexChanged.connect(
             self._save_cache_limit
         )
-        cache_layout.addWidget(self.content_cache_switch)
-        cache_layout.addWidget(self.cache_size_combo)
+        cache_top.addWidget(self.content_cache_switch)
+        cache_top.addWidget(self.cache_size_combo)
+        cache_top.addStretch(1)
+        cache_layout.addLayout(cache_top)
+        cache_bottom = QHBoxLayout()
+        cache_bottom.setSpacing(8)
+        self.cache_usage = QLabel("点击检查查看当前占用")
+        self.cache_usage.setObjectName("Tiny")
+        self.cache_usage.setWordWrap(True)
+        self.cache_check_btn = QPushButton("检查")
+        self.cache_check_btn.setObjectName("Secondary")
+        self.cache_check_btn.setCursor(Qt.PointingHandCursor)
+        self.cache_check_btn.setIcon(
+            icons.icon("refresh", colors()["text2"], 14)
+        )
+        self.cache_check_btn.clicked.connect(self._check_cache_usage)
+        self.cache_clear_btn = QPushButton("清理")
+        self.cache_clear_btn.setObjectName("Secondary")
+        self.cache_clear_btn.setCursor(Qt.PointingHandCursor)
+        self.cache_clear_btn.setIcon(
+            icons.icon("trash", colors()["text2"], 14)
+        )
+        self.cache_clear_btn.clicked.connect(self._clear_cache_usage)
+        cache_bottom.addWidget(self.cache_usage, 1)
+        cache_bottom.addWidget(self.cache_check_btn)
+        cache_bottom.addWidget(self.cache_clear_btn)
+        cache_layout.addLayout(cache_bottom)
         layout.addWidget(
             self._row(
                 "内容缓存",
@@ -1052,6 +1096,7 @@ class SettingsPage(QWidget):
                 "导入整合包时直接复用，不再联网。缓存位于 cache/content，"
                 "超出上限会自动清理最久未用的文件。",
                 cache_box,
+                wide=True,
             )
         )
         layout.addWidget(hline())
@@ -2807,6 +2852,52 @@ class SettingsPage(QWidget):
         self.main.toast(
             f"内容缓存上限已设为 {value // 1024} GB，多余缓存会尽快清理",
             "success",
+        )
+
+    def _check_cache_usage(self) -> dict:
+        stats = content_cache.stats()
+        self._cache_usage_at = time.monotonic()
+        files = int(stats.get("files") or 0)
+        used = disk_tune.human_bytes(int(stats.get("bytes") or 0))
+        limit = int(stats.get("limit_bytes") or 0)
+        if not files:
+            self.cache_usage.setText("内容缓存为空")
+        else:
+            limit_text = (
+                f" / {disk_tune.human_bytes(limit)}" if limit else ""
+            )
+            self.cache_usage.setText(
+                f"已用 {used}{limit_text} · {files} 个文件"
+            )
+        return stats
+
+    def _clear_cache_usage(self) -> None:
+        stats = content_cache.stats()
+        files = int(stats.get("files") or 0)
+        used = disk_tune.human_bytes(int(stats.get("bytes") or 0))
+        if not files:
+            self.cache_usage.setText("内容缓存为空")
+            self.main.toast("内容缓存已经是空的", "info")
+            return
+        dialog = ConfirmDialog(
+            self,
+            "清理内容缓存",
+            f"将删除 cache/content 中的 {files} 个文件，释放约 {used}。"
+            "之后重复的 Mod 和资源需要重新下载，确认清理吗？",
+            primary_text="清理",
+            secondary_text="取消",
+            icon_name="trash",
+            icon_color=colors()["orange"],
+            details="只清理已经校验过的内容缓存，不会动游戏目录、存档和 Mod。",
+        )
+        if not dialog.exec():
+            return
+        removed, freed = content_cache.clear()
+        self.cache_usage.setText(
+            f"已清理 {removed} 个文件，释放 {disk_tune.human_bytes(freed)}"
+        )
+        self.main.toast(
+            f"内容缓存已清理，释放 {disk_tune.human_bytes(freed)}", "success"
         )
 
     def _save_lan_cache(self, checked: bool) -> None:

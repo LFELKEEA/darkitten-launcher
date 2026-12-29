@@ -65,6 +65,11 @@ _VERSION_MISMATCH = re.compile(
 _OUT_OF_MEMORY = re.compile(r"OutOfMemoryError|Java heap space", re.IGNORECASE)
 
 
+def out_of_memory_in_text(text: str) -> bool:
+    """日志里是否出现堆内存耗尽。"""
+    return bool(_OUT_OF_MEMORY.search(text or ""))
+
+
 def read_log_tail(path: Path) -> str:
     """只读日志末尾，避免几 MB 的旧日志把检查拖慢。"""
     try:

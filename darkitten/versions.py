@@ -831,6 +831,35 @@ def asset_index_path(game_dir: Path, resolved: ResolvedVersion) -> Path:
     return assets_dir(game_dir) / "indexes" / f"{resolved.asset_index_id}.json"
 
 
+_ASSET_HASH_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+
+
+def read_asset_index(index_path: Path) -> tuple[dict[str, Any], str]:
+    """解析资源索引，返回 (objects, 错误说明)。
+
+    错误说明非空表示索引不可用。结构不对时不能当成“空资源清单”，
+    否则完整离线检查和安装完成判定都会把坏索引判成齐全。
+    """
+    try:
+        data = json.loads(Path(index_path).read_text(encoding="utf-8"))
+    except OSError:
+        return {}, "无法读取"
+    except Exception as exc:
+        return {}, f"不是有效的 JSON（{exc}）"
+    if not isinstance(data, dict):
+        return {}, "格式不正确：顶层不是对象"
+    objects = data.get("objects")
+    if not isinstance(objects, dict):
+        return {}, "格式不正确：缺少 objects 对象"
+    for name, obj in objects.items():
+        if not isinstance(obj, dict):
+            return {}, f"格式不正确：{name} 条目不是对象"
+        digest = str(obj.get("hash") or "")
+        if not _ASSET_HASH_RE.match(digest):
+            return {}, f"格式不正确：{name} 的资源哈希无效"
+    return objects, ""
+
+
 # ---------------------------------------------------------------------------
 # Scanning
 
@@ -961,12 +990,25 @@ def check_installation(
     """返回缺失文件的描述列表。"""
     missing: list[str] = []
 
+    def size_ok(path: Path, expected: int) -> bool:
+        try:
+            if not path.is_file():
+                return False
+            if expected > 0 and path.stat().st_size != expected:
+                return False
+        except OSError:
+            return False
+        return True
+
     jar = client_jar_path(game_dir, resolved)
-    if not jar.exists():
+    if not size_ok(
+        jar, int((resolved.client_download or {}).get("size") or 0)
+    ):
         missing.append(f"客户端 {resolved.jar_id}.jar")
 
     for art in active_library_artifacts(resolved):
-        if not (libraries_dir(game_dir) / art.path).exists():
+        path = libraries_dir(game_dir) / art.path
+        if not size_ok(path, art.size):
             missing.append(f"依赖库 {art.name or art.path}")
 
     index_path = asset_index_path(game_dir, resolved)
@@ -975,40 +1017,56 @@ def check_installation(
 
     log_file = ((resolved.logging or {}).get("client") or {}).get("file") or {}
     if log_file.get("id"):
-        if not (assets_dir(game_dir) / "log_configs" / str(log_file["id"])).exists():
+        path = assets_dir(game_dir) / "log_configs" / str(log_file["id"])
+        if not size_ok(path, int(log_file.get("size") or 0)):
             missing.append("日志配置")
 
     if check_assets and index_path.exists():
-        try:
-            index = json.loads(index_path.read_text(encoding="utf-8"))
-            objects = index.get("objects") or {}
+        objects, index_error = read_asset_index(index_path)
+        expected_index = int(resolved.asset_index_size or 0)
+        if expected_index > 0:
+            try:
+                if index_path.stat().st_size != expected_index:
+                    index_error = index_error or "文件大小不符"
+            except OSError:
+                index_error = index_error or "无法读取"
+        if index_error:
+            missing.append("资源索引损坏")
+        else:
             objects_root = assets_dir(game_dir) / "objects"
-            hashes = [
-                str(obj.get("hash", ""))
+            entries = [
+                (str(obj.get("hash", "")), int(obj.get("size") or 0))
                 for obj in objects.values()
                 if str(obj.get("hash", ""))
             ]
 
-            def chunk_missing(items: list[str]) -> bool:
-                for h in items:
-                    if not (objects_root / h[:2] / h).exists():
+            def chunk_missing(
+                items: list[tuple[str, int]],
+            ) -> bool:
+                for h, expected in items:
+                    path = objects_root / h[:2] / h
+                    if not path.exists():
                         return True
+                    if expected > 0:
+                        try:
+                            if path.stat().st_size != expected:
+                                return True
+                        except OSError:
+                            return True
                 return False
 
             missing_asset = False
-            if len(hashes) >= 64:
-                # 几千个 exists 逐个做在机械盘上要花一两秒，
+            if len(entries) >= 64:
+                # 几千个 stat 逐个做在机械盘上要花一两秒，
                 # 分块并行检查，任一块缺失就停。
-                workers = min(8, max(2, len(hashes) // 256))
-                chunks = [hashes[i::workers] for i in range(workers)]
+                workers = min(8, max(2, len(entries) // 256))
+                chunks = [entries[i::workers] for i in range(workers)]
                 with ThreadPoolExecutor(max_workers=workers) as pool:
                     missing_asset = any(pool.map(chunk_missing, chunks))
-            elif hashes:
-                missing_asset = chunk_missing(hashes)
+            elif entries:
+                missing_asset = chunk_missing(entries)
             if missing_asset:
                 missing.append("资源文件")
-        except Exception:
-            missing.append("资源索引损坏")
 
     return missing
 

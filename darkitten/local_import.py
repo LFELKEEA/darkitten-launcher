@@ -478,6 +478,45 @@ def _within(path: Path, root: Path) -> None:
         raise LocalImportError(f"目标路径越界：{path}") from exc
 
 
+def _temp_destination(destination: Path) -> Path:
+    return destination.with_name(
+        f".{destination.name}.{uuid.uuid4().hex[:8]}.part"
+    )
+
+
+def _copy_zip_member(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    destination: Path,
+    buffer_size: int = 1024 * 1024,
+) -> None:
+    """先写同目录临时文件再替换，失败时不留下半个最终文件。"""
+    temp = _temp_destination(destination)
+    try:
+        with zf.open(info) as src, temp.open("wb") as out:
+            shutil.copyfileobj(src, out, buffer_size)
+        os.replace(temp, destination)
+    except BaseException:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_copy_file(source: Path, destination: Path) -> None:
+    temp = _temp_destination(destination)
+    try:
+        shutil.copy2(source, temp)
+        os.replace(temp, destination)
+    except BaseException:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 @dataclass
 class LocalContentResult:
     imported_files: int
@@ -610,7 +649,7 @@ def install_local_contents(
             base = run_dir / plan.target_kind
             base.mkdir(parents=True, exist_ok=True)
             destination = _unique_path(base / plan.copy_name, reserved)
-            shutil.copy2(plan.path, destination)
+            _atomic_copy_file(plan.path, destination)
             imported += 1
             imported_bytes += plan.total_bytes
             targets[plan.target_kind] = targets.get(plan.target_kind, 0) + 1
@@ -636,8 +675,7 @@ def install_local_contents(
                         destination = destination_root / PurePosixPath(item.target)
                         _within(destination, destination_root)
                         destination.parent.mkdir(parents=True, exist_ok=True)
-                        with zf.open(info) as src, destination.open("wb") as out:
-                            shutil.copyfileobj(src, out, 1024 * 1024)
+                        _copy_zip_member(zf, info, destination)
                         imported += 1
                         imported_bytes += item.size
                         done_bytes += item.size
@@ -662,8 +700,7 @@ def install_local_contents(
                         raise LocalImportError("导入已取消")
                     info = zf.getinfo(item.arcname)
                     destination = _unique_path(base / item.target, reserved)
-                    with zf.open(info) as src, destination.open("wb") as out:
-                        shutil.copyfileobj(src, out, 1024 * 1024)
+                    _copy_zip_member(zf, info, destination)
                     imported += 1
                     imported_bytes += item.size
                     done_bytes += item.size
@@ -688,8 +725,7 @@ def install_local_contents(
                         continue
                     info = zf.getinfo(item.arcname)
                     destination.parent.mkdir(parents=True, exist_ok=True)
-                    with zf.open(info) as src, destination.open("wb") as out:
-                        shutil.copyfileobj(src, out, 1024 * 1024)
+                    _copy_zip_member(zf, info, destination)
                     imported += 1
                     imported_bytes += item.size
                     done_bytes += item.size
@@ -1092,13 +1128,21 @@ def import_version_folder(
         if cancel.is_set():
             raise LocalImportError("导入已取消")
         destination = game_dir / PurePosixPath(relative)
+        size = max(0, path.stat().st_size)
+        existing = -1
         if destination.exists():
+            try:
+                existing = destination.stat().st_size
+            except OSError:
+                pass
+        # 大小不一致的旧文件多半是上次中断留下的半成品，重试时补完；
+        # 大小一致才按“已有依赖”跳过。
+        if destination.exists() and (size == 0 or existing == size):
             with state_lock:
                 skipped += 1
         else:
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(path, destination)
-            size = max(0, path.stat().st_size)
+            _atomic_copy_file(path, destination)
             with state_lock:
                 imported += 1
                 imported_bytes += size

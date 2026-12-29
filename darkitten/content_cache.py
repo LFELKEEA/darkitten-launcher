@@ -5,8 +5,9 @@
 存一份，下一次直接硬链接到目标位置（跨盘或文件系统不支持时退回复制），
 写入仍然是临时文件 + 原子替换，不会留下半个文件。
 
-缓存只保存启动器已经校验过的内容；命中时会再次核对大小与 SHA-1，
-避免磁盘损坏或外部改动把坏文件带进游戏目录。
+缓存只保存启动器已经校验过的内容；命中时核对大小与修改时间，
+两者都没变就跳过整文件哈希，文件被改动或侧车缺失时才完整校验
+SHA-1，避免磁盘损坏或外部改动把坏文件带进游戏目录。
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ import time
 import uuid
 from pathlib import Path
 
+from . import download_telemetry
 from .config import APP_DIR
 
 DEFAULT_ROOT = APP_DIR / "cache" / "content"
@@ -76,27 +78,68 @@ def _meta_path(entry: Path) -> Path:
     return entry.with_name(entry.name + ".json")
 
 
+def _read_meta(entry: Path) -> dict:
+    try:
+        data = json.loads(_meta_path(entry).read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_meta(entry: Path, meta: dict) -> None:
+    try:
+        _meta_path(entry).write_text(
+            json.dumps(meta, ensure_ascii=False), encoding="utf-8"
+        )
+    except OSError:
+        pass
+
+
 def lookup(
     sha1: str, size: int = 0, *, verify: bool = True
 ) -> Path | None:
-    """返回缓存文件；大小或哈希不符时清掉这条坏缓存。"""
+    """返回缓存文件；大小或哈希不符时清掉这条坏缓存。
+
+    每次命中都重算整文件 SHA-1 会把 8 GB 缓存变成实打实的磁盘读放大，
+    所以侧车文件记录入库时的大小与修改时间：两者都没变就跳过哈希，
+    文件被改动或侧车缺失时才完整校验，校验通过后补写侧车。
+    """
     if not enabled():
         return None
     entry = _entry_path(sha1)
     if not entry.name:
         return None
+    digest = str(sha1 or "").strip().lower()
     try:
         if not entry.is_file():
             return None
-        actual = entry.stat().st_size
+        stat = entry.stat()
     except OSError:
         return None
+    actual = stat.st_size
     if size and actual != int(size):
         _discard(entry)
         return None
-    if verify and not _sha1_matches(entry, sha1):
-        _discard(entry)
-        return None
+    if verify:
+        meta = _read_meta(entry)
+        if not (
+            str(meta.get("sha1") or "").lower() == digest
+            and int(meta.get("size") or 0) == actual
+            and int(meta.get("mtime_ns") or 0) == stat.st_mtime_ns
+        ):
+            if not _sha1_matches(entry, digest):
+                _discard(entry)
+                return None
+            _write_meta(
+                entry,
+                {
+                    "sha1": digest,
+                    "sha256": str(meta.get("sha256") or "").lower(),
+                    "size": actual,
+                    "mtime_ns": stat.st_mtime_ns,
+                    "created": float(meta.get("created") or time.time()),
+                },
+            )
     return entry
 
 
@@ -124,13 +167,18 @@ def materialize(
         except OSError:
             shutil.copy2(entry, temp)
         os.replace(temp, dest)
-        return True
     except OSError:
         try:
             temp.unlink(missing_ok=True)
         except OSError:
             pass
         return False
+    try:
+        actual = dest.stat().st_size
+    except OSError:
+        actual = int(size or 0)
+    download_telemetry.note_cache_hit(actual)
+    return True
 
 
 def ingest(
@@ -180,20 +228,19 @@ def ingest(
             pass
         return None
     try:
-        _meta_path(entry).write_text(
-            json.dumps(
-                {
-                    "sha1": digest,
-                    "sha256": str(sha256 or "").lower(),
-                    "size": actual,
-                    "created": time.time(),
-                },
-                ensure_ascii=False,
-            ),
-            encoding="utf-8",
-        )
+        mtime_ns = entry.stat().st_mtime_ns
     except OSError:
-        pass
+        mtime_ns = 0
+    _write_meta(
+        entry,
+        {
+            "sha1": digest,
+            "sha256": str(sha256 or "").lower(),
+            "size": actual,
+            "mtime_ns": mtime_ns,
+            "created": time.time(),
+        },
+    )
     global _ingest_count
     with _lock:
         _ingest_count += 1

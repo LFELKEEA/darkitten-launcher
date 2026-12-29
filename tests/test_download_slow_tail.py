@@ -18,7 +18,13 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from darkitten import content_cache, downloader, modrinth, net_tune  # noqa: E402
+from darkitten import (  # noqa: E402
+    content_cache,
+    downloader,
+    modrinth,
+    net_tune,
+    scheduler,
+)
 
 
 def _free_port() -> int:
@@ -396,6 +402,116 @@ class BatchTailTests(unittest.TestCase):
         self.assertEqual(failures, [])
         self.assertEqual(len(seen), 2)
         self.assertTrue(all(count == 8 for count in seen), seen)
+
+    def test_download_error_is_reported_not_swallowed(self) -> None:
+        """批量层不能把异常当成功：失败文件必须计入失败并触发重试。"""
+        calls: list[int] = []
+
+        def failing(*_args, **_kwargs):
+            calls.append(1)
+            raise RuntimeError("线路炸了")
+
+        tasks = [
+            downloader.BatchDownload(
+                dest=Path(self.tmp.name) / "broken.bin",
+                urls=["http://example.invalid/file"],
+                size=1024,
+            )
+        ]
+        downloaded, failures = downloader.download_batch(
+            tasks,
+            max_workers=1,
+            download_func=failing,
+            retry_delay=0,
+        )
+        self.assertEqual(downloaded, 0)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("线路炸了", failures[0])
+        # 首轮失败 + 少量失败自动重试一轮。
+        self.assertEqual(len(calls), 2)
+
+    def test_watchdog_cancel_becomes_route_failure(self) -> None:
+        def failing(*_args, **_kwargs):
+            raise downloader.DownloadCancelled()
+
+        tasks = [
+            downloader.BatchDownload(
+                dest=Path(self.tmp.name) / "stalled.bin",
+                urls=["http://example.invalid/file"],
+                size=1024,
+            )
+        ]
+        downloaded, failures = downloader.download_batch(
+            tasks,
+            max_workers=1,
+            download_func=failing,
+            retry_delay=0,
+        )
+        self.assertEqual(downloaded, 0)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("没有新数据", failures[0])
+
+    def test_batch_cancel_propagates_to_caller(self) -> None:
+        cancel = threading.Event()
+
+        def cancelling(*_args, **_kwargs):
+            cancel.set()
+            raise downloader.DownloadCancelled()
+
+        tasks = [
+            downloader.BatchDownload(
+                dest=Path(self.tmp.name) / "cancelled.bin",
+                urls=["http://example.invalid/file"],
+                size=1024,
+            )
+        ]
+        with self.assertRaises(downloader.DownloadCancelled):
+            downloader.download_batch(
+                tasks,
+                max_workers=1,
+                download_func=cancelling,
+                cancel_event=cancel,
+                retry_delay=0,
+            )
+
+    def test_batch_occupies_global_task_budget(self) -> None:
+        scheduler.reset_for_tests()
+        scheduler.configure(scheduler.MODE_CUSTOM, 2)
+        self.addCleanup(scheduler.reset_for_tests)
+        self.addCleanup(scheduler.configure, scheduler.MODE_AUTO, 0)
+        seen: list[int] = []
+        started = threading.Barrier(2, timeout=5)
+
+        def fake(*_args, **_kwargs):
+            seen.append(int(scheduler.stats()["tasks_active"]))
+            try:
+                started.wait(1.0)
+            except threading.BrokenBarrierError:
+                pass
+            time.sleep(0.1)
+            return 0
+
+        tasks = [
+            downloader.BatchDownload(
+                dest=Path(self.tmp.name) / f"slot-{index}.bin",
+                urls=["http://example.invalid/file"],
+                size=1024,
+            )
+            for index in range(2)
+        ]
+        downloaded, failures = downloader.download_batch(
+            tasks,
+            max_workers=2,
+            download_func=fake,
+            retry_delay=0,
+        )
+        self.assertEqual(downloaded, 2)
+        self.assertEqual(failures, [])
+        self.assertEqual(len(seen), 2)
+        # 两个文件都在同一个全局任务预算里，占用应能被统计到。
+        self.assertTrue(all(count >= 1 for count in seen), seen)
+        self.assertLessEqual(max(seen), 2)
+        self.assertEqual(scheduler.task_limiter().active(), 0)
 
 
 if __name__ == "__main__":
