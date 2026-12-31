@@ -18,15 +18,15 @@
   "source_txt_size": 6634326,
   "pet": {
     "name": "LFELKEEA 桌宠",
-    "version": "1.4.7",
-    "released": "2026-12-15",
-    "size": 64565204,
-    "sha256": "9be55b488f987617f8ec75d8c5e961fd3f35e52ced6f129b475a493423058cb2",
-    "download_url": "https://github.com/LFELKEEA/darkitten-launcher/releases/download/pet-v1.4.7/LFELKEEA-1.4.7.zip",
+    "version": "1.5.0",
+    "released": "2026-12-31",
+    "size": 62599954,
+    "sha256": "2a2872e96c85fcf3c5a70c09c3850d990f018752c7252266fff19e7700a78d8b",
+    "download_url": "https://github.com/LFELKEEA/darkitten-launcher/releases/download/pet-v1.5.0/LFELKEEA-1.5.0.zip",
     "notes": [
-      "猫娘口癖修复：所有 AI 回复（聊天、语音、屏幕搭话）的基底提示词加上口癖规则，每次至少自然地带一个「喵」。",
-      "主动发言同步修复：活人感内核升级到 2.1.4，主动开口时也会带「喵」。",
-      "本地台词整体重写：摸头、戳一戳、拖动、睡觉、起床、闲聊、打开聊天、动作台词和网络失败兜底全部带「喵」，断网时也不会掉口癖。"
+      "新增「猫娘语气」开关：设置里可以开关。开启时默认台词、AI 聊天、语音、屏幕搭话和插件台词都带「喵」；关闭后这些出口全部不带。旧配置默认开启，与升级前一致。",
+      "插件联动：深度求索娘 1.1.0、活人感内核 2.1.6、QQ 桥接 1.10.6 都跟随同一个开关；插件通过 api.catgirl_tone 读取，旧宿主按开启兜底。",
+      "QQ 桥接 1.10.6 修复收藏表情选择窗口点「载入所选」后勾选结果读不到、载入不生效的问题。"
     ]
   }
 }
