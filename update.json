@@ -18,15 +18,14 @@
   "source_txt_size": 6634326,
   "pet": {
     "name": "LFELKEEA 桌宠",
-    "version": "1.5.0",
+    "version": "1.5.1",
     "released": "2026-12-31",
-    "size": 62599954,
-    "sha256": "2a2872e96c85fcf3c5a70c09c3850d990f018752c7252266fff19e7700a78d8b",
-    "download_url": "https://github.com/LFELKEEA/darkitten-launcher/releases/download/pet-v1.5.0/LFELKEEA-1.5.0.zip",
+    "size": 64568771,
+    "sha256": "1787b47f476cf1e1e74389ea82476f3d794febb1e5a20dab3d512f16c5d0dacf",
+    "download_url": "https://github.com/LFELKEEA/darkitten-launcher/releases/download/pet-v1.5.1/LFELKEEA-1.5.1.zip",
     "notes": [
-      "新增「猫娘语气」开关：设置里可以开关。开启时默认台词、AI 聊天、语音、屏幕搭话和插件台词都带「喵」；关闭后这些出口全部不带。旧配置默认开启，与升级前一致。",
-      "插件联动：深度求索娘 1.1.0、活人感内核 2.1.6、QQ 桥接 1.10.6 都跟随同一个开关；插件通过 api.catgirl_tone 读取，旧宿主按开启兜底。",
-      "QQ 桥接 1.10.6 修复收藏表情选择窗口点「载入所选」后勾选结果读不到、载入不生效的问题。"
+      "修复桌宠隐藏后，收到或发送聊天消息会重新冒出来的问题：隐藏状态下的插件动作（聊天回复、摸头、点头等）现在直接忽略，不再自动显示桌宠。",
+      "托盘菜单「动作」里手动选择动作时仍会先显示桌宠；隐藏和显示本身的行为没有变化。"
     ]
   }
 }
