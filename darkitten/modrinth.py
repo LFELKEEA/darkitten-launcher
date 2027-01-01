@@ -9,7 +9,7 @@ import urllib.parse
 from pathlib import Path
 from typing import Any, Callable
 
-from . import curseforge, net_tune
+from . import curseforge, net_tune, search_zh
 from .downloader import (
     DownloadCancelled,
     RouteTooSlow,
@@ -89,6 +89,64 @@ def _loader_key(loader: str) -> str:
     return loader.strip().lower()
 
 
+def _search_once(
+    facets: list[list[str]], query: str, limit: int, offset: int
+) -> dict[str, Any]:
+    text = str(query or "").strip()
+    params = {
+        "query": text,
+        "limit": max(1, min(50, int(limit))),
+        "offset": max(0, int(offset)),
+        "index": "relevance" if text else "downloads",
+        "facets": json.dumps(facets, separators=(",", ":")),
+    }
+    url = f"{MODRINTH_API}/search?" + urllib.parse.urlencode(params)
+    data = _get_json(url)
+    if not isinstance(data, dict):
+        raise ModrinthError("Modrinth 返回了无法识别的数据")
+    return data
+
+
+def _search_with_aliases(
+    facets: list[list[str]],
+    query: str,
+    *,
+    kind: str,
+    limit: int,
+    offset: int,
+) -> dict[str, Any]:
+    """把中文查询展开成英文项目名后再搜。
+
+    只有一个候选时直接按原分页参数请求；多个候选时各自取一页再按
+    轮询顺序合并去重。展开后完全没结果时回退原始查询，保留服务端
+    自身对中文项目名的匹配能力。
+    """
+    text = str(query or "").strip()
+    terms = search_zh.expand_query(text, kind=kind)
+    if not terms:
+        return _search_once(facets, "", limit, offset)
+    if len(terms) == 1:
+        data = _search_once(facets, terms[0], limit, offset)
+        if terms[0] != text and not data.get("hits") and int(offset) == 0:
+            return _search_once(facets, text, limit, offset)
+        return data
+    pages: list[dict[str, Any]] = []
+    error: Exception | None = None
+    for term in terms:
+        try:
+            pages.append(
+                _search_once(facets, term, search_zh.MERGE_FETCH_LIMIT, 0)
+            )
+        except ModrinthError as exc:  # 单个候选失败不影响其余候选
+            error = exc
+    if not pages:
+        raise error or ModrinthError("Modrinth 搜索失败")
+    merged = search_zh.merge_pages(pages, offset, limit)
+    if merged["total_hits"]:
+        return merged
+    return _search_once(facets, text, limit, offset)
+
+
 def search_mods(
     query: str,
     *,
@@ -108,18 +166,9 @@ def search_mods(
         facets.append([f"categories:{key}"])
     if game_version:
         facets.append([f"versions:{game_version}"])
-    params = {
-        "query": query.strip(),
-        "limit": max(1, min(50, int(limit))),
-        "offset": max(0, int(offset)),
-        "index": "relevance" if query.strip() else "downloads",
-        "facets": json.dumps(facets, separators=(",", ":")),
-    }
-    url = f"{MODRINTH_API}/search?" + urllib.parse.urlencode(params)
-    data = _get_json(url)
-    if not isinstance(data, dict):
-        raise ModrinthError("Modrinth 返回了无法识别的数据")
-    return data
+    return _search_with_aliases(
+        facets, query, kind=kind, limit=limit, offset=offset
+    )
 
 
 def search_server_addons(
@@ -133,11 +182,13 @@ def search_server_addons(
     """搜索服务端插件（Paper/Spigot）或服务端 Mod。"""
     server = str(server_type or "").lower()
     if server in ("paper", "spigot"):
+        kind = "plugin"
         facets: list[list[str]] = [
             ["project_type:plugin"],
             ["categories:paper", "categories:spigot", "categories:bukkit"],
         ]
     elif server in ("fabric", "forge", "neoforge"):
+        kind = "mod"
         facets = [
             ["project_type:mod"],
             [f"categories:{server}"],
@@ -147,18 +198,9 @@ def search_server_addons(
         raise ModrinthError("未知的服务端类型")
     if game_version:
         facets.append([f"versions:{game_version}"])
-    params = {
-        "query": query.strip(),
-        "limit": max(1, min(50, int(limit))),
-        "offset": max(0, int(offset)),
-        "index": "relevance" if query.strip() else "downloads",
-        "facets": json.dumps(facets, separators=(",", ":")),
-    }
-    url = f"{MODRINTH_API}/search?" + urllib.parse.urlencode(params)
-    data = _get_json(url)
-    if not isinstance(data, dict):
-        raise ModrinthError("Modrinth 返回了无法识别的数据")
-    return data
+    return _search_with_aliases(
+        facets, query, kind=kind, limit=limit, offset=offset
+    )
 
 
 def fetch_server_addon_versions(

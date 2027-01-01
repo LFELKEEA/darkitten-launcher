@@ -34,6 +34,7 @@ from .packs import (
 from .modrinth_pack import import_modrinth_pack
 from .curseforge_pack import import_curseforge_pack
 from .version_zip import import_version_zip
+from .resourcepacks import import_resource_packs
 from .local_import import (
     ContainerItem,
     import_container,
@@ -1428,6 +1429,55 @@ class LocalContentImportWorker(QObject):
                 ),
                 result,
             )
+
+
+class ResourcePackImportWorker(QObject):
+    progress = Signal(int)
+    finished = Signal(bool, str, object)
+
+    def __init__(
+        self,
+        sources: list[Path],
+        dest_dir: Path,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.sources = [Path(item) for item in sources]
+        self.dest_dir = Path(dest_dir)
+        self.cancel_event = threading.Event()
+
+    def start(self) -> None:
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+
+    def _run(self) -> None:
+        try:
+            imported, errors = import_resource_packs(
+                self.sources,
+                self.dest_dir,
+                progress_cb=lambda done, total: self.progress.emit(
+                    int(done * 100 / max(1, total))
+                ),
+                cancel_event=self.cancel_event,
+            )
+        except Exception as exc:
+            self.finished.emit(False, str(exc), {"imported": [], "errors": [str(exc)]})
+            return
+        if self.cancel_event.is_set():
+            self.finished.emit(False, "导入已取消", {"imported": imported, "errors": errors})
+            return
+        if not imported:
+            message = errors[0] if errors else "没有导入任何材质包"
+            self.finished.emit(False, message, {"imported": [], "errors": errors})
+            return
+        message = f"已导入 {len(imported)} 个材质包"
+        if errors:
+            message += f"，{len(errors)} 个失败"
+        self.finished.emit(
+            True, message, {"imported": imported, "errors": errors}
+        )
 
 
 class VersionFolderImportWorker(QObject):

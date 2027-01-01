@@ -952,6 +952,56 @@ def _zip_entries(
 # 检查来源
 
 
+def is_world_source(path: Path | str) -> bool:
+    """快速判断拖进来的路径是不是存档文件夹或世界 ZIP。"""
+    source = Path(path)
+    try:
+        if source.is_dir():
+            if (source / "level.dat").is_file():
+                return True
+            return any(
+                child.is_dir()
+                and ".bak-" not in child.name
+                and (child / "level.dat").is_file()
+                for child in source.iterdir()
+            )
+        if source.is_file() and source.suffix.lower() == ".zip":
+            with zipfile.ZipFile(source) as zf:
+                roots = _zip_level_roots(zf)
+                if not roots:
+                    return False
+                # 只认根目录或单层包装目录；完整游戏 ZIP 里的
+                # saves/<世界>/level.dat 不能把整个版本误判成存档。
+                shortest = min(len(PurePosixPath(root).parts) for root in roots)
+                return shortest <= 1
+    except (OSError, zipfile.BadZipFile):
+        return False
+    return False
+
+
+def expand_world_drops(paths: list[Path | str]) -> list[Path]:
+    """把装着多个世界的文件夹（例如整个 saves）拆成每个世界单独导入。"""
+    expanded: list[Path] = []
+    for item in paths:
+        source = Path(item)
+        if source.is_dir() and not (source / "level.dat").is_file():
+            children = sorted(
+                (
+                    child
+                    for child in source.iterdir()
+                    if child.is_dir()
+                    and ".bak-" not in child.name
+                    and (child / "level.dat").is_file()
+                ),
+                key=lambda child: child.name.lower(),
+            )
+            if len(children) > 1:
+                expanded.extend(children)
+                continue
+        expanded.append(source)
+    return expanded
+
+
 def inspect_world_source(path: Path | str) -> WorldSource:
     source_path = Path(path)
     if not source_path.exists():

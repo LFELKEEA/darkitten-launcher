@@ -1,13 +1,12 @@
 {
   "name": "LFELKEEA 桌宠",
-  "version": "1.4.7",
-  "released": "2026-12-15",
-  "size": 64565204,
-  "sha256": "9be55b488f987617f8ec75d8c5e961fd3f35e52ced6f129b475a493423058cb2",
-  "download_url": "https://github.com/LFELKEEA/darkitten-launcher/releases/download/pet-v1.4.7/LFELKEEA-1.4.7.zip",
+  "version": "1.5.1",
+  "released": "2026-12-31",
+  "size": 64568771,
+  "sha256": "1787b47f476cf1e1e74389ea82476f3d794febb1e5a20dab3d512f16c5d0dacf",
+  "download_url": "https://github.com/LFELKEEA/darkitten-launcher/releases/download/pet-v1.5.1/LFELKEEA-1.5.1.zip",
   "notes": [
-    "猫娘口癖修复：所有 AI 回复（聊天、语音、屏幕搭话）的基底提示词加上口癖规则，每次至少自然地带一个「喵」。",
-    "主动发言同步修复：活人感内核升级到 2.1.4，主动开口时也会带「喵」。",
-    "本地台词整体重写：摸头、戳一戳、拖动、睡觉、起床、闲聊、打开聊天、动作台词和网络失败兜底全部带「喵」，断网时也不会掉口癖。"
+    "修复桌宠隐藏后，收到或发送聊天消息会重新冒出来的问题：隐藏状态下的插件动作（聊天回复、摸头、点头等）现在直接忽略，不再自动显示桌宠。",
+    "托盘菜单「动作」里手动选择动作时仍会先显示桌宠；隐藏和显示本身的行为没有变化。"
   ]
 }

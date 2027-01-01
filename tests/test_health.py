@@ -17,7 +17,7 @@ if str(ROOT) not in sys.path:
 
 from darkitten import config as config_module  # noqa: E402
 from darkitten.config import Config  # noqa: E402
-from darkitten.game_health import analyze_log_text  # noqa: E402
+from darkitten.game_health import analyze_log_text, scan_logs  # noqa: E402
 from darkitten.server_health import (  # noqa: E402
     check_server_health,
     parse_yaml_lite,
@@ -86,6 +86,53 @@ class LogAnalysisTests(unittest.TestCase):
         )
         self.assertEqual(issues, [])
         self.assertEqual(missing, [])
+
+    def test_missing_game_library_is_not_a_mod_problem(self) -> None:
+        text = (
+            'Exception in thread "main" java.lang.NoClassDefFoundError: '
+            "org/lwjgl/opengl/OpenGLException\n"
+            "Caused by: java.lang.ClassNotFoundException: "
+            "org.lwjgl.opengl.OpenGLException"
+        )
+        issues, _missing = analyze_log_text(text, "game.log")
+        self.assertEqual([item.severity for item in issues], ["error"])
+        self.assertEqual(issues[0].title, "游戏运行库缺失")
+        self.assertIn("org.lwjgl.opengl.OpenGLException", issues[0].message)
+        self.assertIn("补全", issues[0].message)
+
+    def test_mod_class_missing_stays_warning(self) -> None:
+        issues, _missing = analyze_log_text(
+            "java.lang.NoClassDefFoundError: dev/example/mod/Helper"
+        )
+        self.assertTrue(
+            any(item.title == "Mod / 插件版本与游戏不匹配" for item in issues)
+        )
+        self.assertFalse(any(item.severity == "error" for item in issues))
+
+    def test_unhandled_main_exception_is_reported(self) -> None:
+        issues, _missing = analyze_log_text(
+            'Exception in thread "main" java.lang.IllegalStateException: boom'
+        )
+        self.assertTrue(any(item.severity == "error" for item in issues))
+        self.assertTrue(
+            any("未处理异常" in item.title for item in issues)
+        )
+
+    def test_same_issue_in_two_logs_is_merged(self) -> None:
+        text = (
+            'Exception in thread "main" java.lang.NoClassDefFoundError: '
+            "org/lwjgl/opengl/OpenGLException"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            first = Path(tmp) / "game-1.log"
+            second = Path(tmp) / "game-2.log"
+            first.write_text(text, encoding="utf-8")
+            second.write_text(text, encoding="utf-8")
+            issues, _missing, checked = scan_logs([first, second])
+        self.assertEqual(checked, ["game-1.log", "game-2.log"])
+        self.assertEqual(len(issues), 1)
+        self.assertEqual(issues[0].title, "游戏运行库缺失")
+        self.assertIn("game-2.log", issues[0].related)
 
 
 class YamlLiteTests(unittest.TestCase):

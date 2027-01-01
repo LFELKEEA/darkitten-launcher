@@ -1828,15 +1828,21 @@ def install_optimization_mods(
         return
     base = max(0, min(100, int(base)))
     span = max(1, 100 - base)
-    state = {"done": 0, "shown": base}
+    # 每个文件保留自己的进度，总进度取平均值。只看“已完成个数”时，
+    # 并行下载的几秒里进度条会停在原地，看起来像卡死。
+    state: dict[str, Any] = {"shown": base, "inner": {}}
     lock = threading.Lock()
 
-    def overall(done: int, inner: float, message: str) -> None:
-        value = min(float(total), float(done) + max(0.0, min(1.0, inner)))
-        percent = min(99, base + int(value / total * span))
-        # 多个线程交替上报时进度只许前进，不能因为另一个文件刚开始
-        # 就从 80% 掉回 10%，否则界面看起来像卡住了。
+    def mark(index: int, inner: float) -> None:
         with lock:
+            state["inner"][index] = max(0.0, min(1.0, float(inner)))
+
+    def overall(message: str) -> None:
+        with lock:
+            value = sum(state["inner"].values()) / total
+            percent = min(99, base + int(value * span))
+            # 线程交替上报时进度只许前进，不能因为另一个文件刚开始
+            # 就从 80% 掉回 10%，否则界面看起来像卡住了。
             if percent < state["shown"]:
                 percent = state["shown"]
             else:
@@ -1847,15 +1853,13 @@ def install_optimization_mods(
         if cancel_event is not None and cancel_event.is_set():
             return
         title = str(getattr(mod, "title", "") or getattr(mod, "slug", ""))
-        with lock:
-            done = state["done"]
-        overall(done, 0.0, f"[{index + 1}/{total}] 正在准备 {title}…")
+        mark(index, 0.0)
+        overall(f"[{index + 1}/{total}] 正在准备 {title}…")
 
         def on_progress(percent: int, message: str) -> None:
-            with lock:
-                done_now = state["done"]
             inner = max(0, min(100, int(percent))) / 100.0
-            overall(done_now, inner, f"[{index + 1}/{total}] {message}")
+            mark(index, inner)
+            overall(f"[{index + 1}/{total}] {message}")
 
         try:
             installer.install_project(
@@ -1867,10 +1871,8 @@ def install_optimization_mods(
         except Exception as exc:
             installer.record_error(f"{title} 安装失败：{exc}")
         finally:
-            with lock:
-                state["done"] += 1
-                done_now = state["done"]
-            overall(done_now, 0.0, f"{title} 已处理")
+            mark(index, 1.0)
+            overall(f"{title} 已处理")
 
     count = max(1, min(net_tune.workers(4), total))
     if count == 1:

@@ -350,6 +350,46 @@ class ParallelInstallTests(unittest.TestCase):
         installer.progress.assert_not_called()
         self.assertTrue(any("安装完成" in text for _, text in events))
 
+    def test_parallel_progress_counts_every_in_flight_file(self) -> None:
+        """并行下载时总进度要按所有在途文件加权，而不是只看完成个数。"""
+
+        class GateInstaller:
+            def __init__(self, gate: threading.Barrier) -> None:
+                self.gate = gate
+                self.errors: list[str] = []
+
+            def install_project(
+                self, slug, *, title, content_type, progress_cb
+            ) -> None:
+                progress_cb(30, f"{title} 下载中")
+                self.gate.wait(timeout=5)
+
+            def record_error(self, message: str) -> None:
+                self.errors.append(message)
+
+        events: list[int] = []
+        installer = GateInstaller(threading.Barrier(3))
+        mods = [
+            SimpleNamespace(slug=f"m{index}", title=f"M{index}")
+            for index in range(3)
+        ]
+        with mock.patch(
+            "darkitten.optimize.net_tune.workers", return_value=3
+        ):
+            install_optimization_mods(
+                installer,
+                mods,
+                base=0,
+                progress=lambda percent, _message: events.append(percent),
+            )
+        self.assertEqual(installer.errors, [])
+        # 三个文件各自停在同一进度时，总进度应是它们的平均值，
+        # 旧算法只按“已完成个数”算，会长时间停在 0~10% 看起来像卡死。
+        self.assertTrue(
+            any(value >= 25 for value in events if value < 100), events
+        )
+        self.assertEqual(events, sorted(events))
+
 
 class ApplyOptimizationProgressTests(unittest.TestCase):
     """只勾内存/JVM 时也要有中间进度和明确的完成提示。"""

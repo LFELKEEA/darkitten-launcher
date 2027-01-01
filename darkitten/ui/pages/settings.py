@@ -758,21 +758,35 @@ class SettingsPage(QWidget):
         self.memory_slider.setSingleStep(512)
         self.memory_slider.setPageStep(1024)
         max_mem = max(4096, min(32768, _total_ram_mb() - 2048))
-        self.memory_slider.setRange(1024, max_mem)
-        value = max(1024, min(max_mem, int(self.main.config.memory_mb)))
+        self._memory_max = max_mem
+        self.memory_slider.setRange(512, max_mem)
+        value = max(512, min(max_mem, int(self.main.config.memory_mb)))
         self.memory_slider.setValue(value)
-        self.memory_slider.valueChanged.connect(self._on_memory)
+        self.memory_slider.valueChanged.connect(self._on_memory_slider)
+        self.memory_spin = QSpinBox()
+        self.memory_spin.setRange(512, max_mem)
+        self.memory_spin.setSingleStep(512)
+        self.memory_spin.setSuffix(" MB")
+        self.memory_spin.setKeyboardTracking(False)
+        self.memory_spin.setFixedWidth(112)
+        self.memory_spin.setValue(value)
+        self.memory_spin.setToolTip(
+            "可以直接输入精确内存，例如 6144；留出 2 GB 给系统更稳。"
+        )
+        self.memory_spin.valueChanged.connect(self._on_memory_spin)
         self.memory_value = QLabel("")
         self.memory_value.setFixedWidth(132)
         self.memory_value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.memory_value.setStyleSheet("font-weight: 700;")
         memory_layout.addWidget(self.memory_slider)
+        memory_layout.addWidget(self.memory_spin)
         memory_layout.addWidget(self.memory_value)
-        self._on_memory(value)
+        self._apply_memory(value)
         layout.addWidget(
             self._row(
                 "游戏内存",
-                "分配过多内存反而可能增加回收停顿，推荐 4-8 GB。",
+                "分配过多内存反而可能增加回收停顿，推荐 4-8 GB；"
+                "也可以直接输入精确值。内存不足异常退出后会自动上调一档。",
                 memory_box,
             )
         )
@@ -2702,8 +2716,23 @@ class SettingsPage(QWidget):
         self.main.refresh_versions()
         self.main.toast("游戏目录已更新", "success")
 
-    def _on_memory(self, value: int) -> None:
-        value = int(round(value / 512) * 512)
+    def _on_memory_slider(self, value: int) -> None:
+        # 滑块按 512 MB 一档；要精确到 MB 直接在右侧输入框里改。
+        self._apply_memory(int(round(value / 512) * 512))
+
+    def _on_memory_spin(self, value: int) -> None:
+        self._apply_memory(int(value))
+
+    def _apply_memory(self, value: int) -> None:
+        value = max(512, min(int(getattr(self, "_memory_max", 32768)), int(value)))
+        # 滑块只有 512 MB 一档，停在最近的一档；精确值由右侧输入框保留。
+        snapped = max(512, min(self._memory_max, int(round(value / 512) * 512)))
+        self.memory_slider.blockSignals(True)
+        self.memory_slider.setValue(snapped)
+        self.memory_slider.blockSignals(False)
+        self.memory_spin.blockSignals(True)
+        self.memory_spin.setValue(value)
+        self.memory_spin.blockSignals(False)
         self.memory_value.setText(f"{value} MB · {value / 1024:.1f} GB")
         if value != self.main.config.memory_mb:
             self.main.config.memory_mb = value

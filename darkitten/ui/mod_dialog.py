@@ -645,7 +645,8 @@ class ModBrowserDialog(StyledDialog):
         search_row = QHBoxLayout()
         search_row.setSpacing(8)
         self.search = QLineEdit()
-        self.search.setPlaceholderText("搜索 Mod 名称、作者或关键词，留空则浏览热门 Mod…")
+        self.search.setPlaceholderText("搜索 Mod 名称、中文名或关键词，留空则浏览热门 Mod…")
+        self.search.setToolTip("支持中文搜索，例如「钠」「机械动力」「小地图」「领地」")
         self.search.setClearButtonEnabled(True)
         self.search.addAction(
             icons.icon("search", colors()["muted"], 15), QLineEdit.LeadingPosition
@@ -694,14 +695,21 @@ class ModBrowserDialog(StyledDialog):
     def _update_search_placeholder(self) -> None:
         label = self._content_label()
         source = self._source_name()
+        examples = {
+            "mod": "「钠」「机械动力」「小地图」「领地」",
+            "modpack": "「空岛」「冒险整合」",
+            "resourcepack": "「材质包」「原版材质」",
+            "shader": "「光影」「原版光影」",
+        }.get(self._content_type, "「钠」「机械动力」")
         if self._content_type == "modpack":
             self.search.setPlaceholderText(
-                f"搜索 {source} 整合包名称或关键词，留空则浏览热门整合包…"
+                f"搜索 {source} 整合包名称、中文名或关键词，留空则浏览热门整合包…"
             )
         else:
             self.search.setPlaceholderText(
-                f"搜索 {source} {label}名称、作者或关键词，留空则浏览热门{label}…"
+                f"搜索 {source} {label}名称、中文名或关键词，留空则浏览热门{label}…"
             )
+        self.search.setToolTip(f"支持中文搜索，例如{examples}")
 
     def _set_content_type(self, content_type: str) -> None:
         kind = str(content_type or "mod").lower()

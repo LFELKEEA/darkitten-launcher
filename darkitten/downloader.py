@@ -6,6 +6,7 @@ import http.client
 import io
 import json
 import os
+import queue
 import re
 import socket
 import ssl
@@ -686,6 +687,41 @@ def _url_candidates(urls: str | list[str] | tuple[str, ...]) -> list[str]:
     return result
 
 
+def _probe_once(
+    url: str,
+    cancel_event: threading.Event | None,
+    guard: _DownloadGuard | None,
+    limiter: threading.BoundedSemaphore | None,
+) -> tuple[int, bool]:
+    with _limited_http_open(
+        url,
+        limiter=limiter,
+        cancel_event=cancel_event,
+        timeout=net_tune.manifest_timeout(),
+        headers={"Range": "bytes=0-0"},
+        guard=guard,
+    ) as resp:
+        status = int(getattr(resp, "status", 200) or 200)
+        total = 0
+        content_range = str(resp.headers.get("Content-Range") or "")
+        match = re.match(r"bytes\s+\d+-\d+/(\d+)", content_range)
+        if match:
+            total = int(match.group(1))
+        elif status == 200:
+            total = int(resp.headers.get("Content-Length") or 0)
+        accept_ranges = (
+            str(resp.headers.get("Accept-Ranges") or "").lower() == "bytes"
+        )
+        if status == 206:
+            try:
+                resp.read(1)
+                if guard is not None:
+                    guard.touch()
+            except Exception:
+                pass
+        return total, accept_ranges or status == 206
+
+
 def _probe(
     urls: str | list[str],
     cancel_event: threading.Event | None,
@@ -694,48 +730,86 @@ def _probe(
 ) -> tuple[int, bool]:
     """探测文件大小与是否支持 Range；失败时返回未知大小。
 
-    弱网下单次探测很容易被丢包打断，如果直接放弃就会退回单流下载，
-    所以这里对每条线路各做两次短重试；任何一条成功就用它的结果。
+    单条线路沿用两次短重试。多条候选时并行探测：官方 Maven 这类线路
+    挂起时不会先把两轮超时耗完才轮到镜像，哪条线路先返回支持 Range
+    的结果就用哪条。
     """
-    for url in _url_candidates(urls):
+    candidates = _url_candidates(urls)
+    if not candidates:
+        return 0, False
+    if len(candidates) == 1:
         for attempt in range(2):
             _check_cancel(cancel_event)
             try:
-                with _limited_http_open(
-                    url,
-                    limiter=limiter,
-                    cancel_event=cancel_event,
-                    timeout=net_tune.manifest_timeout(),
-                    headers={"Range": "bytes=0-0"},
-                    guard=guard,
-                ) as resp:
-                    status = int(getattr(resp, "status", 200) or 200)
-                    total = 0
-                    content_range = str(resp.headers.get("Content-Range") or "")
-                    match = re.match(r"bytes\s+\d+-\d+/(\d+)", content_range)
-                    if match:
-                        total = int(match.group(1))
-                    elif status == 200:
-                        total = int(resp.headers.get("Content-Length") or 0)
-                    accept_ranges = (
-                        str(resp.headers.get("Accept-Ranges") or "").lower()
-                        == "bytes"
-                    )
-                    if status == 206:
-                        try:
-                            resp.read(1)
-                            if guard is not None:
-                                guard.touch()
-                        except Exception:
-                            pass
-                    return total, accept_ranges or status == 206
+                return _probe_once(
+                    candidates[0], cancel_event, guard, limiter
+                )
             except DownloadCancelled:
                 raise
             except Exception:
                 # 换下一个线路前给第一次失败留一点喘息时间；
-                # 第二次失败直接换线，不在同一条死线路上耗着。
+                # 第二次失败直接放弃，不在同一条死线路上耗着。
                 if attempt == 0:
                     time.sleep(0.3)
+        return 0, False
+
+    results: queue.Queue[tuple[str, tuple[int, bool] | None]] = queue.Queue()
+    stop = threading.Event()
+
+    def worker(url: str) -> None:
+        for attempt in range(2):
+            if stop.is_set() or (
+                cancel_event is not None and cancel_event.is_set()
+            ):
+                return
+            try:
+                info = _probe_once(url, cancel_event, guard, limiter)
+            except DownloadCancelled:
+                results.put(("cancel", None))
+                return
+            except Exception:
+                if attempt == 0:
+                    time.sleep(0.3)
+                continue
+            results.put(("ok", info))
+            return
+        results.put(("fail", None))
+
+    for url in candidates:
+        threading.Thread(
+            target=worker, args=(url,), daemon=True, name="download-probe"
+        ).start()
+
+    timeout = net_tune.manifest_timeout()
+    deadline = time.monotonic() + timeout * 2 + 1.0
+    grace_until = 0.0
+    finished = 0
+    best: tuple[int, bool] | None = None
+    while finished < len(candidates):
+        now = time.monotonic()
+        if now >= deadline or (grace_until and now >= grace_until):
+            break
+        try:
+            kind, info = results.get(timeout=min(0.25, deadline - now))
+        except queue.Empty:
+            continue
+        if kind == "cancel":
+            stop.set()
+            raise DownloadCancelled()
+        finished += 1
+        if kind != "ok" or info is None:
+            continue
+        if info[1] and info[0] > 0:
+            stop.set()
+            return info
+        if best is None or (info[0] > 0 and best[0] <= 0):
+            best = info
+        if grace_until <= 0:
+            # 已有可用结果，再给别的线路 2.5 秒看看能否分段下载。
+            grace_until = time.monotonic() + 2.5
+    stop.set()
+    if best is not None:
+        return best
     return 0, False
 
 

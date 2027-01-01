@@ -16,10 +16,13 @@
 from __future__ import annotations
 
 import json
+import re
+import shlex
 import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from .config import APP_DIR
 
@@ -32,6 +35,11 @@ SAFE_MODE_THRESHOLD = 2
 MAX_AUTO_FILES = 6
 MIN_FREE_MB = 1024
 _MAX_TRACKED_VERSIONS = 50
+# 内存不足退出后每次上调一档；自动上调不会超过这个堆上限。
+OOM_STEP_MB = 1024
+OOM_MAX_MB = 16384
+MAX_MANUAL_MEMORY_MB = 32768
+
 
 
 @dataclass
@@ -206,6 +214,268 @@ def clamp_memory(
     )
     _log(note)
     return ceiling, note
+
+
+def memory_limits(total_mb: int | None = None) -> tuple[int, int]:
+    """手动设置内存时的（下限，上限）；上限给系统留 2 GB 余量。"""
+    total = _known_mb(total_mb, "system_memory_mb")
+    if total <= 0:
+        total = 16384
+    ceiling = max(4096, min(MAX_MANUAL_MEMORY_MB, total - 2048))
+    return 512, ceiling
+
+
+def jvm_xmx_mb(text: str) -> int | None:
+    """读取 JVM 参数字符串里的 -Xmx，和启动时使用同一套解析。"""
+    args = _jvm_tokens(text)
+    if args is None:
+        return None
+    try:
+        from .launch import _split_memory_flags
+    except Exception:
+        return None
+    try:
+        value, _cleaned, _invalid = _split_memory_flags(args)
+    except Exception:
+        return None
+    return value
+
+
+def _jvm_tokens(text: str) -> list[str] | None:
+    text = str(text or "").strip()
+    if not text:
+        return []
+    try:
+        return shlex.split(text, posix=True)
+    except ValueError:
+        return None
+
+
+def _rewrite_jvm_xmx(text: str, target_mb: int) -> str | None:
+    """把参数字符串里的 -Xmx 换成一个新值；无法安全解析时返回 None。"""
+    args = _jvm_tokens(text)
+    if args is None:
+        return None
+    try:
+        from .launch import _split_memory_flags
+    except Exception:
+        return None
+    try:
+        _value, cleaned, _invalid = _split_memory_flags(args)
+    except Exception:
+        return None
+    tokens = [str(token) for token in cleaned if str(token).strip()]
+    tokens.append(f"-Xmx{max(512, int(target_mb))}M")
+    return " ".join(shlex.quote(token) for token in tokens)
+
+
+def _strip_jvm_memory_flags(text: str) -> str | None:
+    args = _jvm_tokens(text)
+    if args is None:
+        return None
+    try:
+        from .launch import _split_memory_flags
+    except Exception:
+        return None
+    try:
+        _value, cleaned, _invalid = _split_memory_flags(args)
+    except Exception:
+        return None
+    return " ".join(
+        shlex.quote(str(token))
+        for token in cleaned
+        if str(token).strip()
+    )
+
+
+def set_version_memory(
+    config: Any, version_id: str, value_mb: int | None
+) -> int:
+    """手动设置某个版本的内存；``None`` 表示跟随全局。
+
+    启动时真正生效的堆是「JVM 参数里的 -Xmx > 版本内存 > 全局内存」，
+    所以这里在写版本内存的同时把参数里的 -Xmx 一并改掉，避免用户改了
+    输入框、启动时却仍被旧参数覆盖。
+
+    返回设置后的实际内存（跟随全局时返回全局值），无法设置时返回 0。
+    """
+    version_id = str(version_id or "").strip()
+    if not version_id or config is None:
+        return 0
+    if value_mb is None:
+        try:
+            config.version_memory.pop(version_id, None)
+        except Exception:
+            pass
+        jvm_args = getattr(config, "version_jvm_args", None)
+        if isinstance(jvm_args, dict) and version_id in jvm_args:
+            stripped = _strip_jvm_memory_flags(str(jvm_args.get(version_id) or ""))
+            if stripped is not None:
+                if stripped.strip():
+                    jvm_args[version_id] = stripped
+                else:
+                    jvm_args.pop(version_id, None)
+        try:
+            return int(config.memory_for(version_id) or 0)
+        except Exception:
+            return 0
+    try:
+        value = max(512, min(65536, int(value_mb)))
+    except (TypeError, ValueError):
+        return 0
+    try:
+        config.version_memory[version_id] = value
+    except Exception:
+        return 0
+    try:
+        effective = str(config.jvm_args_for(version_id) or "")
+    except Exception:
+        effective = ""
+    if jvm_xmx_mb(effective) is not None:
+        rewritten = _rewrite_jvm_xmx(effective, value)
+        if rewritten is not None:
+            try:
+                config.version_jvm_args[version_id] = rewritten
+            except Exception:
+                pass
+    return value
+
+
+@dataclass
+class MemoryBump:
+    old_mb: int = 0
+    new_mb: int = 0
+    note: str = ""
+
+    @property
+    def applied(self) -> bool:
+        return self.new_mb > self.old_mb >= 512
+
+    def summary(self) -> str:
+        if self.applied:
+            return (
+                f"检测到内存不足，已把分配内存从 {self.old_mb} MB "
+                f"提高到 {self.new_mb} MB，下次启动生效"
+            )
+        return self.note
+
+
+def auto_increase_memory(
+    config: Any,
+    version_id: str,
+    *,
+    step_mb: int = OOM_STEP_MB,
+    total_mb: int | None = None,
+    available_mb: int | None = None,
+) -> MemoryBump:
+    """内存不足退出后，把该版本的内存在原基础上上调一档。
+
+    只改版本级设置，不影响其他版本；JVM 参数里的 -Xmx 会被一并改写，
+    避免参数继续覆盖堆大小。已经接近本机上限时不再上调。
+    """
+    version_id = str(version_id or "").strip()
+    if not version_id or config is None:
+        return MemoryBump(note="缺少版本信息，无法调整内存")
+    try:
+        configured = int(config.memory_for(version_id) or 0)
+    except Exception:
+        configured = 0
+    try:
+        override = jvm_xmx_mb(str(config.jvm_args_for(version_id) or ""))
+    except Exception:
+        override = None
+    current = override if override else configured
+    if current <= 0:
+        return MemoryBump(note="无法读取当前内存设置，未自动调整")
+    try:
+        step = max(512, int(step_mb or OOM_STEP_MB))
+    except (TypeError, ValueError):
+        step = OOM_STEP_MB
+    target = min(OOM_MAX_MB, current + step)
+    target, _note = clamp_memory(
+        target, total_mb=total_mb, available_mb=available_mb
+    )
+    if target <= current:
+        if current >= OOM_MAX_MB:
+            note = f"当前已分配 {current} MB，已达到自动上调上限"
+        else:
+            note = (
+                f"当前已分配 {current} MB，继续上调会超过本机可用内存，"
+                "建议关闭其他程序或减少 Mod"
+            )
+        _log(f"{version_id} 内存不足，但无法继续上调：{note}")
+        return MemoryBump(old_mb=current, new_mb=current, note=note)
+    if override is not None:
+        effective = str(config.jvm_args_for(version_id) or "")
+        rewritten = _rewrite_jvm_xmx(effective, target)
+        if rewritten is None:
+            note = "JVM 参数里的 -Xmx 无法自动改写，请在设置页手动调整内存"
+            _log(f"{version_id} 内存不足，{note}")
+            return MemoryBump(old_mb=current, new_mb=current, note=note)
+        try:
+            config.version_jvm_args[version_id] = rewritten
+        except Exception:
+            pass
+    # 同时写入版本内存，界面上看到的值与实际启动一致。
+    try:
+        config.version_memory[version_id] = target
+    except Exception:
+        pass
+    _log(f"{version_id} 内存不足自动上调 {current} -> {target} MB")
+    return MemoryBump(old_mb=current, new_mb=target)
+
+
+def _is_fresh(path: Path, since: float) -> bool:
+    try:
+        return path.is_file() and path.stat().st_mtime >= float(since or 0) - 10
+    except OSError:
+        return False
+
+
+def out_of_memory_after_crash(
+    *,
+    session_log: str | Path | None = None,
+    game_dir: str | Path | None = None,
+    since: float = 0.0,
+) -> bool:
+    """只查本次运行产生的日志与崩溃报告，避免旧日志里的 OOM 误触发。"""
+    try:
+        from .game_health import out_of_memory_in_text, read_log_tail
+    except Exception:
+        return False
+    paths: list[Path] = []
+    if session_log:
+        try:
+            path = Path(session_log)
+            if path.is_file():
+                paths.append(path)
+        except (OSError, ValueError):
+            pass
+    base: Path | None = None
+    if game_dir:
+        try:
+            base = Path(game_dir)
+        except (TypeError, ValueError):
+            base = None
+    if base is not None:
+        latest = base / "logs" / "latest.log"
+        if _is_fresh(latest, since):
+            paths.append(latest)
+        try:
+            reports = sorted(
+                (base / "crash-reports").glob("crash-*.txt"),
+                key=lambda item: item.stat().st_mtime,
+                reverse=True,
+            )[:2]
+        except OSError:
+            reports = []
+        for report in reports:
+            if _is_fresh(report, since) and report not in paths:
+                paths.append(report)
+    for path in paths:
+        if out_of_memory_in_text(read_log_tail(path)):
+            return True
+    return False
 
 
 def disk_warning(path: Path) -> str:

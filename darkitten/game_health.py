@@ -62,6 +62,25 @@ _VERSION_MISMATCH = re.compile(
     r"ClassNotFoundException",
     re.IGNORECASE,
 )
+# 游戏自带运行库的类名（LWJGL、JNA、Netty 等）。缺这些类说明版本文件
+# 没下全，不是 Mod 与游戏版本不匹配：1.8.5 少了 LWJGL 2 时日志就是这个
+# 样子，按 Mod 问题提示会让用户去删 Mod，解决不了任何事。
+_MISSING_LIBRARY = re.compile(
+    r"(?:NoClassDefFoundError|ClassNotFoundException)\s*:\s*"
+    r"(?P<cls>(?:"
+    r"org[/.](?:lwjgl|lwjgl3|apache)|"
+    r"net[/.](?:minecraft|java|sf)|"
+    r"com[/.](?:mojang|google|ibm|paulscode)|"
+    r"io[/.]netty|oshi|tv[/.]twitch"
+    r")[\w$/.]+)",
+    re.IGNORECASE,
+)
+# 主线程直接抛异常退出：没有命中任何具体规则时至少要把这件事报出来，
+# 否则弹窗会写着 “0 个错误”，看起来像启动器什么都没查出来。
+_MAIN_CRASH = re.compile(
+    r'Exception in thread "(?:main|Minecraft main thread|Render thread|Server thread)"'
+    r"[^\n]*"
+)
 _OUT_OF_MEMORY = re.compile(r"OutOfMemoryError|Java heap space", re.IGNORECASE)
 
 
@@ -230,18 +249,43 @@ def analyze_log_text(
                 "也可以在 Mod 页面用配置方案逐个排除。",
             )
         if _VERSION_MISMATCH.search(line):
-            add(
-                "warning",
-                "Mod / 插件版本与游戏不匹配",
-                "日志出现缺类或方法不存在，通常是 Mod 不是为当前游戏版本编译的。"
-                "请检查更新，或换用适配当前版本的构建。",
-            )
+            library = _MISSING_LIBRARY.search(line)
+            if library:
+                class_name = library.group("cls").replace("/", ".")
+                add(
+                    "error",
+                    "游戏运行库缺失",
+                    f"日志找不到「{class_name}」。这是游戏自带的运行库"
+                    "（LWJGL、JNA 之类），通常是这个版本的文件没有下载完整，"
+                    "与 Mod 无关。下次启动时启动器会自动补全；也可以在"
+                    "「游戏版本 → 下载」里点「补全 / 校验文件」。",
+                )
+            else:
+                add(
+                    "warning",
+                    "Mod / 插件版本与游戏不匹配",
+                    "日志出现缺类或方法不存在，通常是 Mod 不是为当前游戏版本编译的。"
+                    "请检查更新，或换用适配当前版本的构建。",
+                )
         if _OUT_OF_MEMORY.search(line):
             add(
                 "warning",
                 "内存不足",
                 "日志出现 OutOfMemoryError。请在设置页提高游戏内存，"
                 "或减少同时启用的 Mod / 插件。",
+            )
+    if not any(item.severity == "error" for item in issues):
+        crash = _MAIN_CRASH.search(str(text or ""))
+        if crash:
+            excerpt = crash.group(0).strip()
+            if len(excerpt) > 160:
+                excerpt = excerpt[:157] + "…"
+            add(
+                "error",
+                "启动时抛出未处理异常",
+                f"日志里出现「{excerpt}」。游戏还没进入主界面就退出了，"
+                "请结合紧随其后的 Caused by 行排查：版本文件是否完整、"
+                "Java 版本是否合适、Mod 是否适配当前游戏版本。",
             )
     return issues, missing
 
@@ -313,7 +357,23 @@ def scan_logs(paths: list[Path]) -> tuple[list[ModIssue], list[str], list[str]]:
             continue
         checked.append(Path(path).name)
         found, missing_ids = analyze_log_text(text, Path(path).name)
-        issues.extend(found)
+        for issue in found:
+            # 崩溃后会连读两份会话日志，同一次启动的报错会出现两遍；
+            # 文案完全相同的只保留一条，其余日志名挂到 related 里。
+            same = next(
+                (
+                    item
+                    for item in issues
+                    if (item.severity, item.title, item.message)
+                    == (issue.severity, issue.title, issue.message)
+                ),
+                None,
+            )
+            if same is not None:
+                if issue.filename and issue.filename not in same.related:
+                    same.related.append(issue.filename)
+                continue
+            issues.append(issue)
         for item in missing_ids:
             if item not in missing:
                 missing.append(item)

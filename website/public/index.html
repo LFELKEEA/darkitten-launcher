@@ -57,7 +57,7 @@
       <button class="nav-link" type="button" data-feedback-kind="bug">反馈</button>
     </nav>
     <div class="header-actions">
-      <span class="version-chip"><i></i><span>v<span data-version>2.0.4</span></span></span>
+      <span class="version-chip"><i></i><span>v<span data-version>2.1.1</span></span></span>
       <a class="btn btn-small" href="#download"><svg class="icon"><use href="#i-download"></use></svg>下载</a>
     </div>
   </header>
@@ -65,11 +65,11 @@
   <main>
     <section class="hero">
       <div class="hero-copy reveal">
-        <div class="eyebrow"><span class="pulse"></span>DKL <b data-version>2.0.4</b><span class="eyebrow-sep">/</span>LATEST BUILD</div>
+        <div class="eyebrow"><span class="pulse"></span>DKL <b data-version>2.1.1</b><span class="eyebrow-sep">/</span>LATEST BUILD</div>
         <h1>恶魔小猫的<br><em>秘密基地</em></h1>
         <p class="lede">从原版安装、Fabric / Forge / NeoForge 加载器，到 Mod、整合包、皮肤、P2P 联机、服务端和存档管理，全收进同一个猫窝。游戏助手还能查种子、生成指令、预测附魔。<strong>更新只换代码，存档、账户和配置原地不动。</strong></p>
         <div class="hero-actions">
-          <a class="btn btn-primary" href="downloads/DarkittenLauncher-2.0.4-source.zip" data-source-download download>
+          <a class="btn btn-primary" href="downloads/DarkittenLauncher-2.1.1-source.zip" data-source-download download>
             <svg class="icon"><use href="#i-download"></use></svg>
             <span>下载启动器</span>
             <small data-size>约 1.1 MB</small>
@@ -96,7 +96,7 @@
           <img src="assets/chibi_oc.png" alt="DKL 的恶魔小猫 OC 形象">
           <span class="scanline" aria-hidden="true"></span>
         </div>
-        <div class="float-chip chip-version"><span>LATEST</span><strong>v<span data-version>2.0.4</span></strong></div>
+        <div class="float-chip chip-version"><span>LATEST</span><strong>v<span data-version>2.1.1</span></strong></div>
         <div class="float-chip chip-safe"><svg class="icon"><use href="#i-shield"></use></svg><span>更新不动存档</span></div>
         <div class="float-chip chip-source"><span class="dot dot-a"></span><span class="dot dot-b"></span>Modrinth + CurseForge</div>
         <div class="art-caption">LFELKEEA's OC <span>/</span> 恶魔小猫</div>
@@ -108,7 +108,7 @@
       <div class="stat"><strong>03</strong><span>加载器生态</span></div>
       <div class="stat"><strong>05</strong><span>服务端类型</span></div>
       <div class="stat"><strong>10</strong><span>核心能力</span></div>
-      <div class="stat-note"><span class="pulse"></span>当前稳定版 v<span data-version>2.0.4</span> 已上线</div>
+      <div class="stat-note"><span class="pulse"></span>当前稳定版 v<span data-version>2.1.1</span> 已上线</div>
     </section>
 
     <section class="section gallery-section" id="gallery">
@@ -122,7 +122,7 @@
         <div class="shot-frame">
           <div class="shot-chrome">
             <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
-            <span class="shot-window-title">Darkitten Launcher · v<span data-version>2.0.4</span></span>
+            <span class="shot-window-title">Darkitten Launcher · v<span data-version>2.1.1</span></span>
             <button class="shot-zoom" type="button" data-shot-zoom>
               <svg class="icon"><use href="#i-zoom"></use></svg>放大
             </button>
@@ -194,7 +194,7 @@
           <div class="feature-icon"><svg class="icon"><use href="#i-gamepad"></use></svg></div>
           <span class="feature-no">01</span>
           <h3>原版和三种加载器，一个地方装好</h3>
-          <p>从 Mojang 清单读取正式版与快照；装完原版后可以直接在版本行绑定 Fabric、Forge 或 NeoForge。已有的版本文件夹、ZIP 也能拖进来。</p>
+          <p>从 Mojang 清单读取正式版与快照；装完原版后可以直接在版本行绑定 Fabric、Forge 或 NeoForge。已有的版本文件夹、ZIP，或存档文件夹 / 世界 ZIP 也能拖进来；存档会先确认再导入当前版本的 saves。</p>
           <ul class="feature-points">
             <li>每个版本独立 mods、saves、config，互不影响</li>
             <li>自动判断 Java 版本，缺失时给出提示</li>
@@ -277,17 +277,17 @@
         </article>
 
         <article class="feature-card reveal">
-          <div class="feature-icon"><svg class="icon"><use href="#i-terminal"></use></svg></div>
+          <div class="feature-icon"><svg class="icon"><use href="#i-gallery"></use></svg></div>
           <span class="feature-no">07</span>
-          <h3>Ctrl+K，常用操作不用翻菜单</h3>
-          <p>快捷命令面板可以启动游戏、打开任意页面、创建世界快照、生成诊断包或切换主题；安全模式会临时禁用 Mod，退出后自动恢复。</p>
+          <h3>材质包衣橱，随时换一季</h3>
+          <p>按游戏版本管理 resourcepacks：读取 pack.mcmeta 和预览图，支持 ZIP 与文件夹，启用、禁用、导入和删除都在一个页面里完成。</p>
           <ul class="feature-points">
-            <li>世界与配置快照，恢复时只覆盖同名文件</li>
-            <li>诊断包收集日志、系统和 Mod 信息，自动脱敏令牌</li>
-            <li>运行日志随时展开，排查启动问题</li>
-            <li>浅色 / 深色主题一键切换</li>
+            <li>ZIP 直接复制，游戏按原样加载，不拆散资源</li>
+            <li>禁用只改后缀或移入 .dkl-disabled，文件不会丢</li>
+            <li>同名材质包自动加序号，导入不覆盖旧文件</li>
+            <li>删除统一移入系统回收站，可随时恢复</li>
           </ul>
-          <div class="feature-tags"><span>Ctrl+K</span><span>快照</span><span>诊断包</span><span>安全模式</span></div>
+          <div class="feature-tags"><span>材质包</span><span>resourcepacks</span><span>ZIP</span><span>文件夹</span></div>
         </article>
 
         <article class="feature-card reveal">
@@ -370,7 +370,7 @@
             <span class="tag">STABLE</span>
             <span class="release-date">发布于 <b data-date>2026-12-27</b></span>
           </div>
-          <h3><span class="release-v">v<span data-version>2.0.4</span></span><span class="release-name">稳定性与性能升级</span></h3>
+          <h3><span class="release-v">v<span data-version>2.1.1</span></span><span class="release-name">材质包与拖入存档</span></h3>
           <ul class="release-notes" id="release-notes">
             <li>下载器按 Mojang、BMCLAPI、Modrinth、CurseForge、Maven、Paper 分别记忆实测表现并自适应并发，新增全局连接预算，多任务同时下载不再互相抢带宽。</li>
             <li>Mod 浏览支持多选「下载已选」：逐项显示解析、排队、下载、完成、跳过与失败状态，可取消并只重试失败项；前置会标明已安装、已禁用或缺失，缺失一键补全。</li>
@@ -386,7 +386,7 @@
             <button class="copy-btn" type="button" data-copy-sha><svg class="icon"><use href="#i-copy"></use></svg>复制</button>
           </div>
           <div class="mini-row"><span>更新清单</span><a href="update.json">update.json</a></div>
-          <div class="mini-row"><span>当前版本</span><span>v<span data-version>2.0.4</span> · Windows</span></div>
+          <div class="mini-row"><span>当前版本</span><span>v<span data-version>2.1.1</span> · Windows</span></div>
           <p class="aside-note">启动器会先校验 SHA-256，再解压并替换代码。校验失败的文件会被删除；旧代码会备份到 updates/backup-*，可在设置 → 备份管理里还原或清理。</p>
         </aside>
       </div>
@@ -445,7 +445,7 @@
             <li>适合新机器、换机和完整备份</li>
           </ul>
           <div class="option-meta"><span>ZIP</span><span><strong data-size>约 1.1 MB</strong></span></div>
-          <a class="btn btn-primary" href="downloads/DarkittenLauncher-2.0.4-source.zip" data-source-download download>
+          <a class="btn btn-primary" href="downloads/DarkittenLauncher-2.1.1-source.zip" data-source-download download>
             <svg class="icon"><use href="#i-download"></use></svg>下载完整包
           </a>
           <a class="mirror-link" data-source-mirror hidden href="#">国内加速线路</a>
@@ -461,7 +461,7 @@
             <li>适合 1.20.1 及更早版本的更新器</li>
           </ul>
           <div class="option-meta"><span>ZIP</span><span><strong data-update-size>读取中…</strong></span></div>
-          <a class="btn btn-ghost" data-update-download href="downloads/DKL-2.0.4-update.zip" download>
+          <a class="btn btn-ghost" data-update-download href="downloads/DKL-2.1.1-update.zip" download>
             <svg class="icon"><use href="#i-download"></use></svg>下载更新包
           </a>
           <a class="mirror-link" data-update-mirror hidden href="#">国内加速线路</a>
@@ -477,7 +477,7 @@
             <li>适合审查和分享片段</li>
           </ul>
           <div class="option-meta"><span>TXT</span><span><strong data-source-txt-size>读取中…</strong></span></div>
-          <a class="btn btn-ghost" data-source-txt href="downloads/DarkittenLauncher-2.0.4-source.txt" download>
+          <a class="btn btn-ghost" data-source-txt href="downloads/DarkittenLauncher-2.1.1-source.txt" download>
             <svg class="icon"><use href="#i-download"></use></svg>下载源码 TXT
           </a>
         </article>
@@ -700,7 +700,7 @@
             </select>
           </label>
           <label>启动器版本
-            <input name="version" value="2.0.4" readonly>
+            <input name="version" value="2.1.1" readonly>
           </label>
         </div>
         <label>一句话标题

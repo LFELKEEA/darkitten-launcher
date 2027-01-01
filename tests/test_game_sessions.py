@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,6 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from darkitten.config import Config  # noqa: E402
 from darkitten.ui.main_window import GameSession, MainWindow  # noqa: E402
 
 
@@ -96,6 +99,55 @@ class GameSessionTests(unittest.TestCase):
         self.assertFalse(holder.game_running)
         self.assertIsNone(holder.game_process)
         self.assertEqual(holder._running_version, "")
+
+
+class AutoRaiseMemoryTests(unittest.TestCase):
+    """异常退出后的自动加内存只改当前版本，并且只认本次日志。"""
+
+    def setUp(self) -> None:
+        self._temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temp.cleanup)
+        self.root = Path(self._temp.name)
+        self.config = Config()
+        self.config.save = lambda: None
+        self.config.memory_mb = 4096
+        self.logs: list[str] = []
+        self.toasts: list[tuple[str, str]] = []
+        session = GameSession(
+            key="game-1",
+            version="1.21.11",
+            profile_id="1.21.11-Fabric",
+            instance_id="1.21.11-Fabric",
+            started_wall=time.time() - 30,
+        )
+        session.log_path = str(self.root / "game.log")
+        self.session = session
+        self.holder = SimpleNamespace(
+            config=self.config,
+            log=self.logs.append,
+            toast=lambda text, kind: self.toasts.append((text, kind)),
+        )
+
+    def _write_log(self, text: str) -> None:
+        Path(self.session.log_path).write_text(text, encoding="utf-8")
+
+    def test_oom_raises_memory_and_saves(self) -> None:
+        self._write_log("java.lang.OutOfMemoryError: Java heap space\n")
+        saved: list[bool] = []
+        self.config.save = lambda: saved.append(True)
+        MainWindow._auto_raise_memory_after_oom(self.holder, self.session)
+        self.assertEqual(
+            self.config.version_memory.get("1.21.11-Fabric"), 5120
+        )
+        self.assertTrue(saved)
+        self.assertTrue(self.toasts)
+        self.assertEqual(self.toasts[0][1], "warning")
+
+    def test_clean_log_keeps_memory(self) -> None:
+        self._write_log("Done (12.3s)! For help, type \"help\"\n")
+        MainWindow._auto_raise_memory_after_oom(self.holder, self.session)
+        self.assertNotIn("1.21.11-Fabric", self.config.version_memory)
+        self.assertEqual(self.toasts, [])
 
 
 if __name__ == "__main__":

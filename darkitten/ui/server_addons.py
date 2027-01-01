@@ -158,7 +158,12 @@ class ServerAddonDialog(StyledDialog):
         search_row.addWidget(self.source_tabs)
         self.search = QLineEdit()
         self.search.setPlaceholderText(
-            f"搜索服务端{server.addon_label}名称、作者或关键词，留空浏览热门项目…"
+            f"搜索服务端{server.addon_label}名称、中文名或关键词，留空浏览热门项目…"
+        )
+        self.search.setToolTip(
+            "支持中文搜索，例如「领地」「经济」「权限组」「反作弊」"
+            if server.is_plugin_server
+            else "支持中文搜索，例如「优化」「领地」「小地图」"
         )
         self.search.setClearButtonEnabled(True)
         self.search.addAction(

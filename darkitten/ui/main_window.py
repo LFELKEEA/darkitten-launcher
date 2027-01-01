@@ -18,9 +18,7 @@ from PySide6.QtGui import (
     QColor,
     QCursor,
     QDesktopServices,
-    QKeySequence,
     QMouseEvent,
-    QShortcut,
 )
 from PySide6.QtWidgets import (
     QApplication,
@@ -95,7 +93,6 @@ from ..workers import (
 from . import icons, theme, wallpaper
 from .account_picker import AccountPickerDialog
 from .animations import GameLoadingOverlay
-from .command_palette import CommandPalette
 from .dialogs import CloseChoiceDialog, ConfirmDialog, NoticeDialog
 from .download_center import (
     IMPORT_TYPES,
@@ -110,6 +107,7 @@ from .pages.download import DownloadPage
 from .pages.home import HomePage
 from .pages.loaders import LoaderPage
 from .pages.mods import ModsPage
+from .pages.packs import PacksPage
 from .pages.room import RoomPage
 from .pages.server import ServerPage
 from .pages.settings import SettingsPage
@@ -138,6 +136,7 @@ class GameSession:
     process: GameProcess | None = None
     pid: int = 0
     started_at: float = 0.0
+    started_wall: float = 0.0
     log_file: object | None = None
     log_path: str = ""
     closing: bool = False
@@ -151,11 +150,12 @@ PAGE_INDEX = {
     "download": 1,
     "loaders": 2,
     "mods": 3,
-    "skin": 4,
-    "room": 5,
-    "server": 6,
-    "assistant": 7,
-    "settings": 8,
+    "packs": 4,
+    "skin": 5,
+    "room": 6,
+    "server": 7,
+    "assistant": 8,
+    "settings": 9,
 }
 
 
@@ -408,8 +408,6 @@ class MainWindow(QWidget):
         self.apply_background()
         self._setup_tray()
         self._restore_safe_mode_on_startup()
-        self.command_shortcut = QShortcut(QKeySequence("Ctrl+K"), self)
-        self.command_shortcut.activated.connect(self.show_command_palette)
         QTimer.singleShot(6000, self._check_feedback_reminder)
         QApplication.instance().installEventFilter(self)
         self._restore_geometry()
@@ -439,6 +437,7 @@ class MainWindow(QWidget):
         self.download_page = DownloadPage(self)
         self.loader_page = LoaderPage(self)
         self.mods_page = ModsPage(self)
+        self.packs_page = PacksPage(self)
         self.skin_page = SkinPage(self)
         self.room_page = RoomPage(self)
         self.server_page = ServerPage(self)
@@ -448,6 +447,7 @@ class MainWindow(QWidget):
         self.stack.addWidget(self.download_page)
         self.stack.addWidget(self.loader_page)
         self.stack.addWidget(self.mods_page)
+        self.stack.addWidget(self.packs_page)
         self.stack.addWidget(self.skin_page)
         self.stack.addWidget(self.room_page)
         self.stack.addWidget(self.server_page)
@@ -468,7 +468,7 @@ class MainWindow(QWidget):
         self.drop_hint = QLabel(
             "松开猫爪，把文件放进猫窝\n"
             "版本 ZIP / 版本文件夹 · 整合包 · 服务端\n"
-            "Mod .jar · 材质 / 光影 ZIP（可多选）", self
+            "存档文件夹 / 世界 ZIP · Mod · 材质 / 光影（可多选）", self
         )
         self.drop_hint.setAlignment(Qt.AlignCenter)
         self.drop_hint.setWordWrap(True)
@@ -530,6 +530,7 @@ class MainWindow(QWidget):
             ("download", "游戏版本", "download", "#E8683F"),
             ("loaders", "加载器", "package", "#D99A3D"),
             ("mods", "模组", "cube", "#B15BE0"),
+            ("packs", "材质包", "image", "#4F9FD8"),
             ("skin", "皮肤", "shirt", "#F06292"),
             ("room", "联机", "users", "#3FB3AA"),
             ("server", "服务端", "server", "#3FB3AA"),
@@ -546,12 +547,6 @@ class MainWindow(QWidget):
             self._nav_gaps.append(gap)
 
         layout.addStretch(1)
-        self.command_btn = icon_button(
-            "search", "快捷命令 (Ctrl+K)", colors()["text2"], 32, 17
-        )
-        self.command_btn.clicked.connect(self.show_command_palette)
-        layout.addWidget(self.command_btn)
-        layout.addSpacing(4)
         self.feedback_btn = icon_button(
             "message", "Bug 反馈 / 改进建议", colors()["text2"], 32, 17
         )
@@ -742,6 +737,8 @@ class MainWindow(QWidget):
         # 等真正切过去时 on_show 会按新的主题版本号刷新。
         if hasattr(self, "mods_page") and self.current_page == "mods":
             self.mods_page.refresh_mods()
+        if hasattr(self, "packs_page"):
+            self.packs_page.refresh_theme()
         if hasattr(self, "skin_page"):
             self.skin_page.refresh_theme()
         if hasattr(self, "room_page"):
@@ -828,7 +825,7 @@ class MainWindow(QWidget):
     def _apply_titlebar_mode(self) -> None:
         """按实测宽度挑选最宽松且能完整显示标签的顶栏组合。
 
-        窗口最窄（980px 逻辑宽）时，常规内边距装不下 9 个导航标签，
+        窗口最窄（980px 逻辑宽）时，常规内边距装不下 10 个导航标签，
         过去 Qt 会把按钮压到文字之外、标签被硬裁（如“游戏版本”只剩
         “游戏版”）。这里逐级收起品牌、账户文字、下载胶囊和导航内边距，
         每一级都先用实际 sizeHint 验证装得下，保证标签完整显示。
@@ -838,7 +835,7 @@ class MainWindow(QWidget):
         width = self.width()
         brand_w = self.brand_name.minimumWidth()
         left_base = 14 + 10 + 32 + 7
-        right_fixed = 32 + 4 + 32 + 4 + 8 + 10 + 3 * 34
+        right_fixed = 32 + 4 + 8 + 10 + 3 * 34
 
         def need(
             brand: bool, full_account: bool, full_download: bool, level: int
@@ -1002,7 +999,48 @@ class MainWindow(QWidget):
         if self.install_active or self.launch_active:
             self.toast("有任务正在进行，稍等一下喵", "info")
             return
-        self.open_local_import(paths)
+        from ..world_import import is_world_source
+
+        world_paths = [path for path in paths if is_world_source(path)]
+        others = [path for path in paths if path not in world_paths]
+        if world_paths:
+            self.open_world_import_drop(world_paths)
+        if others:
+            self.open_local_import(others)
+
+    def open_world_import_drop(self, paths: list[Path]) -> None:
+        """把拖进来的存档导入当前版本的 saves，逐个确认后复制。"""
+        if not paths:
+            return
+        version_id = self.selected_version
+        if not version_id:
+            self.toast("先在首页选择一个游戏版本，猫猫才知道存档放哪", "info")
+            return
+        if self.game_running and self._running_version == version_id:
+            self.toast("游戏正在运行，请先退出游戏再导入存档", "error")
+            return
+        from ..world_import import expand_world_drops
+        from .world_import_dialog import WorldImportDialog
+
+        targets = expand_world_drops(paths)
+        saves = self.config.version_game_path(version_id) / "saves"
+        for path in targets:
+            dialog = WorldImportDialog(
+                self,
+                target_text=(
+                    f"把拖进来的存档导入版本「{version_id}」的 saves 目录。"
+                    "所有维度、玩家数据和物品栏都会原样保留；"
+                    "同名世界会先备份为 .bak-时间戳，不会直接覆盖。"
+                ),
+                default_name="",
+                name_label="导入后的文件夹名",
+                dest_parent=saves,
+                target_version=version_id,
+                initial_path=path,
+            )
+            dialog.exec()
+            if dialog.import_result is None:
+                break
 
     def nativeEvent(self, eventType, message):
         if sys.platform == "win32" and eventType == b"windows_generic_MSG":
@@ -2562,236 +2600,6 @@ class MainWindow(QWidget):
 
         CompanionDialog(self, self).exec()
 
-    # ------------------------------------------------------------------
-    # 快捷命令 / 开发者反馈提醒
-
-    def _palette_commands(self) -> list[dict]:
-        commands = [
-            {
-                "id": "page-home",
-                "title": "打开首页",
-                "subtitle": "启动游戏与版本选择",
-                "keywords": "home start 启动 首页",
-            },
-            {
-                "id": "launch",
-                "title": "启动游戏",
-                "subtitle": "使用当前选中的版本",
-                "keywords": "launch play start 启动 运行",
-            },
-            {
-                "id": "launch-safe",
-                "title": "安全模式启动",
-                "subtitle": "临时禁用 Mod，退出后自动恢复",
-                "keywords": "safe mode 安全模式 排查 闪退",
-            },
-            {
-                "id": "close-game",
-                "title": "关闭游戏",
-                "subtitle": "请求游戏正常退出",
-                "keywords": "close stop 关闭 退出游戏",
-            },
-            {
-                "id": "page-download",
-                "title": "下载游戏版本",
-                "subtitle": "原版版本清单与安装",
-                "keywords": "download version 下载 版本 安装",
-            },
-            {
-                "id": "page-loaders",
-                "title": "管理加载器",
-                "subtitle": "Fabric / Forge / NeoForge / Quilt",
-                "keywords": "loader fabric forge neoforge quilt 加载器",
-            },
-            {
-                "id": "page-mods",
-                "title": "打开 Mod 管理",
-                "subtitle": "已安装 Mod、更新与环境检查",
-                "keywords": "mod 模组 管理 更新 冲突",
-            },
-            {
-                "id": "mod-download",
-                "title": "下载 Mod / 整合包 / 材质 / 光影",
-                "subtitle": "Modrinth 与 CurseForge",
-                "keywords": "mod modrinth curseforge 下载 整合包 材质 光影",
-            },
-            {
-                "id": "game-optimize",
-                "title": "游戏优化",
-                "subtitle": "内存、JVM、画面与优化 Mod",
-                "keywords": "optimize performance fps graphics 优化 性能 画面 内存",
-            },
-            {
-                "id": "import-local",
-                "title": "导入本地内容",
-                "subtitle": "版本 ZIP、整合包、Mod、材质、光影",
-                "keywords": "import local 导入 本地 zip",
-            },
-            {
-                "id": "page-skin",
-                "title": "皮肤与 3D 预览",
-                "subtitle": "上传皮肤、查看角色模型",
-                "keywords": "skin 皮肤 3d 预览",
-            },
-            {
-                "id": "page-room",
-                "title": "联机房间",
-                "subtitle": "樱花穿透与好友房间",
-                "keywords": "room lan sakura 联机 房间",
-            },
-            {
-                "id": "page-server",
-                "title": "服务端",
-                "subtitle": "安装、启动与打包服务端",
-                "keywords": "server 服务端 开服",
-            },
-            {
-                "id": "page-assistant",
-                "title": "游戏助手",
-                "subtitle": "种子、指令、附魔预测与 MC百科",
-                "keywords": "assistant game seed command enchant 助手 种子 指令 附魔 百科",
-            },
-            {
-                "id": "page-settings",
-                "title": "打开设置",
-                "subtitle": "Java、内存、下载源与账户",
-                "keywords": "settings config 设置 配置",
-            },
-            {
-                "id": "download-center",
-                "title": "打开下载中心",
-                "subtitle": "查看进行中的下载任务",
-                "keywords": "download center task 下载中心 任务",
-            },
-            {
-                "id": "snapshot",
-                "title": "创建世界与配置快照",
-                "subtitle": "备份当前版本的世界和配置",
-                "keywords": "snapshot backup save 快照 备份 世界",
-            },
-            {
-                "id": "diagnostics-bundle",
-                "title": "生成诊断包",
-                "subtitle": "收集日志、系统和 Mod 信息",
-                "keywords": "diagnostics bug report 诊断 日志 反馈",
-            },
-            {
-                "id": "diagnostics-copy",
-                "title": "复制诊断信息",
-                "subtitle": "把摘要复制到剪贴板",
-                "keywords": "diagnostics copy 诊断 复制",
-            },
-            {
-                "id": "check-update",
-                "title": "检查启动器更新",
-                "subtitle": "从 GitHub Pages 获取最新版本",
-                "keywords": "update 更新 升级",
-            },
-            {
-                "id": "toggle-theme",
-                "title": "切换界面主题",
-                "subtitle": "浅色 / 深色",
-                "keywords": "theme dark light 主题 深色 浅色",
-            },
-            {
-                "id": "open-game-dir",
-                "title": "打开游戏目录",
-                "subtitle": "在资源管理器中查看",
-                "keywords": "folder game 目录 文件夹 打开",
-            },
-            {
-                "id": "toggle-log",
-                "title": "显示 / 收起运行日志",
-                "subtitle": "排查启动问题",
-                "keywords": "log 日志 运行",
-            },
-            {
-                "id": "feedback-bug",
-                "title": "提交 Bug 反馈",
-                "subtitle": "反馈启动失败、闪退或异常",
-                "keywords": "feedback bug report 反馈 bug 报错",
-            },
-            {
-                "id": "feedback-suggestion",
-                "title": "提交改进建议",
-                "subtitle": "告诉开发者想要什么功能",
-                "keywords": "feedback suggestion idea 建议 改进",
-            },
-        ]
-        if developer_mode():
-            commands.append(
-                {
-                    "id": "feedback-inbox",
-                    "title": "开发者反馈表",
-                    "subtitle": "在下载站查看所有反馈",
-                    "keywords": "developer inbox feedback 开发者 收件箱 反馈表 网站",
-                }
-            )
-        return commands
-
-    def show_command_palette(self) -> None:
-        if QApplication.activeModalWidget() is not None:
-            return
-        dialog = CommandPalette(self, self._palette_commands())
-        if dialog.exec() and dialog.chosen:
-            self._run_palette_command(dialog.chosen)
-
-    def _run_palette_command(self, command_id: str) -> None:
-        pages = {
-            "page-home": "home",
-            "page-download": "download",
-            "page-loaders": "loaders",
-            "page-mods": "mods",
-            "page-skin": "skin",
-            "page-room": "room",
-            "page-server": "server",
-            "page-assistant": "assistant",
-            "page-settings": "settings",
-        }
-        if command_id in pages:
-            self.switch_page(pages[command_id])
-            return
-        if command_id == "launch":
-            self.launch_selected()
-        elif command_id == "launch-safe":
-            self.launch_safe_mode()
-        elif command_id == "close-game":
-            self.close_game()
-        elif command_id == "mod-download":
-            self.open_mod_download()
-        elif command_id == "game-optimize":
-            self.open_optimize_dialog()
-        elif command_id == "import-local":
-            self.open_local_import()
-        elif command_id == "download-center":
-            self.open_download_tasks()
-        elif command_id == "snapshot":
-            self.switch_page("settings")
-            self.settings_page.show_section("game")
-            self.settings_page._create_snapshot()
-        elif command_id == "diagnostics-bundle":
-            self.switch_page("settings")
-            self.settings_page.show_section("launcher")
-            self.settings_page._create_diagnostics()
-        elif command_id == "diagnostics-copy":
-            self.switch_page("settings")
-            self.settings_page.show_section("launcher")
-            self.settings_page._copy_diagnostics()
-        elif command_id == "check-update":
-            self.check_for_updates(manual=True)
-        elif command_id == "toggle-theme":
-            self.toggle_theme()
-        elif command_id == "open-game-dir":
-            self.open_game_folder()
-        elif command_id == "toggle-log":
-            self.toggle_log()
-        elif command_id == "feedback-bug":
-            self.open_feedback_dialog("bug")
-        elif command_id == "feedback-suggestion":
-            self.open_feedback_dialog("suggestion")
-        elif command_id == "feedback-inbox":
-            self.open_feedback_inbox()
-
     def toggle_theme(self) -> None:
         target = "light" if self.config.theme == "dark" else "dark"
         self.config.theme = target
@@ -3602,7 +3410,7 @@ class MainWindow(QWidget):
             f"{self._launch_mode_note(profile_id, instance_id)}"
             f" · 账户 {account.display_name}（{account.kind_label}）"
             + f" · Java {plan.java.version or plan.java.major}"
-            f" · 内存 {self.config.memory_mb} MB"
+            f" · 内存 {self.config.memory_for(instance_id)} MB"
             + (f" · 联机 {self._launch_connect_address}" if self._launch_connect_address else "")
             + (f" · 存档 {self._launch_quick_world}" if self._launch_quick_world else "")
         )
@@ -3795,6 +3603,7 @@ class MainWindow(QWidget):
             return
         session.pid = pid
         session.started_at = time.monotonic()
+        session.started_wall = time.time()
         try:
             mark_repair_launched(self.config.mods_path(session.instance_id))
         except Exception:
@@ -3822,6 +3631,35 @@ class MainWindow(QWidget):
                 session.log_file.flush()
             except Exception:
                 pass
+
+    def _auto_raise_memory_after_oom(self, session) -> None:
+        """异常退出后若日志里有内存不足，把当前版本的内存上调一档。"""
+        try:
+            oom = game_guard.out_of_memory_after_crash(
+                session_log=session.log_path,
+                game_dir=self.config.version_game_path(session.instance_id),
+                since=session.started_wall,
+            )
+        except Exception:
+            oom = False
+        if not oom:
+            return
+        try:
+            bump = game_guard.auto_increase_memory(
+                self.config, session.instance_id
+            )
+        except Exception as exc:
+            self.log(f"内存自动调整失败：{exc}")
+            return
+        if bump.applied:
+            try:
+                self.config.save()
+            except Exception:
+                pass
+            self.log(f"{session.version}：{bump.summary()}")
+            self.toast(f"{session.version}：{bump.summary()}", "warning")
+        elif bump.note:
+            self.log(f"{session.version} 检测到内存不足：{bump.note}")
 
     def _game_finished(self, key: str, code: int) -> None:
         session = self.game_sessions.pop(key, None)
@@ -3878,6 +3716,8 @@ class MainWindow(QWidget):
                 )
             except Exception:
                 crash_count = 0
+        if code != 0 and not was_closing:
+            self._auto_raise_memory_after_oom(session)
         self._restore_safe_mode_mods()
         if session.log_file is not None:
             try:

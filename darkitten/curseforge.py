@@ -25,6 +25,7 @@ from typing import Any, Callable
 
 from .config import APP_DIR, APP_VERSION
 from .downloader import DownloadCancelled, _sha1_file, download_to_file, http_open
+from . import search_zh
 
 CURSEFORGE_API = "https://api.curseforge.com/v1"
 MCIM_CURSEFORGE_API = "https://mod.mcimirror.top/curseforge/v1"
@@ -509,30 +510,59 @@ def search_mods(
         kind = "mod"
     page_size = max(1, min(PAGE_SIZE_MAX, int(limit)))
     index = max(0, int(offset))
-    base_params: dict[str, Any] = {
-        "gameId": GAME_ID,
-        "classId": CLASS_IDS[kind],
-        "sortField": 11 if text else 2,
-    }
-    if text:
-        base_params["searchFilter"] = text
-    else:
-        # 空搜索时按总下载量展示热门 Mod；有搜索词时由 sortField=11
-        # 交给 CurseForge 内部的相关度排序（不要传 sortOrder）。
-        base_params["sortOrder"] = "desc"
-    if game_version:
-        base_params["gameVersion"] = str(game_version).strip()
     loader_type = _loader_type(loader) if kind == "mod" else None
-    if loader_type is not None:
-        base_params["modLoaderType"] = loader_type
 
-    hits, total = _search_pages(base_params, index, page_size)
-    return {
-        "hits": hits,
-        "total_hits": total or len(hits),
-        "offset": index,
-        "limit": page_size,
-    }
+    def search_once(
+        search_text: str, page: int, size: int
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "gameId": GAME_ID,
+            "classId": CLASS_IDS[kind],
+            "sortField": 11 if search_text else 2,
+        }
+        if search_text:
+            params["searchFilter"] = search_text
+        else:
+            # 空搜索时按总下载量展示热门 Mod；有搜索词时由 sortField=11
+            # 交给 CurseForge 内部的相关度排序（不要传 sortOrder）。
+            params["sortOrder"] = "desc"
+        if game_version:
+            params["gameVersion"] = str(game_version).strip()
+        if loader_type is not None:
+            params["modLoaderType"] = loader_type
+        hits, total = _search_pages(params, page, size)
+        return {
+            "hits": hits,
+            "total_hits": total or len(hits),
+            "offset": page,
+            "limit": size,
+        }
+
+    terms = search_zh.expand_query(text, kind=kind)
+    if len(terms) > 1:
+        # 镜像按请求限速，候选各取一页即可；页大小不超过一段时不拆分。
+        fetch_size = min(
+            search_zh.MERGE_FETCH_LIMIT, max(page_size, _SEGMENT_HITS)
+        )
+        pages: list[dict[str, Any]] = []
+        error: Exception | None = None
+        for term in terms:
+            try:
+                pages.append(search_once(term, 0, fetch_size))
+            except CurseForgeError as exc:  # 单个候选失败不影响其余候选
+                error = exc
+        if not pages:
+            raise error or CurseForgeError("CurseForge 搜索失败")
+        merged = search_zh.merge_pages(pages, index, page_size)
+        if merged["total_hits"]:
+            return merged
+        return search_once(text, index, page_size)
+    if terms and terms[0] != text:
+        data = search_once(terms[0], index, page_size)
+        if not data["hits"] and index == 0:
+            return search_once(text, index, page_size)
+        return data
+    return search_once(text, index, page_size)
 
 
 # 镜像按单个请求限速（约 35 KB/s），把一页拆成几段并发拉取能叠加带宽。

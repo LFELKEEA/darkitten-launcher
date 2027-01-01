@@ -4,15 +4,18 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QPushButton,
+    QSpinBox,
     QVBoxLayout,
 )
 
+from .. import game_guard
 from ..versions import LOADER_COLORS
 from .dialogs import StyledDialog
 from .widgets import badge, colors
@@ -115,6 +118,44 @@ class VersionSettingsDialog(StyledDialog):
         meta.setWordWrap(True)
         info_layout.addWidget(meta)
         self.body.addWidget(info_box)
+
+        memory_box = QFrame()
+        memory_box.setObjectName("SoftCard")
+        memory_box.setAttribute(Qt.WA_StyledBackground, True)
+        memory_layout = QVBoxLayout(memory_box)
+        memory_layout.setContentsMargins(14, 11, 14, 11)
+        memory_layout.setSpacing(6)
+        memory_head = QHBoxLayout()
+        memory_head.setSpacing(8)
+        memory_title = QLabel("游戏内存")
+        memory_title.setStyleSheet("font-weight: 700; font-size: 12px;")
+        memory_head.addWidget(memory_title)
+        self.memory_spin = QSpinBox()
+        low, high = game_guard.memory_limits()
+        self.memory_spin.setRange(low, high)
+        self.memory_spin.setSingleStep(512)
+        self.memory_spin.setSuffix(" MB")
+        self.memory_spin.setKeyboardTracking(False)
+        self.memory_spin.setValue(
+            int(main.config.memory_for(version_id))
+        )
+        self.memory_override = QCheckBox("单独设置这个版本")
+        self.memory_override.setChecked(
+            version_id in main.config.version_memory
+        )
+        self.memory_spin.setEnabled(self.memory_override.isChecked())
+        self.memory_spin.valueChanged.connect(self._save_memory)
+        self.memory_override.toggled.connect(self._toggle_memory)
+        memory_head.addWidget(self.memory_spin)
+        memory_head.addWidget(self.memory_override)
+        memory_head.addStretch(1)
+        memory_layout.addLayout(memory_head)
+        self.memory_hint = QLabel("")
+        self.memory_hint.setObjectName("Tiny")
+        self.memory_hint.setWordWrap(True)
+        memory_layout.addWidget(self.memory_hint)
+        self.body.addWidget(memory_box)
+        self._update_memory_hint()
 
         self.add_button("打开版本目录", "Secondary", self._open_folder)
         if not summary.is_loader_profile:
@@ -221,6 +262,50 @@ class VersionSettingsDialog(StyledDialog):
         if hasattr(self.main, "_update_status_version"):
             self.main._update_status_version()
         self.main.toast("版本显示名称已更新", "success")
+
+    def _toggle_memory(self, checked: bool) -> None:
+        self.memory_spin.setEnabled(checked)
+        config = self.main.config
+        if checked:
+            game_guard.set_version_memory(
+                config, self.version_id, self.memory_spin.value()
+            )
+        else:
+            game_guard.set_version_memory(config, self.version_id, None)
+            self.memory_spin.blockSignals(True)
+            self.memory_spin.setValue(int(config.memory_for(self.version_id)))
+            self.memory_spin.blockSignals(False)
+        config.save()
+        self._update_memory_hint()
+
+    def _save_memory(self, value: int) -> None:
+        if not self.memory_override.isChecked():
+            return
+        config = self.main.config
+        game_guard.set_version_memory(config, self.version_id, int(value))
+        config.save()
+        self._update_memory_hint()
+
+    def _update_memory_hint(self) -> None:
+        if not hasattr(self, "memory_hint"):
+            return
+        config = self.main.config
+        global_mb = int(config.memory_mb)
+        effective = int(config.memory_for(self.version_id))
+        if self.memory_override.isChecked():
+            text = f"这个版本单独使用 {effective} MB，不随全局内存变化。"
+        else:
+            text = f"跟随设置页的全局内存（{global_mb} MB）。"
+        try:
+            xmx = game_guard.jvm_xmx_mb(
+                config.jvm_args_for(self.version_id)
+            )
+        except Exception:
+            xmx = None
+        if xmx and xmx != effective:
+            text += f" 当前 JVM 参数里的 -Xmx{xmx}M 会覆盖这里的堆大小。"
+        text += " 内存不足异常退出后会自动上调一档。"
+        self.memory_hint.setText(text)
 
     def _open_folder(self) -> None:
         self.main.open_path(

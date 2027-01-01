@@ -698,7 +698,15 @@ def _merge_libraries(
             key = f"{key}:{classifier}"
             if not key:
                 key = f"unknown-{len(order)}"
-            if key in merged:
+            existing = merged.get(key)
+            if existing is not None:
+                # 同一坐标在不同系统上可能是不同版本：1.8.5 的 LWJGL 给
+                # Windows/Linux 用 2.9.4，给 macOS 用 2.9.2。若让后者的
+                # macOS 专用条目直接覆盖前者，随后 OS 规则又会把它过滤掉，
+                # 最终整条库既不下载也不进 classpath，游戏起来就报
+                # NoClassDefFoundError。这里只让适用于当前系统的条目覆盖。
+                if library_allowed(existing) and not library_allowed(lib):
+                    continue
                 try:
                     order.remove(key)
                 except ValueError:

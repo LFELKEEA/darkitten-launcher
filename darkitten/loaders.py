@@ -194,6 +194,19 @@ def _sha1_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _format_bytes(value: int) -> str:
+    value = max(0, int(value))
+    if value >= 1024 * 1024:
+        return f"{value / 1024 / 1024:.1f} MB"
+    return f"{value / 1024:.0f} KB"
+
+
+def _format_rate(value: float) -> str:
+    if value >= 1024 * 1024:
+        return f"{value / 1024 / 1024:.1f} MB/s"
+    return f"{value / 1024:.0f} KB/s"
+
+
 def _download(
     urls: list[str],
     dest: Path,
@@ -202,11 +215,13 @@ def _download(
     size: int = 0,
     label: str = "",
     cancel_event: threading.Event | None = None,
+    progress_cb: Callable[[int, int], None] | None = None,
 ) -> bool:
-    """按顺序尝试多个地址下载文件；返回是否真正下载。
+    """按候选线路下载文件；返回是否真正下载。
 
-    直接复用启动器的统一下载器：16 KiB 读块、低速早断、Range 断点续传
-    都和其他链路一致，加载器依赖不会退回到“256 KiB 死等慢线路”的老路。
+    与安装器的文件下载一致：镜像线路先一次性交给统一下载器，各分段
+    在不同线路之间轮转，官方 Maven 挂起时不会把整个文件卡在一条死线上；
+    并发也失败时再逐条线路串行重试，兼容只接受单流的镜像。
     """
     _check_cancel(cancel_event)
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -223,33 +238,50 @@ def _download(
     if not candidates:
         raise LoaderError(f"{label or dest.name} 没有可用的下载地址")
     errors: list[str] = []
-    # 第一轮每条线路只试一次，坏线路尽快让位给镜像；全部失败后再整体
-    # 扫第二轮，借助 .part 断点把偶发中断的文件续上。
-    last_index = len(candidates) - 1
-    for round_index in range(2):
-        for index, url in enumerate(candidates):
+    if len(candidates) > 1:
+        try:
+            download_to_file(
+                candidates[0],
+                dest,
+                urls=candidates,
+                sha1=sha1,
+                size=size,
+                cancel_event=cancel_event,
+                progress_cb=progress_cb,
+                attempts=1,
+                record_failure=False,
+            )
+            return True
+        except DownloadCancelled:
+            raise InstallCancelled() from None
+        except Exception as exc:
+            errors.append(str(exc))
             _check_cancel(cancel_event)
-            try:
-                download_to_file(
-                    url,
-                    dest,
-                    sha1=sha1,
-                    size=size,
-                    cancel_event=cancel_event,
-                    attempts=1,
-                    record_failure=False,
-                    # 最后一条线路没有备选，允许它慢速跑完；前面的
-                    # 线路确认滴流后立刻让位给镜像。
-                    switch_on_slow=index < last_index,
-                    patient=index == last_index,
-                )
-                return True
-            except DownloadCancelled:
-                raise InstallCancelled() from None
-            except Exception as exc:
-                errors.append(str(exc))
-                _check_cancel(cancel_event)
-        if round_index == 0 and len(candidates) > 1:
+
+    # 逐条线路串行兜底：前面的线路确认滴流就换线，最后一条耐心跑完。
+    last_index = len(candidates) - 1
+    for index, url in enumerate(candidates):
+        _check_cancel(cancel_event)
+        try:
+            download_to_file(
+                url,
+                dest,
+                sha1=sha1,
+                size=size,
+                cancel_event=cancel_event,
+                progress_cb=progress_cb,
+                attempts=1,
+                record_failure=False,
+                switch_on_slow=index < last_index,
+                patient=index == last_index,
+            )
+            return True
+        except DownloadCancelled:
+            raise InstallCancelled() from None
+        except Exception as exc:
+            errors.append(str(exc))
+            _check_cancel(cancel_event)
+        if index < last_index:
             time.sleep(0.15)
     raise LoaderError(f"{label or dest.name} 下载失败：{errors[-1] if errors else '未知错误'}")
 
@@ -885,12 +917,43 @@ def _install_forge_family(
 
     progress_cb(2, f"下载 {name} 安装器…")
     log_cb(f"下载 {name} 安装器 {loader_version}")
+    # 安装器体积 5–7 MB，慢线路下要跑几十秒。以前这里不报字节进度，
+    # 界面就会一直停在 2%；现在把字节数和实时速度映射到 2%→12%。
+    mark = time.monotonic()
+    mark_bytes = 0
+    speed = 0.0
+    percent = 2
+
+    def installer_progress(done: int, total: int) -> None:
+        nonlocal mark, mark_bytes, speed, percent
+        done = max(0, int(done))
+        total = max(0, int(total))
+        now = time.monotonic()
+        elapsed = now - mark
+        if elapsed >= 0.6:
+            if done > mark_bytes:
+                instant = (done - mark_bytes) / elapsed
+                speed = instant if speed <= 0 else speed * 0.6 + instant * 0.4
+            mark, mark_bytes = now, done
+        if total > 0:
+            percent = max(percent, 2 + int(10 * min(1.0, done / total)))
+        parts = [f"下载 {name} 安装器"]
+        if total > 0:
+            parts.append(f"{_format_bytes(done)}/{_format_bytes(total)}")
+        elif done > 0:
+            parts.append(_format_bytes(done))
+        if speed > 0:
+            parts.append(_format_rate(speed))
+        progress_cb(percent, " · ".join(parts))
+
     _download(
         urls,
         installer_path,
         label=f"{name} 安装器",
         cancel_event=cancel_event,
+        progress_cb=installer_progress,
     )
+    progress_cb(12, f"{name} 安装器已就绪")
 
     run_path = INSTALLER_CACHE / f"{kind}-{mc_version}-{loader_version}-bmcl.jar"
     _patch_installer(installer_path, run_path, kind)

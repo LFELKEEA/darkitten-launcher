@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+import sys
 import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 from PySide6.QtWidgets import QApplication
 
@@ -82,13 +88,13 @@ class _Harness:
 
     def __init__(self, width: int) -> None:
         self._width = width
-        self.nav_buttons = {f"nav{i}": _FakeButton() for i in range(9)}
-        # 与真实字体下的实测值一致：常规 754 / 紧凑 682 / 最紧凑 592。
-        self._nav_need_cache = (754, 682, 592)
+        self.nav_buttons = {f"nav{i}": _FakeButton() for i in range(10)}
+        # 与真实字体下的实测值一致：常规 822 / 紧凑 740 / 最紧凑 640。
+        self._nav_need_cache = (822, 740, 640)
         self.brand_name = _FakeLabel()
         self.brand_tag = _FakeLabel()
         self._brand_gap = _FakeGap()
-        self._nav_gaps = [_FakeGap() for _ in range(9)]
+        self._nav_gaps = [_FakeGap() for _ in range(10)]
         self.account_chip = _FakeAccountChip()
         self.download_chip = _FakeDownloadChip()
         self.titlebar = _FakeTitlebar()
@@ -116,7 +122,7 @@ class TitlebarModeTests(unittest.TestCase):
         self.assertTrue(window.download_chip.compact)
 
     def test_medium_width_shows_brand_with_tight_nav(self) -> None:
-        window = _Harness(1200)
+        window = _Harness(1220)
         window._apply_titlebar_mode()
         self.assertTrue(window.brand_name.visible)
         self.assertEqual(window._brand_gap.size, 18)
@@ -138,9 +144,9 @@ class TitlebarModeTests(unittest.TestCase):
 
     def test_boundary_widths_choose_the_narrower_level(self) -> None:
         cases = {
-            1032: 1,
+            1032: 2,
             1192: 1,
-            1264: 0,
+            1264: 1,
             1524: 0,
         }
         for width, expected in cases.items():
