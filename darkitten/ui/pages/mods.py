@@ -49,6 +49,7 @@ from ...workers import (
 )
 from ..mod_health_dialog import ModHealthDialog
 from ..mod_update_dialog import ModUpdatesDialog
+from ..packs_dialog import PacksDialog
 from .. import icons
 from ..dialogs import ConfirmDialog, StyledDialog, TextInputDialog
 from ..widgets import (
@@ -457,6 +458,7 @@ class ModsPage(QWidget):
         self._clipboard: list[Path] = []
         self._preset_syncing = False
         self._active_preset = ""
+        self._packs_dialog = None
         self._build()
         self.main.versions_changed.connect(self._update_version_label)
         self.main.selection_changed.connect(self._on_selection_changed)
@@ -702,6 +704,15 @@ class ModsPage(QWidget):
         self.preset_manage_btn.setToolTip("重命名、用当前勾选更新或删除配置")
         self.preset_manage_btn.clicked.connect(self._open_preset_manager)
         preset_layout.addWidget(self.preset_manage_btn)
+
+        # 材质包不再单独占一个导航大页面，入口收进这条配置栏。
+        self.packs_btn = QPushButton("材质包")
+        self.packs_btn.setObjectName("Secondary")
+        self.packs_btn.setCursor(Qt.PointingHandCursor)
+        self.packs_btn.setIcon(icons.icon("image", colors()["text2"], 15))
+        self.packs_btn.setToolTip("启用、禁用、导入和删除当前版本的材质包")
+        self.packs_btn.clicked.connect(self._open_packs)
+        preset_layout.addWidget(self.packs_btn)
 
         preset_layout.addStretch(1)
 
@@ -1464,6 +1475,15 @@ class ModsPage(QWidget):
             self.main.toast("请先选择游戏版本", "info")
             return
         ModPresetDialog(self, self).exec()
+
+    def _open_packs(self) -> None:
+        """打开材质包管理弹窗；同一次启动内复用同一个窗口。"""
+        if not self.main.selected_version:
+            self.main.toast("请先选择游戏版本，猫猫才知道材质包放哪", "error")
+            return
+        if self._packs_dialog is None:
+            self._packs_dialog = PacksDialog(self.main)
+        self._packs_dialog.open_for_current()
 
     def _batch_toggle(self, enabled: bool) -> None:
         mods = self._selected_mods()

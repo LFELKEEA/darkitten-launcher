@@ -5,11 +5,21 @@ Modrinth 与 CurseForge 的搜索索引以英文项目名为主，直接输入�
 材质包的中文别名表，把中文查询展开成英文项目名；一个中文词对应多个
 候选项目时，分别搜索后合并去重。
 
+手写别名表覆盖高频词，另有一份内置的中文译名词库（zh_names.txt，
+约 1.2 万条，整理自 MC 百科的社区译名与平台 slug 对应关系）。查询
+繁体会先转成简体，再同时匹配两处：整个查询与译名完全相等的排最前，
+其次是手写别名表的人工候选，模糊命中只在前面都没有结果时兜底。
+这套思路与 PCL2 的中文搜索一致（内置百科译名表 + 模糊匹配 + slug）。
+
 只做本地映射，不调用翻译接口，也不把用户输入发到第三方。
 """
 from __future__ import annotations
 
+import ctypes
 import re
+import threading
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 _CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
@@ -272,6 +282,82 @@ _LOOKUP = tuple(
 
 MERGE_FETCH_LIMIT = 50
 
+# 内置译名词库：每行「中文名<TAB>英文搜索词」。首次使用时加载，
+# 之后常驻内存（约 1.2 万条）。文件缺失时静默退回手写别名表。
+_ZH_TABLE_PATH = Path(__file__).with_name("zh_names.txt")
+_ZH_TABLE_LOCK = threading.Lock()
+_ZH_TABLE: list[tuple[str, str]] | None = None
+
+
+def _zh_table() -> list[tuple[str, str]]:
+    global _ZH_TABLE
+    if _ZH_TABLE is not None:
+        return _ZH_TABLE
+    with _ZH_TABLE_LOCK:
+        if _ZH_TABLE is not None:
+            return _ZH_TABLE
+        rows: list[tuple[str, str]] = []
+        try:
+            with _ZH_TABLE_PATH.open("r", encoding="utf-8") as fp:
+                for line in fp:
+                    zh, _, en = line.rstrip("\n").partition("\t")
+                    zh = _compact(zh)
+                    en = en.strip()
+                    if zh and en:
+                        rows.append((zh, en))
+        except OSError:
+            rows = []
+        _ZH_TABLE = rows
+        return rows
+
+
+# 查询里的分隔符：空格、常见标点、加号。用于把「汽鸣铁道 机械动力」
+# 这类多关键词查询拆成独立片段，每个片段分别到词库中查找。
+_SPLIT = re.compile(r"[\s,，、;；:：/\\+|·]+")
+
+
+def _table_hits(
+    full: str, segments: list[str], limit: int
+) -> list[tuple[int, str]]:
+    """按译名词库展开查询，返回 (匹配分, 英文搜索词) 列表。
+
+    匹配分：0 整个查询与译名完全相同、1 某个查询片段与译名完全相同、
+    2 查询片段包含在译名里、3 译名包含在某个查询片段里。
+    同一分数按词库中的先后顺序（大致对应社区热度）取词。
+    """
+    rows = _zh_table()
+    if not rows or not segments:
+        return []
+    hits: list[tuple[int, int, str]] = []
+    for index, (name, english) in enumerate(rows):
+        if name == full:
+            hits.append((0, index, english))
+            continue
+        score = 9
+        for segment in segments:
+            if name == segment:
+                score = 1
+            elif segment in name:
+                score = min(score, 2)
+            elif len(name) >= 2 and name in segment:
+                score = min(score, 3)
+            if score == 1:
+                break
+        if score < 9:
+            hits.append((score, index, english))
+    hits.sort(key=lambda item: (item[0], item[1]))
+    result: list[tuple[int, str]] = []
+    seen: set[str] = set()
+    for score, _index, english in hits:
+        key = english.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append((score, english))
+        if len(result) >= limit:
+            break
+    return result
+
 
 def has_cjk(text: str) -> bool:
     return bool(_CJK.search(str(text or "")))
@@ -282,21 +368,89 @@ def _compact(text: str) -> str:
     return re.sub(r"[\s\W_]+", "", text, flags=re.UNICODE)
 
 
+# 用户偶尔会直接用繁体搜译名（「機械動力」「詭厄巫法」），手写表只有
+# 一小份常用字映射，这里再借 Windows 自带的简繁转换补全。转换器只
+# 初始化一次，不可用时静默退回 _TRADITIONAL 的字表。
+_KERNEL32: Any = None
+_SIMPLIFY_OK = True
+
+
+@lru_cache(maxsize=512)
+def _simplify(text: str) -> str:
+    global _KERNEL32, _SIMPLIFY_OK
+    text = str(text or "")
+    if not text or not _SIMPLIFY_OK:
+        return text
+    try:
+        if _KERNEL32 is None:
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.LCMapStringEx.argtypes = [
+                wintypes.LPCWSTR,
+                wintypes.DWORD,
+                wintypes.LPCWSTR,
+                ctypes.c_int,
+                wintypes.LPWSTR,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                wintypes.LPARAM,
+            ]
+            kernel32.LCMapStringEx.restype = ctypes.c_int
+            _KERNEL32 = kernel32
+        flags = 0x02000000  # LCMAP_SIMPLIFIED_CHINESE
+        needed = _KERNEL32.LCMapStringEx(
+            "zh-CN", flags, text, len(text), None, 0, None, None, 0
+        )
+        if needed <= 0:
+            _SIMPLIFY_OK = False
+            return text
+        buffer = ctypes.create_unicode_buffer(needed)
+        written = _KERNEL32.LCMapStringEx(
+            "zh-CN", flags, text, len(text), buffer, needed, None, None, 0
+        )
+        if written <= 0:
+            return text
+        return buffer[:written]
+    except Exception:
+        _SIMPLIFY_OK = False
+        return text
+
+
 def expand_query(query: str, *, kind: str = "mod", max_terms: int = 3) -> list[str]:
     """把中文查询展开成英文搜索词。
 
-    非中文查询原样返回；中文但不在别名表里时也原样返回，保留服务端
-    自身对中文项目名的匹配能力。
+    非中文查询原样返回。中文查询同时查手写别名表和内置译名词库
+    （词库只对 Mod 生效，与 PCL2 的做法一致）：整个查询和词库译名
+    完全相等时排最前，其次是手写别名表的人工候选；两边都没有结果时
+    才用词库的模糊命中兜底。手写别名本身与查询完全相等时（如
+    「优化」「地图」）以手写表为准，避免被词库里同名前缀的项目淹没。
+    全都没有命中时原样返回，保留服务端自身对中文项目名的匹配能力。
     """
     text = str(query or "").strip()
     if not text:
         return []
     if not has_cjk(text):
         return [text]
+    text = _simplify(text)
     compact = _compact(text)
     kind = str(kind or "mod").strip().lower()
-    terms: list[str] = []
-    seen: set[str] = set()
+    limit = max(1, int(max_terms))
+
+    precise: list[str] = []
+    loose: list[str] = []
+    if kind == "mod" and compact:
+        segments = [
+            piece
+            for piece in (_compact(part) for part in _SPLIT.split(text))
+            if len(piece) >= 2
+        ] or [compact]
+        for score, english in _table_hits(compact, segments, limit * 4):
+            (precise if score <= 1 else loose).append(english)
+
+    aliases: list[str] = []
+    alias_exact = False
     matched: list[str] = []
     for alias, candidates, kinds in _LOOKUP:
         if kind not in kinds:
@@ -308,15 +462,30 @@ def expand_query(query: str, *, kind: str = "mod", max_terms: int = 3) -> list[s
         if any(alias in longer and alias != longer for longer in matched):
             continue
         matched.append(alias)
-        for term in candidates:
-            key = term.lower()
-            if key in seen:
-                continue
-            seen.add(key)
-            terms.append(term)
-            if len(terms) >= max(1, int(max_terms)):
-                return terms
-    return terms or [text]
+        if alias == compact:
+            alias_exact = True
+        aliases.extend(candidates)
+
+    ordered = [*precise, *aliases]
+    if alias_exact:
+        # 手写别名和查询完全相等（「优化」「地图」「领地」这类泛词）
+        # 时以人工整理的候选为准，不让词库里的同名附属挤进结果。
+        ordered = aliases
+    elif not ordered:
+        # 只有模糊命中时才用词库的宽松匹配兜底，避免精确结果旁边
+        # 挂一串名字相近的附属。
+        ordered = loose
+    merged: list[str] = []
+    seen: set[str] = set()
+    for term in ordered:
+        key = term.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(term)
+        if len(merged) >= limit:
+            break
+    return merged or [text]
 
 
 def merge_pages(

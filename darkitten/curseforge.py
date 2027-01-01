@@ -40,6 +40,7 @@ CLASS_IDS = {
     "modpack": 4471,
     "resourcepack": 12,
     "shader": 6552,
+    "world": 17,
 }
 CONTENT_PATHS = {
     CLASS_ID_MODS: "mc-mods",
@@ -47,6 +48,7 @@ CONTENT_PATHS = {
     4471: "modpacks",
     12: "texture-packs",
     6552: "shaders",
+    17: "worlds",
 }
 PAGE_SIZE_MAX = 100
 

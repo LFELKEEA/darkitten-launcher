@@ -907,6 +907,31 @@ def dependent_versions(game_dir: Path, version_id: str) -> list[str]:
     return result
 
 
+def forget_deleted_version(config, version_id: str, is_profile: bool) -> bool:
+    """删除版本后清理启动器配置里指向它的记录。
+
+    只改配置，不动任何游戏文件：删游戏版本不会带走加载器，删加载器
+    也不会带走游戏版本；删加载器时最多让绑定它的游戏退回原版启动。
+    """
+    version_id = str(version_id or "")
+    if not version_id:
+        return False
+    changed = False
+    if str(getattr(config, "last_version", "") or "") == version_id:
+        config.last_version = ""
+        changed = True
+    loaders = getattr(config, "version_loaders", None)
+    if isinstance(loaders, dict):
+        if loaders.pop(version_id, None) is not None:
+            changed = True
+        if is_profile:
+            for game_id in list(loaders):
+                if loaders[game_id] == version_id:
+                    del loaders[game_id]
+                    changed = True
+    return changed
+
+
 def scan_versions(game_dir: Path) -> list[VersionSummary]:
     versions_root = game_dir / "versions"
     result: list[VersionSummary] = []

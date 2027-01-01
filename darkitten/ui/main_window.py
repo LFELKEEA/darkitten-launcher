@@ -77,6 +77,7 @@ from ..social import load_store
 from ..versions import (
     check_installation,
     dependent_versions,
+    forget_deleted_version,
     game_versions as list_game_versions,
     loader_profiles as list_loader_profiles,
     resolve_version,
@@ -84,7 +85,7 @@ from ..versions import (
     version_json_path,
 )
 from ..workers import (
-    DeleteWorker,
+    BatchDeleteWorker,
     InstallWorker,
     JavaDetectWorker,
     LaunchWorker,
@@ -108,7 +109,6 @@ from .pages.download import DownloadPage
 from .pages.home import HomePage
 from .pages.loaders import LoaderPage
 from .pages.mods import ModsPage
-from .pages.packs import PacksPage
 from .pages.room import RoomPage
 from .pages.server import ServerPage
 from .pages.settings import SettingsPage
@@ -151,12 +151,11 @@ PAGE_INDEX = {
     "download": 1,
     "loaders": 2,
     "mods": 3,
-    "packs": 4,
-    "skin": 5,
-    "room": 6,
-    "server": 7,
-    "assistant": 8,
-    "settings": 9,
+    "skin": 4,
+    "room": 5,
+    "server": 6,
+    "assistant": 7,
+    "settings": 8,
 }
 
 
@@ -374,7 +373,7 @@ class MainWindow(QWidget):
         self._safe_mode_mods_dir: Path | None = None
         self.game_process: GameProcess | None = None
         self.game_running = False
-        self._delete_worker: DeleteWorker | None = None
+        self._delete_worker: BatchDeleteWorker | None = None
         self.current_page = "home"
         self._update_check_worker: UpdateCheckWorker | None = None
         self._update_busy = False
@@ -438,7 +437,6 @@ class MainWindow(QWidget):
         self.download_page = DownloadPage(self)
         self.loader_page = LoaderPage(self)
         self.mods_page = ModsPage(self)
-        self.packs_page = PacksPage(self)
         self.skin_page = SkinPage(self)
         self.room_page = RoomPage(self)
         self.server_page = ServerPage(self)
@@ -448,7 +446,6 @@ class MainWindow(QWidget):
         self.stack.addWidget(self.download_page)
         self.stack.addWidget(self.loader_page)
         self.stack.addWidget(self.mods_page)
-        self.stack.addWidget(self.packs_page)
         self.stack.addWidget(self.skin_page)
         self.stack.addWidget(self.room_page)
         self.stack.addWidget(self.server_page)
@@ -531,7 +528,6 @@ class MainWindow(QWidget):
             ("download", "游戏版本", "download", "#E8683F"),
             ("loaders", "加载器", "package", "#D99A3D"),
             ("mods", "模组", "cube", "#B15BE0"),
-            ("packs", "材质包", "image", "#4F9FD8"),
             ("skin", "皮肤", "shirt", "#F06292"),
             ("room", "联机", "users", "#3FB3AA"),
             ("server", "服务端", "server", "#3FB3AA"),
@@ -738,8 +734,6 @@ class MainWindow(QWidget):
         # 等真正切过去时 on_show 会按新的主题版本号刷新。
         if hasattr(self, "mods_page") and self.current_page == "mods":
             self.mods_page.refresh_mods()
-        if hasattr(self, "packs_page"):
-            self.packs_page.refresh_theme()
         if hasattr(self, "skin_page"):
             self.skin_page.refresh_theme()
         if hasattr(self, "room_page"):
@@ -1635,13 +1629,21 @@ class MainWindow(QWidget):
         return profile
 
     def compatible_loader_profiles(self, version_id: str):
+        """返回这个版本能用的纯加载器配置。
+
+        整合包实例自带加载器，但它的加载器同样写在版本 JSON 的
+        inheritsFrom 上，可以换成别的加载器或解绑，所以实例也要
+        出现在候选里。匹配只看基础 MC 版本，同一个加载器配置因此
+        可以被多个同版本的游戏版本同时使用。
+        """
         summary = next((v for v in self.versions if v.id == version_id), None)
-        if not summary or summary.is_loader_profile or summary.loader:
+        if not summary or summary.is_loader_profile:
             return []
+        base = summary.base_id or summary.id
         return [
             profile
             for profile in self.loader_profiles()
-            if profile.base_id == summary.base_id
+            if profile.base_id == base
         ]
 
     def compatible_game_versions(self, loader_id: str):
@@ -2869,22 +2871,6 @@ class MainWindow(QWidget):
         summary = next((v for v in self.versions if v.id == version_id), None)
         is_profile = bool(summary and summary.is_loader_profile)
 
-        dependents = dependent_versions(self.config.game_path, version_id)
-        if dependents:
-            NoticeDialog(
-                self,
-                "无法删除此版本",
-                "以下已安装版本依赖它，直接删除会导致这些版本无法启动。"
-                "请先删除依赖它的版本。",
-                button_text="知道了",
-                icon_name="warning",
-                secondary_text="",
-            ).exec()
-            self.toast(
-                "存在依赖版本：" + "、".join(dependents[:4]), "error"
-            )
-            return
-
         version_dir = version_json_path(
             self.config.game_path, version_id
         ).parent
@@ -2892,6 +2878,27 @@ class MainWindow(QWidget):
             self.toast("版本目录不存在，已刷新列表", "info")
             self.refresh_versions()
             return
+
+        # 删游戏版本和删加载器互不干扰：删除只动目标目录本身，
+        # 不级联删除依赖它的版本，也不因为依赖关系阻止删除。
+        impact_note = ""
+        dependents = dependent_versions(self.config.game_path, version_id)
+        if dependents:
+            shown = "、".join(dependents[:4])
+            if len(dependents) > 4:
+                shown += " 等"
+            if is_profile:
+                impact_note = (
+                    f"\n以下游戏版本使用这个加载器：{shown}。"
+                    "删除后它们需要重新选择加载器，或重新下载原版才能启动；"
+                    "游戏版本、存档、Mod 都不会被删除。"
+                )
+            else:
+                impact_note = (
+                    f"\n以下版本以它为父级：{shown}。"
+                    "删除后这些版本需要重新下载原版才能启动，"
+                    "它们本身不会被删除。"
+                )
 
         if is_profile:
             bound_games = sorted(
@@ -2904,10 +2911,11 @@ class MainWindow(QWidget):
                 note += (
                     "以下游戏版本会切回原版启动："
                     + "、".join(bound_games)
-                    + "。存档、Mod、材质和光影不会被删除。"
+                    + "。游戏版本、存档、Mod、材质和光影都不会被删除。"
                 )
             else:
                 note += "当前没有游戏版本使用这个加载器。"
+            note += impact_note
             dialog = ConfirmDialog(
                 self,
                 "删除加载器配置",
@@ -2922,6 +2930,7 @@ class MainWindow(QWidget):
             note = (
                 f"目录：{version_dir}\n"
                 "版本隔离已开启，此目录内的 mods、saves 和 config 也会一并移入回收站。"
+                + impact_note
             )
             dialog = ConfirmDialog(
                 self,
@@ -2937,6 +2946,7 @@ class MainWindow(QWidget):
             note = (
                 f"目录：{version_dir}\n"
                 "版本隔离已关闭，只会删除版本文件，公共 mods 和存档不受影响。"
+                + impact_note
             )
             dialog = ConfirmDialog(
                 self,
@@ -2952,38 +2962,54 @@ class MainWindow(QWidget):
             return
 
         self.set_status(f"正在删除 {version_id}…", "busy")
-        worker = DeleteWorker(version_dir, self)
-        self._delete_worker = worker
-        worker.finished.connect(
-            lambda ok, message, vid=version_id: self._on_version_deleted(
-                vid, ok, message
+        items: list[tuple[str, Path]] = [(version_id, version_dir)]
+        batch = BatchDeleteWorker([version_dir], self)
+        self._delete_worker = batch
+        batch.finished.connect(
+            lambda done, failed, rows=items, profile=is_profile: (
+                self._on_versions_deleted(rows, done, failed, profile)
             )
         )
-        worker.start()
+        batch.start()
 
-    def _on_version_deleted(
-        self, version_id: str, success: bool, message: str
+    def _on_versions_deleted(
+        self,
+        items: list[tuple[str, Path]],
+        done: list[Path],
+        failed: list[tuple[Path, str]],
+        is_profile: bool = False,
     ) -> None:
+        """删除完成：只清理配置里指向被删版本的记录，不碰其它版本。"""
         self._delete_worker = None
-        if not success:
-            self.set_status(f"删除失败：{message}", "error")
-            self.toast(f"删除失败：{message}", "error")
+        done_set = {Path(path) for path in done}
+        deleted_ids = [vid for vid, path in items if path in done_set]
+        if not deleted_ids:
+            if failed:
+                detail = "；".join(message for _path, message in failed[:2])
+                self.set_status("删除失败", "error")
+                self.toast(f"删除失败：{detail}", "error")
+            else:
+                self.toast("版本目录不存在，已刷新列表", "info")
+                self.refresh_versions()
             return
         changed = False
-        if self.config.last_version == version_id:
-            self.config.last_version = ""
-            changed = True
-        if self.config.version_loaders.pop(version_id, None) is not None:
-            changed = True
-        for game_id in list(self.config.version_loaders):
-            if self.config.version_loaders[game_id] == version_id:
-                del self.config.version_loaders[game_id]
+        for vid in deleted_ids:
+            if forget_deleted_version(self.config, vid, is_profile):
                 changed = True
         if changed:
             self.config.save()
         self.refresh_versions()
-        self.set_status(f"已删除版本 {version_id}", "success")
-        self.toast(f"{version_id} 已移入回收站", "success")
+        title = items[0][0]
+        label = "加载器" if is_profile else "游戏版本"
+        message = f"已删除{label} {title}"
+        self.set_status(message, "success")
+        self.toast(f"{message}，文件已移入回收站", "success")
+        if failed:
+            failed_paths = {Path(path) for path, _message in failed}
+            names = "、".join(
+                vid for vid, path in items if path in failed_paths
+            )
+            self.toast(f"{names} 删除失败，可稍后重试", "error")
 
     # ------------------------------------------------------------------
     # 启动

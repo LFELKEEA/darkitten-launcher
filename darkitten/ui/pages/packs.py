@@ -187,9 +187,17 @@ class PackRow(QFrame):
 
 
 class PacksPage(QWidget):
-    def __init__(self, main, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        main,
+        parent: QWidget | None = None,
+        compact: bool = False,
+    ) -> None:
         super().__init__(parent)
         self.main = main
+        # compact 供 Mod 页的材质包弹窗复用：去掉大标题和猫猫插画，
+        # 只留工具栏和列表，避免同一个界面在弹窗里再摆一遍页头。
+        self.compact = bool(compact)
         self._packs: list[ResourcePack] = []
         self._filter = "all"
         self._signature = None
@@ -204,24 +212,29 @@ class PacksPage(QWidget):
 
     def _build(self) -> None:
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(22, 18, 22, 18)
-        outer.setSpacing(14)
+        if self.compact:
+            outer.setContentsMargins(0, 0, 0, 0)
+            outer.setSpacing(10)
+        else:
+            outer.setContentsMargins(22, 18, 22, 18)
+            outer.setSpacing(14)
 
-        header = QHBoxLayout()
-        titles = QVBoxLayout()
-        titles.setSpacing(2)
-        title = QLabel("猫猫的材质衣橱")
-        title.setObjectName("PageTitle")
-        self.sub = QLabel("")
-        self.sub.setObjectName("Muted")
-        self.sub.setWordWrap(True)
-        titles.addWidget(title)
-        titles.addWidget(self.sub)
-        header.addLayout(titles, 1)
-        header.addWidget(ChibiCompanion(60, "packs"), 0, Qt.AlignTop)
         self.version_label = badge("未选择版本", "blue")
-        header.addWidget(self.version_label)
-        outer.addLayout(header)
+        if not self.compact:
+            header = QHBoxLayout()
+            titles = QVBoxLayout()
+            titles.setSpacing(2)
+            title = QLabel("猫猫的材质衣橱")
+            title.setObjectName("PageTitle")
+            self.sub = QLabel("")
+            self.sub.setObjectName("Muted")
+            self.sub.setWordWrap(True)
+            titles.addWidget(title)
+            titles.addWidget(self.sub)
+            header.addLayout(titles, 1)
+            header.addWidget(ChibiCompanion(60, "packs"), 0, Qt.AlignTop)
+            header.addWidget(self.version_label)
+            outer.addLayout(header)
 
         toolbar = Card()
         toolbar_layout = QVBoxLayout(toolbar)
@@ -249,6 +262,9 @@ class PacksPage(QWidget):
         self._filters.changed.connect(self._on_filter)
         top_row.addWidget(self._filters)
         top_row.addStretch(1)
+
+        if self.compact:
+            top_row.addWidget(self.version_label)
 
         self.count_label = QLabel("")
         self.count_label.setObjectName("Tiny")
@@ -283,6 +299,9 @@ class PacksPage(QWidget):
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        if self.compact:
+            # 弹窗没有页面级高度，滚动区自己撑出一块可用的列表空间。
+            self.scroll.setMinimumHeight(340)
         self.holder = QWidget()
         self.list_layout = QVBoxLayout(self.holder)
         self.list_layout.setContentsMargins(0, 0, 4, 0)
@@ -338,16 +357,17 @@ class PacksPage(QWidget):
         self.version_label.setText(
             f"当前版本：{version} · {'独立目录' if isolated else '公共目录'}"
         )
-        if self.main.config.version_isolation:
-            self.sub.setText(
-                "材质包按游戏版本隔离存放在 versions/<版本>/resourcepacks。"
-                "禁用会保留文件，但游戏不会加载；修改在下次启动游戏时生效。"
-            )
-        else:
-            self.sub.setText(
-                "版本隔离已关闭，所有版本共用游戏目录下的 resourcepacks 文件夹。"
-                "修改在下次启动游戏时生效。"
-            )
+        if not self.compact:
+            if self.main.config.version_isolation:
+                self.sub.setText(
+                    "材质包按游戏版本隔离存放在 versions/<版本>/resourcepacks。"
+                    "禁用会保留文件，但游戏不会加载；修改在下次启动游戏时生效。"
+                )
+            else:
+                self.sub.setText(
+                    "版本隔离已关闭，所有版本共用游戏目录下的 resourcepacks 文件夹。"
+                    "修改在下次启动游戏时生效。"
+                )
         if not self.main.selected_version:
             self.empty_title.setText("先在首页选择一个游戏版本")
         else:

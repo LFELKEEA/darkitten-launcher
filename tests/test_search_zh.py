@@ -60,9 +60,11 @@ class ExpandQueryTests(unittest.TestCase):
             search_zh.expand_query("领地", kind="plugin"),
             ["GriefPrevention", "Residence"],
         )
-        self.assertEqual(
-            search_zh.expand_query("经济", kind="mod"), ["经济"]
-        )
+        # 手写表没有「经济」的 Mod 候选，词库按译名模糊匹配到经济类 Mod，
+        # 比拿中文原文去搜更容易命中。
+        terms = search_zh.expand_query("经济", kind="mod")
+        self.assertEqual(terms[0], "SimpleEconomy")
+        self.assertTrue(all(not search_zh.has_cjk(term) for term in terms))
 
     def test_unknown_chinese_falls_back_to_original(self) -> None:
         self.assertEqual(
@@ -81,6 +83,67 @@ class ExpandQueryTests(unittest.TestCase):
                 self.assertTrue(alias.strip(), aliases)
             for term in terms:
                 self.assertTrue(term.strip(), terms)
+
+
+class WikiTableTests(unittest.TestCase):
+    """内置译名词库（整理自 MC 百科的社区译名）。"""
+
+    def test_common_translation_found(self) -> None:
+        self.assertEqual(
+            search_zh.expand_query("诡厄巫法", kind="mod"), ["Goety"]
+        )
+        self.assertEqual(
+            search_zh.expand_query("拔刀剑", kind="mod")[0], "SlashBlade"
+        )
+        self.assertEqual(
+            search_zh.expand_query("深渊国度", kind="mod")[0], "AbyssalCraft"
+        )
+
+    def test_full_name_beats_prefix_alias(self) -> None:
+        # 「机械动力」在手写表里会先命中，但用户输入的是完整项目名，
+        # 词库的精确结果必须排在前面。
+        self.assertEqual(
+            search_zh.expand_query("机械动力：汽鸣铁道", kind="mod"),
+            ["Create: Steam 'n' Rails", "Create"],
+        )
+
+    def test_traditional_full_name(self) -> None:
+        self.assertEqual(
+            search_zh.expand_query("機械動力：汽鳴鐵道", kind="mod")[0],
+            "Create: Steam 'n' Rails",
+        )
+        self.assertEqual(
+            search_zh.expand_query("詭厄巫法", kind="mod"), ["Goety"]
+        )
+
+    def test_slash_aliases_split(self) -> None:
+        self.assertEqual(
+            search_zh.expand_query("水产业2", kind="mod"), ["Aquaculture 2"]
+        )
+        self.assertEqual(
+            search_zh.expand_query("龙之研究", kind="mod")[0],
+            "Draconic Evolution",
+        )
+
+    def test_word_inside_sentence_uses_table(self) -> None:
+        self.assertEqual(
+            search_zh.expand_query("虚无世界的模组", kind="mod"), ["Nevermine"]
+        )
+
+    def test_other_kinds_do_not_use_table(self) -> None:
+        self.assertEqual(
+            search_zh.expand_query("诡厄巫法", kind="shader"), ["诡厄巫法"]
+        )
+
+    def test_table_file_is_shipped(self) -> None:
+        rows = search_zh._zh_table()
+        # 词库随 darkitten 包一起发布，缺文件时这里会退化到 0 条。
+        self.assertGreater(len(rows), 10000)
+        self.assertIn(("机械动力", "Create"), rows)
+        for zh, en in rows:
+            self.assertTrue(zh, rows[:5])
+            self.assertTrue(en, (zh, en))
+            self.assertNotIn("\t", zh)
 
 
 class MergePagesTests(unittest.TestCase):

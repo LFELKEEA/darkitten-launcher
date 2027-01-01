@@ -16,7 +16,11 @@ from PySide6.QtWidgets import (
 )
 
 from .. import game_guard
-from ..versions import LOADER_COLORS
+from ..versions import (
+    LOADER_COLORS,
+    instance_loader_profile,
+    set_instance_loader,
+)
 from .dialogs import StyledDialog
 from .widgets import badge, colors
 
@@ -163,17 +167,24 @@ class VersionSettingsDialog(StyledDialog):
         self.install_btn = self.add_button("安装加载器", "Secondary", self._open_installer)
 
         self._profiles = main.compatible_loader_profiles(summary.id)
-        built_in = bool(summary.loader or summary.is_loader_profile)
+        # 整合包实例自带加载器：它的加载器写在版本 JSON 的 inheritsFrom 上，
+        # 不走 config 绑定。这里要让它也能解绑或换成别的加载器。
+        self._is_instance = bool(summary.loader) and not summary.is_loader_profile
+        self._instance_profile = (
+            instance_loader_profile(main.config.game_path, summary.id)
+            if self._is_instance
+            else ""
+        )
 
-        if built_in:
+        if summary.is_loader_profile:
             note = QLabel(
-                "这个版本自身已经带有加载器（例如整合包实例），会直接按它内置的"
-                "加载器启动，不需要再绑定其他加载器。"
+                "这是一份加载器配置，不是游戏版本。它由绑定它的游戏版本决定"
+                "是否启用；要给某个版本换上这个加载器，去那个版本的设置里选择。"
             )
             note.setObjectName("Muted")
             note.setWordWrap(True)
             self.body.addWidget(note)
-            self.install_btn.setEnabled(not summary.is_loader_profile)
+            self.install_btn.setEnabled(False)
             self.add_button("关闭", "Primary", self.accept)
             return
 
@@ -196,7 +207,22 @@ class VersionSettingsDialog(StyledDialog):
             if profile.loader_version:
                 text += f"（{profile.loader_version}）"
             self.mode_combo.addItem(text, profile.id)
-        current = main.config.loader_for(summary.id)
+        current = (
+            self._instance_profile
+            if self._is_instance
+            else main.config.loader_for(summary.id)
+        )
+        # 实例当前继承的加载器可能不在可选列表里（例如配置目录已被删）。
+        # 补一项进去，避免下拉框落回“原版启动”后在保存时被误解绑。
+        if (
+            self._is_instance
+            and self._instance_profile
+            and self.mode_combo.findData(self._instance_profile) < 0
+        ):
+            self.mode_combo.addItem(
+                f"当前内置加载器 · {self._instance_profile}",
+                self._instance_profile,
+            )
         index = self.mode_combo.findData(current)
         self.mode_combo.setCurrentIndex(index if index >= 0 else 0)
         self.mode_combo.currentIndexChanged.connect(self._update_hint)
@@ -208,7 +234,7 @@ class VersionSettingsDialog(StyledDialog):
         mode_layout.addWidget(self.hint)
         self.body.addWidget(mode_box)
 
-        if not self._profiles:
+        if not self._profiles and not self._instance_profile:
             empty = QLabel(
                 f"基础版本 {summary.base_id or summary.id} 还没有可用的加载器配置。"
                 "点击“安装加载器”去添加 Fabric、Forge 或 NeoForge。"
@@ -217,17 +243,25 @@ class VersionSettingsDialog(StyledDialog):
             empty.setWordWrap(True)
             self.body.addWidget(empty)
 
-        note = QLabel(
-            "同一个加载器可以分配给多个游戏版本。绑定后，启动器会用加载器的依赖库"
-            "启动游戏，但运行目录仍然是当前游戏版本。"
-        )
+        if self._is_instance:
+            note = QLabel(
+                "这个版本自带加载器（例如导入的整合包）。选择「原版启动」会解绑"
+                "加载器，版本目录里的存档、Mod 和材质不会被删除。"
+            )
+        else:
+            note = QLabel(
+                "同一个加载器可以分配给多个游戏版本。绑定后，启动器会用加载器的依赖库"
+                "启动游戏，但运行目录仍然是当前游戏版本。"
+            )
         note.setObjectName("Tiny")
         note.setWordWrap(True)
         self.body.addWidget(note)
 
         self.add_button("取消", "Secondary", self.reject)
         self.save_btn = self.add_button("保存设置", "Primary", self._save)
-        self.save_btn.setEnabled(bool(self._profiles) or bool(current))
+        self.save_btn.setEnabled(
+            bool(self._profiles) or bool(current) or self._is_instance
+        )
         self._update_hint()
 
     # ------------------------------------------------------------------
@@ -237,9 +271,16 @@ class VersionSettingsDialog(StyledDialog):
         profile_id = self.mode_combo.currentData()
         profile = next((p for p in self._profiles if p.id == profile_id), None)
         if not profile:
-            self.hint.setText(
-                "直接使用 Mojang 原版启动。已经放进版本目录的 Mod 不会生效。"
-            )
+            if self._is_instance and profile_id:
+                self.hint.setText(f"继续使用当前内置的加载器 {profile_id} 启动。")
+            elif self._is_instance:
+                self.hint.setText(
+                    "解绑加载器后按原版启动。版本里的 Mod 会留在原地，但不会加载。"
+                )
+            else:
+                self.hint.setText(
+                    "直接使用 Mojang 原版启动。已经放进版本目录的 Mod 不会生效。"
+                )
             self.hint.setStyleSheet("")
             return
         accent = LOADER_COLORS.get(profile.loader, colors()["accent"])
@@ -328,6 +369,33 @@ class VersionSettingsDialog(StyledDialog):
             self.reject()
             return
         profile_id = str(self.mode_combo.currentData() or "")
+        if self._is_instance:
+            # 实例的加载器写在版本 JSON 的 inheritsFrom 上，改这里才是真解绑；
+            # 写 config 绑定对这种版本没有生效入口。
+            ok = set_instance_loader(
+                self.main.config.game_path, self.version_id, profile_id
+            )
+            if not ok:
+                self.main.toast(
+                    "切换失败：版本文件被占用或继承关系无法改写", "error"
+                )
+                return
+            self.main.refresh_versions()
+            self.main.select_version(self.version_id)
+            if profile_id:
+                profile = next(
+                    (p for p in self._profiles if p.id == profile_id), None
+                )
+                name = profile.loader if profile and profile.loader else "加载器"
+                self.main.toast(
+                    f"{self.version_id} 将使用 {name} 启动", "success"
+                )
+            else:
+                self.main.toast(
+                    f"{self.version_id} 已解绑加载器，切回原版启动", "success"
+                )
+            self.accept()
+            return
         self.main.bind_loader(self.version_id, profile_id)
         self.main.select_version(self.version_id)
         if profile_id:

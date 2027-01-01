@@ -67,11 +67,13 @@ CONTENT_LABELS = {
     "modpack": "整合包",
     "resourcepack": "材质",
     "shader": "光影",
+    "world": "地图",
 }
 CONTENT_FOLDERS = {
     "mod": "mods",
     "resourcepack": "resourcepacks",
     "shader": "shaderpacks",
+    "world": "地图",
 }
 MODRINTH_PATHS = {
     "mod": "mod",
@@ -407,6 +409,8 @@ class ModBrowserDialog(StyledDialog):
         self._source = "modrinth"
         self._content_type = "mod"
         self._pack_download_dir: Path | None = None
+        self._world_saves: Path | None = None
+        self._world_version_id = ""
         self._selected_project = ""
         self._project: dict | None = None
         self._hit: dict | None = None
@@ -625,6 +629,7 @@ class ModBrowserDialog(StyledDialog):
         self.type_tabs.add_item("整合包", "modpack")
         self.type_tabs.add_item("材质", "resourcepack")
         self.type_tabs.add_item("光影", "shader")
+        self.type_tabs.add_item("地图", "world")
         self.type_tabs.changed.connect(self._set_content_type)
         type_row.addWidget(type_label)
         type_row.addWidget(self.type_tabs)
@@ -700,6 +705,7 @@ class ModBrowserDialog(StyledDialog):
             "modpack": "「空岛」「冒险整合」",
             "resourcepack": "「材质包」「原版材质」",
             "shader": "「光影」「原版光影」",
+            "world": "「空岛」「生存」「跑酷」",
         }.get(self._content_type, "「钠」「机械动力」")
         if self._content_type == "modpack":
             self.search.setPlaceholderText(
@@ -729,9 +735,16 @@ class ModBrowserDialog(StyledDialog):
         self._loader_label.setVisible(is_mod)
         self.loader_tabs.setVisible(is_mod)
         self.loader_btn.setVisible(is_mod)
+        if self._content_type == "world":
+            # Modrinth 没有地图分类，切到地图时自动使用 CurseForge。
+            self._source = "curseforge"
+            self.source_tabs.set_value("curseforge")
         self._update_search_placeholder()
+        self._refresh_source_note()
         if self._content_type == "modpack":
             self._folder_btn.setText("打开整合包缓存")
+        elif self._content_type == "world":
+            self._folder_btn.setText("打开地图缓存")
         else:
             self._folder_btn.setText(
                 f"打开 {CONTENT_FOLDERS.get(self._content_type, 'mods')} 文件夹"
@@ -760,14 +773,15 @@ class ModBrowserDialog(StyledDialog):
         self._render_results(loading=True)
         self._clear_detail()
 
-    def _set_source(self, source: str) -> None:
-        source = "curseforge" if source == "curseforge" else "modrinth"
-        self.source_tabs.set_value(source)
-        if source == self._source:
+    def _refresh_source_note(self) -> None:
+        if self._content_type == "world":
+            self.source_note.setText(
+                "地图目前只有 CurseForge 收录（经 MCIM 镜像），"
+                "Modrinth 没有地图分类；下载完会直接打开存档导入窗口。"
+            )
+            self.source_note.setVisible(True)
             return
-        self._source = source
-        self._update_search_placeholder()
-        if source == "curseforge":
+        if self._source == "curseforge":
             self.source_note.setText(
                 "CurseForge 数据与文件镜像由 MCIM 提供；"
                 "若作者关闭第三方下载，会在详情里给出 CurseForge 页面。"
@@ -776,6 +790,20 @@ class ModBrowserDialog(StyledDialog):
         else:
             self.source_note.setVisible(False)
             self.source_note.setText("")
+
+    def _set_source(self, source: str) -> None:
+        source = "curseforge" if source == "curseforge" else "modrinth"
+        if self._content_type == "world" and source == "modrinth":
+            # Modrinth 没有地图分类，地图只能在 CurseForge 找到。
+            self.source_tabs.set_value("curseforge")
+            self.main.toast("地图只在 CurseForge 收录，已保持 CurseForge", "info")
+            return
+        self.source_tabs.set_value(source)
+        if source == self._source:
+            return
+        self._source = source
+        self._update_search_placeholder()
+        self._refresh_source_note()
         self._reset_results()
         self._search(0)
 
@@ -1140,13 +1168,23 @@ class ModBrowserDialog(StyledDialog):
         if is_pack:
             self.target_hint.setText("")
         elif installed:
-            self.target_hint.setText(
-                "选择已安装的游戏版本，文件会直接放进该版本的对应文件夹。"
-            )
+            if self._content_type == "world":
+                self.target_hint.setText(
+                    "选择游戏版本，地图会导入到该版本的 saves 存档目录。"
+                )
+            else:
+                self.target_hint.setText(
+                    "选择已安装的游戏版本，文件会直接放进该版本的对应文件夹。"
+                )
         else:
-            self.target_hint.setText(
-                "只下载文件，不写入任何游戏版本；可以放到桌面、U 盘或服务端目录。"
-            )
+            if self._content_type == "world":
+                self.target_hint.setText(
+                    "只下载地图压缩包，不写入任何游戏版本，之后可手动导入。"
+                )
+            else:
+                self.target_hint.setText(
+                    "只下载文件，不写入任何游戏版本；可以放到桌面、U 盘或服务端目录。"
+                )
 
     def _set_target_mode(self, mode: str) -> None:
         mode = "folder" if str(mode) == "folder" else "installed"
@@ -1348,14 +1386,36 @@ class ModBrowserDialog(StyledDialog):
             self.context_label.setStyleSheet(f"color: {colors()['green']};")
         elif self._target_mode == "folder":
             self._target_version_id = ""
-            folder = CONTENT_FOLDERS.get(kind, "mods")
             path = self._destination_dir()
             self.dest_edit.setText(str(path))
-            self.context_label.setText(
-                f"只下载 {folder} 文件，不会写入任何游戏版本。"
-                f"保存到：{path}"
-            )
+            if kind == "world":
+                self.context_label.setText(
+                    f"只下载地图压缩包，不会写入任何游戏版本，之后可手动导入存档。"
+                    f"保存到：{path}"
+                )
+            else:
+                folder = CONTENT_FOLDERS.get(kind, "mods")
+                self.context_label.setText(
+                    f"只下载 {folder} 文件，不会写入任何游戏版本。"
+                    f"保存到：{path}"
+                )
             self.context_label.setStyleSheet(f"color: {colors()['green']};")
+        elif kind == "world":
+            target = str(self.target_version_combo.currentData() or "")
+            if target:
+                self._target_version_id = target
+                saves = self.main.config.version_game_path(target) / "saves"
+                self.context_label.setText(
+                    f"下载完成后导入到版本 {target} 的存档目录：{saves}"
+                )
+                self.context_label.setStyleSheet(f"color: {colors()['green']};")
+            else:
+                self._target_version_id = ""
+                self.context_label.setText(
+                    "还没有安装可用的游戏版本。可以切到“仅下载文件”，"
+                    "先把地图压缩包保存到其他位置。"
+                )
+                self.context_label.setStyleSheet(f"color: {colors()['orange']};")
         else:
             folder = CONTENT_FOLDERS.get(kind, "mods")
             label = CONTENT_LABELS.get(kind, "内容")
@@ -1404,6 +1464,9 @@ class ModBrowserDialog(StyledDialog):
             return True
         if self._target_mode == "folder":
             return True
+        if self._content_type == "world":
+            # 地图必须明确导入到某一个版本的 saves 目录。
+            return bool(self._target_version_id)
         if self.main.config.version_isolation and not self._target_version_id:
             return False
         return True
@@ -1418,6 +1481,8 @@ class ModBrowserDialog(StyledDialog):
     def _target_dir(self) -> Path:
         if self._target_mode == "folder":
             return self._destination_dir()
+        if self._content_type == "world":
+            return APP_DIR / "cache" / "worlds"
         target = self._target_version_id or self.main.selected_version
         if self._content_type == "resourcepack":
             return self.main.config.resourcepacks_path(target)
@@ -1429,6 +1494,9 @@ class ModBrowserDialog(StyledDialog):
         if self._content_type == "modpack":
             folder = "整合包缓存"
             path = APP_DIR / "cache" / "packs"
+        elif self._content_type == "world":
+            folder = "地图缓存"
+            path = APP_DIR / "cache" / "worlds"
         else:
             folder = CONTENT_FOLDERS.get(self._content_type, "mods")
             path = self._target_dir()
@@ -2263,6 +2331,10 @@ class ModBrowserDialog(StyledDialog):
             if downloadable:
                 if self._content_type == "modpack":
                     parts.append("下载后会打开导入窗口，自动创建新的游戏版本")
+                elif self._content_type == "world":
+                    parts.append(
+                        "下载后会打开存档导入窗口，导入到所选版本的 saves 目录"
+                    )
                 else:
                     parts.append(
                         f"下载到 {CONTENT_FOLDERS.get(self._content_type, 'mods')} 文件夹"
@@ -2481,6 +2553,8 @@ class ModBrowserDialog(StyledDialog):
             return "下载并导入整合包"
         if self._target_mode == "folder":
             return "下载到自选文件夹"
+        if self._content_type == "world":
+            return "下载并导入地图"
         folder = CONTENT_FOLDERS.get(self._content_type, "mods")
         return f"下载到 {folder}"
 
@@ -2567,9 +2641,25 @@ class ModBrowserDialog(StyledDialog):
             )
             return
         pack_mode = self._content_type == "modpack"
+        world_mode = self._content_type == "world" and self._target_mode != "folder"
+        self._world_saves = None
+        self._world_version_id = ""
         if pack_mode:
             target_dir = APP_DIR / "cache" / "packs"
             progress_text = "准备下载整合包…"
+        elif world_mode:
+            if not self._target_version_id:
+                self.main.toast(
+                    "请先选择要导入地图的游戏版本，或切到“仅下载文件”",
+                    "error",
+                )
+                return
+            target_dir = APP_DIR / "cache" / "worlds"
+            self._world_saves = (
+                self.main.config.version_game_path(self._target_version_id) / "saves"
+            )
+            self._world_version_id = self._target_version_id
+            progress_text = "准备下载地图…"
         else:
             if (
                 self._target_mode != "folder"
@@ -2643,15 +2733,26 @@ class ModBrowserDialog(StyledDialog):
             self.progress.setValue(100)
             self.progress_text.setText(f"已保存 {filename}")
             self.main.toast(f"已下载 {filename}", "success")
+            if self._world_saves is not None:
+                saves = self._world_saves
+                version_id = self._world_version_id
+                self._world_saves = None
+                self._world_version_id = ""
+                self._open_world_import(task.target / filename, saves, version_id)
+                return
             if task.pack_mode:
                 self._open_pack_import(task.target / filename)
                 return
             if hasattr(self.main, "mods_page"):
                 self.main.mods_page.refresh_mods()
         elif task.status == TASK_CANCELLED:
+            self._world_saves = None
+            self._world_version_id = ""
             self.progress_text.setText("下载已取消")
             self.main.toast("已取消下载，临时文件已清理", "info")
         else:
+            self._world_saves = None
+            self._world_version_id = ""
             self.progress_text.setText(task.error or task.message)
             self.main.toast(f"下载失败：{task.error or task.message}", "error")
 
@@ -2667,3 +2768,29 @@ class ModBrowserDialog(StyledDialog):
         if dialog.imported_version:
             self.main.refresh_versions()
             self.main.select_version(dialog.imported_version)
+
+    def _open_world_import(
+        self, path: Path, saves: Path, version_id: str
+    ) -> None:
+        """地图下载完直接走已有的存档导入窗口，解压到目标版本的 saves。"""
+        if not path.is_file():
+            self.main.toast("地图文件没有保存成功，请重试", "error")
+            return
+        from .world_import_dialog import WorldImportDialog
+
+        self.progress_text.setText("地图下载完成，正在打开导入窗口…")
+        dialog = WorldImportDialog(
+            self.main,
+            title="导入地图",
+            target_text=(
+                f"把下载好的地图导入版本「{version_id}」的 saves 目录。"
+                "所有维度、玩家数据和物品栏都会原样保留；"
+                "同名世界会先备份为 .bak-时间戳，不会直接覆盖。"
+            ),
+            default_name="",
+            name_label="导入后的文件夹名",
+            dest_parent=saves,
+            target_version=version_id,
+            initial_path=path,
+        )
+        dialog.exec()
