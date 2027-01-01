@@ -459,10 +459,10 @@ class HomePage(QWidget):
             ("bolt", "游戏优化", "内存、画面与光影", "#E23A5E", lambda: self.main.open_optimize_dialog(self._selected)),
             (
                 "download",
-                "后台预下载",
-                "空闲时补齐版本",
+                "补全文件",
+                "校验并补齐缺失",
                 "#3FB3AA",
-                lambda: self.main.begin_prefetch(self._selected),
+                self.main.complete_selected,
             ),
         ]
         grid = QHBoxLayout()

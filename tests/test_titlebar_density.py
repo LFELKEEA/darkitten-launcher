@@ -89,8 +89,8 @@ class _Harness:
     def __init__(self, width: int) -> None:
         self._width = width
         self.nav_buttons = {f"nav{i}": _FakeButton() for i in range(10)}
-        # 与真实字体下的实测值一致：常规 822 / 紧凑 740 / 最紧凑 640。
-        self._nav_need_cache = (822, 740, 640)
+        # 与真实字体下的实测值一致：常规 822 / 紧凑 740 / 最紧凑 640 / 贴身 600。
+        self._nav_need_cache = (822, 740, 640, 600)
         self.brand_name = _FakeLabel()
         self.brand_tag = _FakeLabel()
         self._brand_gap = _FakeGap()
@@ -144,15 +144,19 @@ class TitlebarModeTests(unittest.TestCase):
 
     def test_boundary_widths_choose_the_narrower_level(self) -> None:
         cases = {
-            1032: 2,
-            1192: 1,
-            1264: 1,
-            1524: 0,
+            1032: (2, False),  # 品牌收起，导航最紧凑
+            1100: (3, True),   # 品牌保留，导航贴身
+            1192: (2, True),   # 品牌保留，导航最紧凑
+            1264: (1, True),   # 品牌保留，导航中档
+            1524: (0, True),   # 品牌保留，导航常规
         }
-        for width, expected in cases.items():
+        for width, (expected, brand) in cases.items():
             window = _Harness(width)
             window._apply_titlebar_mode()
             self.assertEqual(window.level(), expected, f"width={width}")
+            self.assertEqual(
+                window.brand_name.visible, brand, f"width={width} 品牌可见性"
+            )
 
 
 class NavDensityTests(unittest.TestCase):

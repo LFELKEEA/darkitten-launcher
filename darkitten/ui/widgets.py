@@ -248,12 +248,13 @@ class NavButton(QPushButton):
         self.set_active(False)
 
     def set_density(self, level: int) -> None:
-        """切换左右内边距档位：0 常规、1 紧凑、2 最紧凑。
+        """切换左右内边距档位：0 常规、1 紧凑、2 最紧凑、3 贴身。
 
         窗口窄到常规内边距装不下全部标签时逐级收窄，
         保证标签始终按完整文字排版，而不是被按钮边界裁掉。
+        第 3 档只在「必须保住左上角品牌」的窄窗口使用。
         """
-        level = max(0, min(2, int(level)))
+        level = max(0, min(3, int(level)))
         if level == self._density:
             return
         self._density = level
@@ -270,7 +271,12 @@ class NavButton(QPushButton):
         self._refresh_style()
 
     def _refresh_style(self) -> None:
-        padding = ("", "padding: 0 10px;", "padding: 0 6px;")[self._density]
+        padding = (
+            "",
+            "padding: 0 10px;",
+            "padding: 0 6px;",
+            "padding: 0 4px;",
+        )[self._density]
         if self._active:
             tint = QColor(self._accent)
             self.setStyleSheet(

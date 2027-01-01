@@ -9,6 +9,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -16,6 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from darkitten import game_guard  # noqa: E402
 from darkitten.config import Config  # noqa: E402
 from darkitten.ui.main_window import GameSession, MainWindow  # noqa: E402
 
@@ -135,7 +137,12 @@ class AutoRaiseMemoryTests(unittest.TestCase):
         self._write_log("java.lang.OutOfMemoryError: Java heap space\n")
         saved: list[bool] = []
         self.config.save = lambda: saved.append(True)
-        MainWindow._auto_raise_memory_after_oom(self.holder, self.session)
+        # 这里只验证“加一档并写回版本”；本机当时可用内存的高低不该改变结论，
+        # 否则跑着游戏或在低内存机器上测试会误报。
+        with mock.patch.object(
+            game_guard, "clamp_memory", lambda mb, **kwargs: (mb, "")
+        ):
+            MainWindow._auto_raise_memory_after_oom(self.holder, self.session)
         self.assertEqual(
             self.config.version_memory.get("1.21.11-Fabric"), 5120
         )

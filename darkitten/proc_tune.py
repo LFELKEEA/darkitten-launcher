@@ -168,6 +168,59 @@ def window_handle(pid: int) -> int:
         return 0
 
 
+SW_SHOWNORMAL = 1
+
+
+def reveal_hidden_window(pid: int) -> bool:
+    """把游戏进程里被系统隐藏的主窗口重新显示出来。
+
+    Java 8 + LWJGL 2 的窗口一旦继承到 STARTUPINFO 的 SW_HIDE，会创建成
+    不可见状态：进程在跑、日志也在走，桌面上却看不到游戏。这里只认标题
+    里带 minecraft 的窗口，别的隐藏窗口（IME、驱动的辅助窗口）一律不碰。
+    """
+    if not SUPPORTED or not pid:
+        return False
+    try:
+        user32 = _user32()
+        user32.GetWindowThreadProcessId.argtypes = [
+            wintypes.HWND,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextW.argtypes = [
+            wintypes.HWND,
+            wintypes.LPWSTR,
+            ctypes.c_int,
+        ]
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        revealed = [False]
+        callback_type = ctypes.WINFUNCTYPE(
+            wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
+        )
+
+        def enum_window(hwnd, _lparam) -> bool:
+            owner = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+            if owner.value != pid or user32.IsWindowVisible(hwnd):
+                return True
+            length = int(user32.GetWindowTextLengthW(hwnd) or 0)
+            if length <= 0:
+                return True
+            buffer = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buffer, length + 1)
+            if "minecraft" not in buffer.value.lower():
+                return True
+            user32.ShowWindow(hwnd, SW_SHOWNORMAL)
+            revealed[0] = True
+            return False
+
+        user32.EnumWindows(callback_type(enum_window), 0)
+        return revealed[0]
+    except Exception:
+        return False
+
+
 def _root(hwnd: int) -> int:
     """取顶层窗口：Minecraft 的渲染窗口有时是子窗口，直接比句柄会误判。"""
     if not hwnd:

@@ -655,12 +655,11 @@ class GameProcess(QObject):
         self._thread.start()
 
     def _run(self) -> None:
+        # 不能给游戏进程传 SW_HIDE：Java 8 + LWJGL 2 的窗口会继承这个隐藏
+        # 状态，进程在跑、日志也在走，桌面上却看不到游戏。CREATE_NO_WINDOW
+        # 已经能压掉 java.exe 的控制台窗口，除此之外不需要再隐藏什么。
         startupinfo = None
         flags = CREATE_NO_WINDOW
-        if sys.platform == "win32":
-            startupinfo = subprocess.STARTUPINFO()
-            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            startupinfo.wShowWindow = subprocess.SW_HIDE
 
         try:
             env = None
@@ -687,6 +686,12 @@ class GameProcess(QObject):
 
         process = self._process
         self.started_ok.emit(process.pid)
+        if sys.platform == "win32" and proc_tune.SUPPORTED:
+            threading.Thread(
+                target=self._ensure_game_window,
+                args=(process.pid,),
+                daemon=True,
+            ).start()
         try:
             self._perf_sampler = game_perf.SessionSampler(
                 process.pid,
@@ -727,6 +732,24 @@ class GameProcess(QObject):
         # 给读取线程一点时间把缓冲区里剩余的日志吐完，然后立刻通知界面。
         reader.join(0.25)
         self._finish(code)
+
+    def _ensure_game_window(self, pid: int) -> None:
+        """兜底：窗口已经建出来却被系统藏起来时，把它重新显示。
+
+        正常启动时窗口由游戏自己 ShowWindow；少数组合（老版本、被外部
+        工具注入的窗口样式）会停在不可见状态，这里最多等一分钟，看到
+        Minecraft 主窗口就把它拉出来，找不到就安静退出。
+        """
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            if not proc_tune.is_alive(pid):
+                return
+            if proc_tune.window_handle(pid):
+                return
+            if proc_tune.reveal_hidden_window(pid):
+                self.output.emit("[启动] 检测到游戏窗口被系统隐藏，已恢复显示")
+                return
+            time.sleep(0.5)
 
     def _start_process_tune(self, pid: int) -> None:
         """跟随前台状态调整优先级，并在游戏卡住时临时提一档。

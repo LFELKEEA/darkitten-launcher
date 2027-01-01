@@ -101,6 +101,7 @@ from .download_center import (
     TopDownloadChip,
 )
 from .feedback_dialog import FeedbackDialog
+from .titlebar_layout import pick_titlebar_combo
 from .update_dialog import UpdateDialog
 from .pages.assistant import AssistantPage
 from .pages.download import DownloadPage
@@ -806,12 +807,12 @@ class MainWindow(QWidget):
         if event.type() == QEvent.WindowStateChange and hasattr(self, "max_btn"):
             self._update_window_icons()
 
-    def _nav_need(self, level: int) -> int:
-        """指定内边距档位下，全部导航按钮加间距需要的总宽度。"""
+    def _nav_need(self) -> tuple[int, ...]:
+        """各内边距档位下全部导航按钮加按钮间距的宽度和。"""
         cached = getattr(self, "_nav_need_cache", None)
         if cached is None:
             needs = []
-            for density in (0, 1, 2):
+            for density in (0, 1, 2, 3):
                 total = 0
                 for button in self.nav_buttons.values():
                     button.set_density(density)
@@ -820,45 +821,28 @@ class MainWindow(QWidget):
                 needs.append(total)
             cached = tuple(needs)
             self._nav_need_cache = cached
-        return cached[level]
+        return cached
 
     def _apply_titlebar_mode(self) -> None:
         """按实测宽度挑选最宽松且能完整显示标签的顶栏组合。
 
         窗口最窄（980px 逻辑宽）时，常规内边距装不下 10 个导航标签，
         过去 Qt 会把按钮压到文字之外、标签被硬裁（如“游戏版本”只剩
-        “游戏版”）。这里逐级收起品牌、账户文字、下载胶囊和导航内边距，
-        每一级都先用实际 sizeHint 验证装得下，保证标签完整显示。
+        “游戏版”）。这里按「账户全称 → 下载胶囊展开 → 导航内边距 → 品牌」
+        的顺序收缩，每一级都先用实际 sizeHint 验证装得下。品牌是身份标识，
+        放在最后才收，免得新增一个导航项就把左上角标题挤没。
         """
         if not hasattr(self, "nav_buttons") or not self.nav_buttons:
             return
-        width = self.width()
-        brand_w = self.brand_name.minimumWidth()
-        left_base = 14 + 10 + 32 + 7
-        right_fixed = 32 + 4 + 8 + 10 + 3 * 34
-
-        def need(
-            brand: bool, full_account: bool, full_download: bool, level: int
-        ) -> int:
-            left = left_base + ((18 + brand_w) if brand else 0)
-            account = self.account_chip.full_width() if full_account else 47
-            download = 196 if full_download else 48
-            return left + right_fixed + download + account + self._nav_need(level)
-
         # 从最宽松到最紧凑；下载胶囊展开按最大 196px 预留，任务进行中也不挤导航。
-        combos = (
-            (True, True, True, 0),
-            (True, True, False, 0),
-            (True, False, False, 0),
-            (True, False, False, 1),
-            (False, False, False, 1),
-            (False, False, False, 2),
+        # 品牌名放在最后才收：多一个导航项不该把左上角的标题挤没。
+        chosen = pick_titlebar_combo(
+            self.width(),
+            self.brand_name.minimumWidth(),
+            self._nav_need(),
+            self.account_chip.full_width(),
+            196,
         )
-        chosen = combos[-1]
-        for combo in combos:
-            if width >= need(*combo):
-                chosen = combo
-                break
         brand, full_account, full_download, level = chosen
 
         self.brand_name.setVisible(brand)
@@ -2193,54 +2177,6 @@ class MainWindow(QWidget):
         self.begin_install(profile_id, verify=True)
         self.log_panel.open_panel()
         self.log_btn.setText("收起日志")
-
-    def begin_prefetch(self, version_id: str = "") -> None:
-        """把缺失的版本文件加入后台预下载，空闲时才占用带宽。"""
-        version_id = version_id or self.selected_version
-        if not version_id:
-            self.toast("请先选择一个版本", "info")
-            return
-        if self.install_active:
-            self.toast("已有安装任务正在进行，请稍候", "info")
-            return
-        if self.launch_active:
-            self.toast("游戏正在启动，请稍候", "info")
-            return
-        if self.game_sessions:
-            self.toast("游戏正在运行，退出后再预下载", "info")
-            return
-        profile_id, _instance_id = self.launch_profile(version_id)
-        try:
-            resolve_version(self.config.game_path, profile_id)
-        except Exception as exc:
-            self.toast(f"无法读取版本：{exc}", "error")
-            return
-
-        def make_worker() -> InstallWorker:
-            return InstallWorker(
-                self.config.game_path,
-                profile_id,
-                source=self.config.download_source,
-                verify=True,
-                threads=self.config.download_threads,
-            )
-
-        worker = make_worker()
-        self.download_center.start_worker(
-            worker,
-            title=f"后台预下载 · {version_id}",
-            content_type="version-prefetch",
-            target=self.config.version_game_path(version_id),
-            source=self.config.download_source,
-            metadata={"version_id": version_id},
-            cancel_cb=worker.cancel,
-            restart=make_worker,
-            background=True,
-        )
-        self.log(f"已加入后台预下载：{version_id}（前台任务优先）")
-        self.toast(
-            "已加入后台预下载，前台下载或安装结束后空闲时开始", "info"
-        )
 
     def open_version_settings(self, version_id: str = "") -> None:
         version_id = version_id or self.selected_version
